@@ -1,11 +1,9 @@
 //! Generated objects accompanying tables across the batch.
 
+use alloc::collections::BTreeSet;
 use core::ops::ControlFlow;
 
-use sql_traits::{
-    traits::{ForeignKeyLike, TableLike},
-    utils::walk::walk_relations,
-};
+use sql_traits::utils::walk::walk_relations;
 use sqlparser::ast::{CreateTable, DropTrigger, ObjectName, ObjectType, Statement};
 
 use super::drop_column_rebuild::{self, fold};
@@ -124,42 +122,6 @@ fn irrevocable(created: &Statement) -> Error {
     ))
 }
 
-/// The tables whose body-statement captures changed.
-#[derive(Default)]
-pub(crate) struct Touched {
-    captured: Vec<String>,
-}
-
-impl Touched {
-    /// Follows the captures moving off or onto `tables`.
-    pub(crate) fn captures_moved<'n>(&mut self, tables: impl IntoIterator<Item = &'n ObjectName>) {
-        self.captured.extend(tables.into_iter().map(fold));
-    }
-
-    /// The captured tables and the tables referencing them.
-    fn reached<'s, DB: sql_traits::traits::DatabaseLike>(
-        &self,
-        before: &'s DB,
-    ) -> Result<Vec<&'s DB::Table>, Error> {
-        let mut reached = Vec::new();
-        for table in before.tables() {
-            if self.captured.contains(&fold(&crate::impls::object_name::stored_table_name(table)))
-                || (!table.is_temporary()
-                    && table.foreign_keys(before)?.any(|key| {
-                        self.captured.contains(&fold(
-                            &crate::impls::object_name::target_object_name(
-                                &key.referenced_table_name(),
-                            ),
-                        ))
-                    }))
-            {
-                reached.push(table);
-            }
-        }
-        Ok(reached)
-    }
-}
-
 /// How `table` changes between the translation against `before`, with what
 /// `boundary`, the statements the statement being translated emitted, drops
 /// and creates, and the one against `after`, absent when it does not.
@@ -236,23 +198,26 @@ fn change<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(Some(Change { table: declared, dropped, created: created.cloned().collect() }))
 }
 
-/// Updates generated objects for the tables whose body-statement captures
-/// changed.
+/// Updates the generated objects of the tables `declaring` names, which
+/// declare the keys whose body-statement captures changed.
 ///
 /// # Errors
 ///
 /// Returns a refused translation, and the refusal for a change the replica
 /// cannot carry out.
-pub(crate) fn reshaped<DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn reshaped<'n, DB: sql_traits::traits::DatabaseLike>(
     (before, after): (&DB, &DB),
-    touched: &Touched,
+    declaring: impl Iterator<Item = &'n ObjectName>,
     boundary: &[Statement],
     translate: &mut Translate<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<(Vec<Statement>, Vec<ObjectName>), Error> {
     let mut changes = Vec::new();
-    for reached in touched.reached(before)? {
-        changes.extend(change(reached, (before, after), boundary, translate, &mut *emit)?);
+    let declaring: BTreeSet<String> = declaring.map(fold).collect();
+    for table in before.tables() {
+        if declaring.contains(&fold(&crate::impls::object_name::stored_table_name(table))) {
+            changes.extend(change(table, (before, after), boundary, translate, &mut *emit)?);
+        }
     }
     let mut statements = Vec::new();
     for change in &changes {

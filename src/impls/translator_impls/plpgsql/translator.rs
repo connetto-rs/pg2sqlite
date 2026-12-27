@@ -26,7 +26,7 @@ use super::{
     callee::substitute,
     cte_builder::CteBuilder,
     per_row::unassigned_row,
-    raise::raise_statement,
+    raise::{raise_statement, raises},
     returns::without_early_returns,
     scope::{
         Binding, BodyScope, BoundValue, RowValue, TriggerFacts, UnreadField, expand_relation, fold,
@@ -37,16 +37,19 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expression_type::type_name,
+        expression_type::{parse_type_name, type_name},
         function_helpers::simple_function_expr,
         object_name::last_ident_value_or_display,
         privileges::{Checked, unheld_table},
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
+        role_set::role_test,
         shared_helpers::{minor_unit_scale, scale_decimal_literal, scale_of},
         translator_impls::{
             condition_injection::inject_condition_into_dml_statement,
+            data_type::translate_data_type,
+            decided::Decider,
             definer,
             off_replica::{self, OffReplica},
             statement,
@@ -487,7 +490,7 @@ impl PlPgSqlTranslator {
         else {
             return Ok(None);
         };
-        if crate::impls::session_variable::acting_role(schema, options)?.is_none() {
+        if crate::impls::session_variable::first_served(schema, options)?.is_none() {
             return Ok(None);
         }
         let Some(table) = unheld_table(checked, role, schema)? else { return Ok(None) };
@@ -607,7 +610,27 @@ impl PlPgSqlTranslator {
         }
     }
 
+    /// Translates `stmt`, a write the server alone makes for some roles
+    /// running under a test for the others.
     fn translate_statement<DB: sql_traits::traits::DatabaseLike>(
+        stmt: &Statement,
+        scope: &mut BodyScope,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Vec<Statement>, Error> {
+        let test = off_replica::writing_roles(stmt, schema, options)?
+            .and_then(|roles| role_test(&roles, options));
+        let Some(test) = test else {
+            return Self::translate_unguarded(stmt, scope, schema, options, emit);
+        };
+        scope.push_condition(test);
+        let translated = Self::translate_unguarded(stmt, scope, schema, options, emit);
+        scope.pop_condition();
+        translated
+    }
+
+    fn translate_unguarded<DB: sql_traits::traits::DatabaseLike>(
         stmt: &Statement,
         scope: &mut BodyScope,
         schema: &DB,
@@ -628,7 +651,7 @@ impl PlPgSqlTranslator {
                 let translated = Self::translate_query_statement(query, options)?;
                 let translated = Self::finalize_reads(translated, scope, schema, options, emit)?;
                 if scope.tracks_found {
-                    let found = Self::found_after(query, schema);
+                    let found = Self::found_after(query, schema, options)?;
                     scope.bind(Binding { name: FOUND.to_string(), value: found });
                 }
                 return Ok(translated);
@@ -771,6 +794,15 @@ impl PlPgSqlTranslator {
                 "FOUND after `{stmt}` reports whether it touched a row of {}, which the replica \
                  leaves off with the write, since the acting role reads no row of it. A SECURITY \
                  DEFINER body deciding on the write leaves its trigger to the server.",
+                last_ident_value_or_display(table)
+            )));
+        }
+        if let Some((table, _)) = off_replica::row_write(stmt)
+            && off_replica::writing_roles(stmt, schema, options)?.is_some()
+        {
+            return Ok(Some(format!(
+                "FOUND after `{stmt}` reports whether it touched a row of {}, of which some \
+                 acting role reads no row, so that the server alone makes the write for it.",
                 last_ident_value_or_display(table)
             )));
         }
@@ -978,7 +1010,7 @@ impl PlPgSqlTranslator {
             });
         }
         if scope.tracks_found {
-            let found = Self::found_after(&query, schema);
+            let found = Self::found_after(&query, schema, options)?;
             scope.bind(Binding { name: FOUND.to_string(), value: found });
         }
         statements.extend(Self::evaluate_assigned(&targets, scope, schema, options, emit)?);
@@ -1126,7 +1158,11 @@ impl PlPgSqlTranslator {
 
     /// What `FOUND` reads after `query` ran for its rows, which is whether it
     /// returned one.
-    fn found_after<DB: sql_traits::traits::DatabaseLike>(query: &Query, schema: &DB) -> BoundValue {
+    fn found_after<DB: sql_traits::traits::DatabaseLike>(
+        query: &Query,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) -> Result<BoundValue, Error> {
         let probe = Query { order_by: None, ..query.clone() };
         if let SetExpr::Select(select) = probe.body.as_ref()
             && select.from.is_empty()
@@ -1137,16 +1173,16 @@ impl PlPgSqlTranslator {
             && probe.fetch.is_none()
             && !returns_set(&select.projection, schema)
         {
-            return BoundValue::Expr(Expr::Value(Value::Boolean(true).with_empty_span()));
+            return Ok(BoundValue::Expr(Expr::Value(Value::Boolean(true).with_empty_span())));
         }
-        if let Some(function) = schema_function_call(&probe, schema) {
-            return BoundValue::Unreadable(format!(
+        if let Some(function) = volatile_call(&probe, schema, options)? {
+            return Ok(BoundValue::Unreadable(format!(
                 "FOUND after this query reports whether it returned a row, which the emitted \
                  trigger learns only by running the query again, and that calls `{function}` a \
                  second time. Test for the row with EXISTS in a query of its own."
-            ));
+            )));
         }
-        BoundValue::Expr(Expr::Exists { subquery: Box::new(probe), negated: false })
+        Ok(BoundValue::Expr(Expr::Exists { subquery: Box::new(probe), negated: false }))
     }
 
     /// Translates a `RETURN` in a trigger body, which ends its path through
@@ -1209,6 +1245,10 @@ impl PlPgSqlTranslator {
     /// a branch assigned reaches the statements after it as a `CASE` over the
     /// branch conditions. A PL/pgSQL helper a condition calls runs before the
     /// condition is tested, when every earlier condition failed.
+    ///
+    /// A branch whose condition is decided false, such as a `TG_OP` test naming
+    /// another event, never runs and is left out. One decided true is the
+    /// `ELSE` of the branches before it.
     fn translate_if<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         conditional: &If,
@@ -1222,25 +1262,9 @@ impl PlPgSqlTranslator {
         // helpers write is no write under the `IF`.
         let mut first = match conditional.branches.first() {
             Some(Branch { condition, .. }) => {
-                result.extend(Self::privilege_refusal(
-                    Checked::Query(condition),
-                    scope,
-                    schema,
-                    options,
-                )?);
-                let mut written = Self::prepare(
-                    embedded::expression(condition).into_owned(),
-                    scope,
-                    schema,
-                    options,
-                )?;
-                result.extend(Self::inline_helper_calls(
-                    &mut written,
-                    scope,
-                    schema,
-                    options,
-                    emit,
-                )?);
+                let (written, before) =
+                    Self::prepare_condition(condition, scope, schema, options, emit)?;
+                result.extend(before);
                 Some(written)
             }
             None => None,
@@ -1251,30 +1275,32 @@ impl PlPgSqlTranslator {
         // Each condition is recorded where it is tested, so an assignment
         // under the `IF` leaves the merge reading the values it tested.
         let tested_from = scope.tested_count();
-        let mut assigned: Vec<Vec<Binding>> = Vec::new();
+        let mut assigned: Vec<Option<Vec<Binding>>> = Vec::new();
+        let mut last = &conditional.otherwise;
+        let decider = Decider { schema, options, bound: &|_| None };
 
         for Branch { condition, statements } in &conditional.branches {
             scope.restore_scoped(&outer);
             let written = if let Some(written) = first.take() {
                 written
             } else {
-                let mut written = Self::prepare(
-                    embedded::expression(condition).into_owned(),
-                    scope,
-                    schema,
-                    options,
-                )?;
                 scope.push_condition(conjunction(negated.iter().cloned()));
-                let refusal =
-                    Self::privilege_refusal(Checked::Query(condition), scope, schema, options);
-                let inlined = Self::inline_helper_calls(&mut written, scope, schema, options, emit);
+                let prepared = Self::prepare_condition(condition, scope, schema, options, emit);
                 scope.pop_condition();
-                result.extend(refusal?);
-                result.extend(inlined?);
+                let (written, before) = prepared?;
+                result.extend(before);
                 // What the helpers wrote holds in every later branch.
                 outer = scope.scoped_bindings();
                 written
             };
+            match decider.truth(&written) {
+                Some(false) => continue,
+                Some(true) => {
+                    last = statements;
+                    break;
+                }
+                None => {}
+            }
             let translated = Self::translate_condition(&written, scope, schema, options, emit)?;
             scope.record_tested(written);
             let guard = if negated.is_empty() {
@@ -1290,18 +1316,19 @@ impl PlPgSqlTranslator {
                 result.extend(Self::translate_node(function, node, scope, schema, options, emit)?);
             }
             scope.pop_condition();
-            assigned.push(Self::assignments_made(scope, &outer));
+            // What follows the `IF` never runs after a branch that raises.
+            assigned.push((!raises(statements)).then(|| Self::assignments_made(scope, &outer)));
             // A `NULL` condition is not true, so it leaves the later branches
             // to run, as in PostgreSQL.
             negated.push(Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(translated)))));
         }
 
-        let otherwise = if conditional.otherwise.is_empty() {
+        let otherwise = if last.is_empty() {
             None
         } else {
             scope.push_condition(conjunction(negated.into_iter()));
             scope.restore_scoped(&outer);
-            for node in &conditional.otherwise {
+            for node in last {
                 result.extend(Self::translate_node(function, node, scope, schema, options, emit)?);
             }
             scope.pop_condition();
@@ -1311,8 +1338,8 @@ impl PlPgSqlTranslator {
         let branches: Vec<(Option<Expr>, Vec<Binding>)> = scope
             .take_tested(tested_from)
             .into_iter()
-            .map(Some)
             .zip(assigned)
+            .filter_map(|(condition, assignments)| Some((Some(condition), assignments?)))
             .chain(otherwise.map(|assignments| (None, assignments)))
             .collect();
         let written = scope.end_if();
@@ -1326,6 +1353,25 @@ impl PlPgSqlTranslator {
         Ok(result)
     }
 
+    /// An `IF` condition ready to be tested, with the statements that run
+    /// before it, its privilege refusal and then the helpers it calls.
+    fn prepare_condition<DB: sql_traits::traits::DatabaseLike>(
+        condition: &Query,
+        scope: &mut BodyScope,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<(Expr, Vec<Statement>), Error> {
+        let mut before: Vec<Statement> =
+            Self::privilege_refusal(Checked::Query(condition), scope, schema, options)?
+                .into_iter()
+                .collect();
+        let mut written =
+            Self::prepare(embedded::expression(condition).into_owned(), scope, schema, options)?;
+        before.extend(Self::inline_helper_calls(&mut written, scope, schema, options, emit)?);
+        Ok((written, before))
+    }
+
     /// What the branch just translated assigned, against the bindings before
     /// the `IF`.
     fn assignments_made(scope: &BodyScope, outer: &[Binding]) -> Vec<Binding> {
@@ -1334,6 +1380,8 @@ impl PlPgSqlTranslator {
 
     /// Binds each variable a branch assigned to a `CASE` over the branch
     /// conditions, falling back to the value before the `IF` when none ran.
+    /// A branch assigning it nothing gives that value too, ahead of the
+    /// branches after it that assign it.
     ///
     /// The conditions and values are the PostgreSQL ones, translated where
     /// the binding is read.
@@ -1352,7 +1400,7 @@ impl PlPgSqlTranslator {
         }
 
         for name in names {
-            let mut otherwise = outer
+            let earlier = outer
                 .iter()
                 .chain(scope.persistent_binding(name))
                 .find(|binding| binding.name == name)
@@ -1361,15 +1409,23 @@ impl PlPgSqlTranslator {
                     |binding| binding.value.clone(),
                 );
             let mut arms: Vec<(Expr, BoundValue)> = Vec::new();
+            let mut arms_assigned = 0;
+            let mut otherwise = None;
             for (condition, assignments) in branches {
-                let Some(assigned) = assignments.iter().find(|binding| binding.name == name) else {
-                    continue;
-                };
+                let assigned = assignments.iter().find(|binding| binding.name == name);
+                let value = assigned.map_or(&earlier, |binding| &binding.value);
                 match condition {
-                    Some(condition) => arms.push((condition.clone(), assigned.value.clone())),
-                    None => otherwise = assigned.value.clone(),
+                    Some(condition) => arms.push((condition.clone(), value.clone())),
+                    None => otherwise = assigned.map(|binding| binding.value.clone()),
+                }
+                if assigned.is_some() {
+                    arms_assigned = arms.len();
                 }
             }
+            // The `ELSE` gives the earlier value to the branches after the
+            // last one assigning.
+            arms.truncate(arms_assigned);
+            let otherwise = otherwise.unwrap_or(earlier);
             scope.bind_merged(Binding {
                 name: name.to_string(),
                 value: Self::merged_value(arms, otherwise),
@@ -1378,8 +1434,11 @@ impl PlPgSqlTranslator {
     }
 
     /// The `CASE` choosing among `arms` by condition with `otherwise` as its
-    /// `ELSE`, unreadable when any value is.
+    /// `ELSE`, unreadable when any value is, and `otherwise` itself for no arm.
     fn merged_value(arms: Vec<(Expr, BoundValue)>, otherwise: BoundValue) -> BoundValue {
+        if arms.is_empty() {
+            return otherwise;
+        }
         if arms
             .iter()
             .map(|(_, value)| value)
@@ -2831,7 +2890,7 @@ impl PlPgSqlTranslator {
             let expr = match &binding.value {
                 BoundValue::Expr(expr) => expr,
                 BoundValue::Stored { expression, .. } => {
-                    scope.bind(&binding.name, form.reference(&binding.name, expression));
+                    scope.bind(&binding.name, form.reference(&binding.name, expression, false));
                     values.push((binding.name.clone(), expression.clone()));
                     continue;
                 }
@@ -2867,11 +2926,39 @@ impl PlPgSqlTranslator {
                 scope.refuse(&binding.name, &error.to_string());
                 continue;
             }
-            scope.bind(&binding.name, form.reference(&binding.name, &value));
+            let bare = Self::reads_untexted_column(&value, schema, &reserved_options);
+            scope.bind(&binding.name, form.reference(&binding.name, &value, bare));
             values.push((binding.name.clone(), value));
         }
 
         (values, scope)
+    }
+
+    /// Whether `value` is a column of the trigger's `NEW` or `OLD` row that
+    /// SQLite does not store as text. A read of it is constant while the
+    /// trigger runs, and a text one would bring the column's collation into
+    /// the comparisons it stands in.
+    fn reads_untexted_column<DB: sql_traits::traits::DatabaseLike>(
+        value: &Expr,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) -> bool {
+        let Expr::CompoundIdentifier(parts) = value else { return false };
+        let [row, _] = parts.as_slice() else { return false };
+        if !(row.value.eq_ignore_ascii_case("NEW") || row.value.eq_ignore_ascii_case("OLD")) {
+            return false;
+        }
+        let Ok(Some(name)) = type_name(value, schema, options) else { return false };
+        parse_type_name(&name).is_some_and(|data_type| {
+            matches!(
+                translate_data_type(
+                    crate::impls::type_kind::written_type(&data_type, schema).as_ref(),
+                    schema,
+                    options,
+                ),
+                Ok(DataType::Blob(_) | DataType::Integer(_) | DataType::Real)
+            )
+        })
     }
 
     /// `value` as a variable declared as `declaration` holds it, converted to
@@ -2951,7 +3038,8 @@ impl PlPgSqlTranslator {
 /// Both forms are scalar subqueries. SQLite evaluates a subquery that reads
 /// nothing from the enclosing row once per statement, even when it calls a
 /// non-deterministic function, which is what a PL/pgSQL variable assigned once
-/// and read many times means.
+/// and read many times means. SQLite compiles each subquery apart, so
+/// [`Self::Inline`] reads a value that needs none as it is.
 #[derive(Clone, Copy)]
 enum ReferenceForm {
     /// `(SELECT val FROM v)`, for a statement that carries the variable CTEs.
@@ -2962,8 +3050,9 @@ enum ReferenceForm {
 }
 
 impl ReferenceForm {
-    /// The expression a reader of `name` is rewritten to.
-    fn reference(self, name: &str, value: &Expr) -> Expr {
+    /// The expression a reader of `name` is rewritten to. `bare` tells that
+    /// `value` reads alike with and without a subquery around it.
+    fn reference(self, name: &str, value: &Expr, bare: bool) -> Expr {
         match self {
             Self::Cte => CteBuilder::variable_reference(name),
             Self::Inline => {
@@ -2971,6 +3060,7 @@ impl ReferenceForm {
                     // Already a subquery, so wrapping it adds a level and no
                     // meaning.
                     Expr::Subquery(_) => value.clone(),
+                    column if bare => column.clone(),
                     other => {
                         Expr::Subquery(Box::new(single_expr_query(other.clone(), Vec::new(), None)))
                     }
@@ -3359,32 +3449,22 @@ fn returns_set<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// The first function `query` calls that the schema declares, whose effects a
-/// second run would repeat.
-fn schema_function_call<DB: sql_traits::traits::DatabaseLike>(
-    query: &Query,
-    schema: &DB,
-) -> Option<String> {
-    let mut found = None;
-    let _: ControlFlow<()> = walk_expressions(query, |expr| {
-        if let Expr::Function(function) = expr
-            && let Some(name) = function_name(function)
-            && schema.functions().any(|declared| declared.name().eq_ignore_ascii_case(&name))
-        {
-            found = Some(function.name.to_string());
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    });
-    found
-}
-
 /// Whether an expression calls a volatile function.
 fn invokes_volatile<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &Node,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
+    Ok(volatile_call(node, schema, options)?.is_some())
+}
+
+/// The first volatile function `node` calls, itself or through an inlined
+/// body.
+fn volatile_call<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
+    node: &Node,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<String>, Error> {
     match walk_expressions(node, |inner| {
         let Expr::Function(function) = inner else {
             return ControlFlow::Continue(());
@@ -3411,15 +3491,19 @@ fn invokes_volatile<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
                 Ok(expanded) => expanded,
                 Err(error) => return ControlFlow::Break(Err(error)),
             };
-            match invokes_volatile(&expanded, schema, options) {
-                Ok(false) => {}
+            match volatile_call(&expanded, schema, options) {
+                Ok(None) => {}
                 result => return ControlFlow::Break(result),
             }
         }
-        if volatile { ControlFlow::Break(Ok(true)) } else { ControlFlow::Continue(()) }
+        if volatile {
+            ControlFlow::Break(Ok(Some(function.name.to_string())))
+        } else {
+            ControlFlow::Continue(())
+        }
     }) {
         ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => Ok(false),
+        ControlFlow::Continue(()) => Ok(None),
     }
 }
 
@@ -3582,10 +3666,7 @@ impl Visitor for VolatileCounter<'_> {
 /// reader or `RAISE` itself fails, an operator such as `->` that parses JSON,
 /// and a table-valued function in a `FROM` clause. The one call that cannot
 /// is a generator given no input: `random()` and the UUID functions.
-fn may_raise<N: Walk, DB: sql_traits::traits::DatabaseLike>(
-    node: &N,
-    options: &crate::options::TranslationContext<'_, DB>,
-) -> bool {
+pub(crate) fn may_raise<N: Walk>(node: &N, options: &crate::options::Pg2SqliteOptions) -> bool {
     let generators =
         [Some("random"), options.get_uuid_function_name(), options.get_uuid_v7_function_name()];
     walk(node, &mut RaisingSearch { generators }).is_break()

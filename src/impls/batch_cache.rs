@@ -6,8 +6,11 @@ use alloc::{
     rc::Rc,
 };
 
-use sql_traits::{errors::ReturnedValuesError, structs::ReturnedValue};
-use sqlparser::ast::{CreateTrigger, ObjectName};
+use sql_traits::{
+    errors::ReturnedValuesError,
+    structs::{PolicyClause, ReturnedValue, RowStatement},
+};
+use sqlparser::ast::{CreateTrigger, Expr, Function, ObjectName};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -15,6 +18,8 @@ use crate::{
     impls::{
         derived_writes::Chains,
         privileges::RoleTable,
+        role_set::RoleSet,
+        row_answers::RowAnswer,
         translator_impls::{
             HelperQueries,
             hidden_referenced_rows::{
@@ -26,6 +31,7 @@ use crate::{
         },
     },
     options::TableTrigger,
+    warnings::TranslationWarning,
 };
 
 /// The results a batch keeps, each read against a schema it names by
@@ -39,6 +45,8 @@ pub(crate) struct BatchCache {
     pub(crate) helper_queries: HelperQueries,
     /// Whether each table receives foreign key actions past its guards.
     pub(crate) key_action_receivers: KeyActionReceivers,
+    /// What the bodies of each schema write.
+    pub(crate) body_writes: KeptBodyWrites,
     /// The classes of the keys schemas bind bodies against.
     pub(crate) key_classes: KeyClasses,
     /// The captures each state of the replica keeps for body statements.
@@ -54,6 +62,19 @@ pub(crate) struct BatchCache {
     pub(crate) chains: Chains,
     /// What each role holds on each table.
     pub(crate) role_tables: RoleTables,
+    /// What row-level security applies to each table for each role.
+    pub(crate) row_answers: RowAnswers,
+    /// The policies that may hide each table's rows, for each role they are
+    /// settled for.
+    pub(crate) hiding_policies: RoleAnswers<Hiding>,
+    /// The acting roles each table's policies may hide rows from, for each
+    /// role they are settled for.
+    pub(crate) missing_rows: RoleAnswers<Option<RoleSet>>,
+    /// The message refusing each role what its policies on each table read.
+    pub(crate) refused_policy_reads: RoleAnswers<Option<String>>,
+    /// The conditions policies hold rows to, for each role they are settled
+    /// for.
+    pub(crate) policy_terms: PolicyTerms,
     /// The triggers the acting role never fires, by the address of the
     /// schema.
     pub(crate) unfired_triggers: BTreeMap<usize, Rc<Unfired>>,
@@ -61,6 +82,91 @@ pub(crate) struct BatchCache {
     pub(crate) keys: KeptKeys,
     /// Where each schema's foreign keys sit among them.
     pub(crate) key_indexes: KeyIndexes,
+    /// What calls reading no row expand to.
+    pub(crate) expansions: KeptExpansions,
+}
+
+/// The role a call is made or a body runs as, by address.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum KeptOwner {
+    /// A declared role.
+    Declared(usize),
+    /// The owner of a table whose owner is undeclared.
+    Undeclared,
+}
+
+/// A call reading no row, with all its expansion reads.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ExpansionKey {
+    pub(crate) call: Function,
+    pub(crate) caller: Option<KeptOwner>,
+    /// The addresses of the functions whose bodies the call is expanded into,
+    /// outermost first.
+    pub(crate) expanding: Vec<usize>,
+    /// Whether a call returning a set stays as written.
+    pub(crate) keep_sets: bool,
+    pub(crate) context: ExpansionContext,
+}
+
+/// What the expansion of a call reading no row reads of the context
+/// translating it, a role, a schema and a function by its address.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ExpansionContext {
+    pub(crate) role_in_force: Option<String>,
+    pub(crate) settled: bool,
+    pub(crate) running_as: Option<KeptOwner>,
+    pub(crate) firing_roles: Option<RoleSet>,
+    pub(crate) tests_firing_roles: bool,
+    /// Whether the expression holding the call is stored with its names
+    /// already found.
+    pub(crate) stored_expression: bool,
+    /// The functions being translated in place of a call, innermost first.
+    pub(crate) translating: Vec<usize>,
+    pub(crate) written_schema: Option<usize>,
+    pub(crate) schema_is_complete: bool,
+    pub(crate) subqueries_allowed: bool,
+    pub(crate) literal_casts_normalized: Option<bool>,
+}
+
+/// What a call expands to.
+#[derive(Clone)]
+pub(crate) struct KeptExpansion {
+    /// `None` for a body reading relations.
+    pub(crate) expression: Option<Expr>,
+    /// Whether the expression leaves a call to a function whose body reads
+    /// relations as written.
+    pub(crate) left_reading: bool,
+}
+
+/// The expansions of the calls to each helper, by the addresses of the schema
+/// and the helper.
+#[derive(Default, Clone)]
+pub(crate) struct KeptExpansions(BTreeMap<(usize, usize), Vec<(ExpansionKey, KeptExpansion)>>);
+
+impl KeptExpansions {
+    /// What is kept for the call `key` to the helper at `helper` against
+    /// `schema`.
+    pub(crate) fn of(
+        &self,
+        schema: usize,
+        helper: usize,
+        key: &ExpansionKey,
+    ) -> Option<&KeptExpansion> {
+        let kept = self.0.get(&(schema, helper))?;
+        kept.iter().find_map(|(kept, expansion)| (kept == key).then_some(expansion))
+    }
+
+    /// Keeps `expansion` for the call `key` to the helper at `helper` against
+    /// `schema`, which keeps none yet.
+    pub(crate) fn keep(
+        &mut self,
+        schema: usize,
+        helper: usize,
+        key: ExpansionKey,
+        expansion: KeptExpansion,
+    ) {
+        self.0.entry((schema, helper)).or_default().push((key, expansion));
+    }
 }
 
 impl BatchCache {
@@ -83,53 +189,6 @@ impl BatchCache {
     pub(crate) fn holds(&self, schema: usize) -> bool {
         self.schemas.contains(&schema)
     }
-
-    /// Takes the results every acting role reads alike, for the translation
-    /// of the same batch under another role, which holds the same schemas
-    /// alive.
-    pub(crate) fn take_role_independent(&mut self) -> RoleIndependent {
-        RoleIndependent {
-            returned_values: core::mem::take(&mut self.returned_values),
-            never_raises: core::mem::take(&mut self.never_raises),
-            chains: core::mem::take(&mut self.chains),
-            role_tables: core::mem::take(&mut self.role_tables),
-            keys: core::mem::take(&mut self.keys),
-            key_indexes: core::mem::take(&mut self.key_indexes),
-            key_classes: core::mem::take(&mut self.key_classes),
-        }
-    }
-
-    /// Adopts the results [`Self::take_role_independent`] took from the
-    /// translation of the same batch under another role.
-    pub(crate) fn adopt(&mut self, kept: RoleIndependent) {
-        self.returned_values = kept.returned_values;
-        self.never_raises = kept.never_raises;
-        self.chains = kept.chains;
-        self.role_tables = kept.role_tables;
-        self.keys = kept.keys;
-        self.key_indexes = kept.key_indexes;
-        self.key_classes = kept.key_classes;
-    }
-}
-
-/// The results of a [`BatchCache`] that read nothing of the acting role.
-#[derive(Default)]
-pub(crate) struct RoleIndependent {
-    returned_values: ReturnedValues,
-    never_raises: NeverRaises,
-    chains: Chains,
-    role_tables: RoleTables,
-    keys: KeptKeys,
-    key_indexes: KeyIndexes,
-    key_classes: KeyClasses,
-}
-
-impl RoleIndependent {
-    /// The classes of the keys schemas bind bodies against, which preparing
-    /// a batch fills before any translation reads them.
-    pub(crate) const fn key_classes(&mut self) -> &mut KeyClasses {
-        &mut self.key_classes
-    }
 }
 
 /// The class of the keys each schema bodies bind against binds, by the
@@ -147,9 +206,9 @@ impl KeyClasses {
         self.classes.get(&written).copied()
     }
 
-    /// The keys `class` binds.
-    pub(crate) fn bound(&self, class: usize) -> &BoundKeys {
-        &self.bound[class]
+    /// Gives the schema at `written` the class `class`, whose keys it binds.
+    pub(crate) fn class_as(&mut self, written: usize, class: usize) {
+        self.classes.insert(written, class);
     }
 
     /// Classes the schema at `written`, which binds `keys`.
@@ -179,6 +238,172 @@ impl RoleTables {
     /// `schema`.
     pub(crate) fn keep(&mut self, schema: usize, table: usize, role: usize, held: Rc<RoleTable>) {
         self.0.insert((schema, table, role), held);
+    }
+}
+
+/// The addresses of the schema, the table and the role a row-level security
+/// answer is kept for, no role for a caller holding none.
+type RowAnswerKey = (usize, usize, Option<usize>);
+
+/// What row-level security applies to each table for each role, by statement
+/// shape.
+#[derive(Default, Clone)]
+pub(crate) struct RowAnswers(BTreeMap<RowAnswerKey, Vec<(RowStatement, Rc<RowAnswer>)>>);
+
+impl RowAnswers {
+    /// What is kept for `statement` at `at`.
+    pub(crate) fn of(&self, at: RowAnswerKey, statement: RowStatement) -> Option<Rc<RowAnswer>> {
+        let (_, answer) = self.0.get(&at)?.iter().find(|(kept, _)| *kept == statement)?;
+        Some(Rc::clone(answer))
+    }
+
+    /// Keeps `answer` for `statement` at `at`.
+    pub(crate) fn keep(
+        &mut self,
+        at: RowAnswerKey,
+        statement: RowStatement,
+        answer: Rc<RowAnswer>,
+    ) {
+        self.0.entry(at).or_default().push((statement, answer));
+    }
+}
+
+/// The policies that may hide a table's rows from the acting role, permissive
+/// ones first, or `None` when the role reads every row.
+pub(crate) type Hiding = Option<Rc<[String]>>;
+
+/// The addresses of the schema and the table an answer is kept for.
+type TableAt = (usize, usize);
+
+/// An answer for each table, by the role in force it is settled for.
+#[derive(Clone)]
+pub(crate) struct RoleAnswers<T>(BTreeMap<TableAt, Vec<(Option<String>, T)>>);
+
+impl<T> Default for RoleAnswers<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T> RoleAnswers<T> {
+    /// What is kept for `role` at `at`.
+    pub(crate) fn of(&self, at: TableAt, role: Option<&str>) -> Option<&T> {
+        let (_, answer) = self.0.get(&at)?.iter().find(|(kept, _)| kept.as_deref() == role)?;
+        Some(answer)
+    }
+
+    /// Keeps `answer` for `role` at `at`.
+    pub(crate) fn keep(&mut self, at: TableAt, role: Option<&str>, answer: T) {
+        self.0.entry(at).or_default().push((role.map(str::to_owned), answer));
+    }
+}
+
+/// The addresses of the schema, the table and the policy a condition is kept
+/// for.
+pub(crate) type TermAt = (usize, usize, usize);
+
+/// What the translation of one clause of a policy reads past its schema.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TermKey {
+    pub(crate) clause: PolicyClause,
+    /// The roles the policy binds.
+    pub(crate) bound: RoleSet,
+    /// The role in force, and whether the answer is for it alone.
+    pub(crate) role: Option<String>,
+    pub(crate) settled: bool,
+    /// The address of the schema the statement was written against.
+    pub(crate) written: Option<usize>,
+    pub(crate) schema_is_complete: bool,
+    pub(crate) subqueries_allowed: bool,
+    pub(crate) literal_casts_normalized: bool,
+}
+
+/// A policy clause, each condition in it the role in force decides written as
+/// its value.
+#[derive(Clone)]
+struct DecidedTerm {
+    condition: Rc<Expr>,
+    /// Whether it draws a value anew on each evaluation, once asked.
+    redrawn: Option<bool>,
+}
+
+/// A policy clause as SQLite reads it, and the warnings translating it raised.
+pub(crate) type TranslatedTerm = Rc<(Expr, Vec<TranslationWarning>)>;
+
+/// The row a policy clause judges, the prefix naming it and what its columns
+/// stand for.
+#[derive(Clone, PartialEq)]
+struct JudgedRow {
+    prefix: Option<String>,
+    substitutions: Vec<(String, Expr)>,
+}
+
+/// The conditions the policies of each table hold a row to.
+#[derive(Default, Clone)]
+pub(crate) struct PolicyTerms {
+    decided: BTreeMap<TermAt, Vec<(TermKey, DecidedTerm)>>,
+    translated: BTreeMap<TermAt, Vec<(TermKey, JudgedRow, TranslatedTerm)>>,
+}
+
+impl PolicyTerms {
+    fn decided_at(&self, at: TermAt, key: &TermKey) -> Option<&DecidedTerm> {
+        self.decided.get(&at)?.iter().find_map(|(kept, term)| (kept == key).then_some(term))
+    }
+
+    /// The condition kept for `key` at `at`, before its translation.
+    pub(crate) fn decided(&self, at: TermAt, key: &TermKey) -> Option<Rc<Expr>> {
+        self.decided_at(at, key).map(|term| Rc::clone(&term.condition))
+    }
+
+    /// Whether the condition kept for `key` at `at` draws a value anew, when
+    /// known.
+    pub(crate) fn redrawn(&self, at: TermAt, key: &TermKey) -> Option<bool> {
+        self.decided_at(at, key)?.redrawn
+    }
+
+    /// Keeps `condition` for `key` at `at`.
+    pub(crate) fn keep_decided(&mut self, at: TermAt, key: TermKey, condition: Rc<Expr>) {
+        self.decided.entry(at).or_default().push((key, DecidedTerm { condition, redrawn: None }));
+    }
+
+    /// Keeps whether the condition kept for `key` at `at` draws a value anew.
+    pub(crate) fn keep_redrawn(&mut self, at: TermAt, key: &TermKey, redrawn: bool) {
+        let terms = self.decided.get_mut(&at).into_iter().flatten();
+        for (_, term) in terms.filter(|(kept, _)| kept == key) {
+            term.redrawn = Some(redrawn);
+        }
+    }
+
+    /// The translation kept for `key` at `at` over the row `prefix` names,
+    /// its columns standing for `substitutions`.
+    pub(crate) fn translated(
+        &self,
+        at: TermAt,
+        key: &TermKey,
+        prefix: Option<&str>,
+        substitutions: &[(String, Expr)],
+    ) -> Option<TranslatedTerm> {
+        self.translated.get(&at)?.iter().find_map(|(kept, row, term)| {
+            (kept == key
+                && row.prefix.as_deref() == prefix
+                && row.substitutions.as_slice() == substitutions)
+                .then(|| Rc::clone(term))
+        })
+    }
+
+    /// Keeps `term` for `key` at `at` over the row `prefix` names, its
+    /// columns standing for `substitutions`.
+    pub(crate) fn keep_translated(
+        &mut self,
+        at: TermAt,
+        key: TermKey,
+        prefix: Option<&str>,
+        substitutions: &[(String, Expr)],
+        term: TranslatedTerm,
+    ) {
+        let row =
+            JudgedRow { prefix: prefix.map(str::to_owned), substitutions: substitutions.to_vec() };
+        self.translated.entry(at).or_default().push((key, row, term));
     }
 }
 
@@ -215,40 +440,71 @@ impl KeyIndexes {
     }
 }
 
-/// Whether each table receives foreign key actions past its guards, by the
-/// address of the schema and the batch's triggers it was worked out against,
-/// the triggers deciding whom an action's triggers run as.
+/// Results by the address of the schema and the batch's triggers they were
+/// worked out against.
 #[derive(Default, Clone)]
-pub(crate) struct KeyActionReceivers(Vec<(usize, Vec<TableTrigger>, BTreeMap<TableKey, bool>)>);
+pub(crate) struct KeptByTriggers<V>(Vec<(usize, Vec<Rc<TableTrigger>>, V)>);
 
-impl KeyActionReceivers {
-    /// What is kept against `schema` and `triggers`.
-    pub(crate) fn of(
-        &self,
-        schema: usize,
-        triggers: &[TableTrigger],
-    ) -> Option<&BTreeMap<TableKey, bool>> {
+impl<V> KeptByTriggers<V> {
+    fn position(&self, schema: usize, triggers: &[Rc<TableTrigger>]) -> Option<usize> {
         self.0
             .iter()
-            .find(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
-            .map(|(_, _, receivers)| receivers)
+            .position(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
     }
 
-    /// Keeps `learned` against `schema` and `triggers`.
+    /// What is kept against `schema` and `triggers`.
+    pub(crate) fn of(&self, schema: usize, triggers: &[Rc<TableTrigger>]) -> Option<&V> {
+        self.position(schema, triggers).map(|position| &self.0[position].2)
+    }
+}
+
+/// Whether each table with invoker triggers receives foreign key actions past
+/// its guards, `false` for a table without one, the triggers deciding whom an
+/// action's triggers run as.
+pub(crate) type KeyActionReceivers = KeptByTriggers<BTreeMap<TableKey, bool>>;
+
+impl KeyActionReceivers {
+    /// Keeps `learned` against `schema` and `triggers`, beside what is kept.
+    pub(crate) fn extend(
+        &mut self,
+        schema: usize,
+        triggers: &[Rc<TableTrigger>],
+        learned: BTreeMap<TableKey, bool>,
+    ) {
+        match self.position(schema, triggers) {
+            Some(position) => self.0[position].2.extend(learned),
+            None => self.0.push((schema, triggers.to_vec(), learned)),
+        }
+    }
+}
+
+/// The tables, folded, a body writes, `None` for a body whose writes cannot
+/// be read.
+type Written = Option<BTreeSet<String>>;
+
+/// What the bodies of a schema write.
+#[derive(Default)]
+pub(crate) struct BodyWrites {
+    /// The table of each trigger of the batch running an invoker function,
+    /// with what that function writes, and each updatable view with the
+    /// relation a write to it reaches.
+    pub(crate) fired: Vec<(String, Written)>,
+    /// What each definer function writes, in the schema's order of them.
+    pub(crate) definers: Vec<Written>,
+}
+
+/// What the bodies of each schema write.
+pub(crate) type KeptBodyWrites = KeptByTriggers<Rc<BodyWrites>>;
+
+impl KeptBodyWrites {
+    /// Keeps `writes` against `schema` and `triggers`, which keep none yet.
     pub(crate) fn keep(
         &mut self,
         schema: usize,
-        triggers: &[TableTrigger],
-        learned: BTreeMap<TableKey, bool>,
+        triggers: &[Rc<TableTrigger>],
+        writes: Rc<BodyWrites>,
     ) {
-        match self
-            .0
-            .iter_mut()
-            .find(|(address, kept, _)| *address == schema && kept.as_slice() == triggers)
-        {
-            Some((_, _, receivers)) => receivers.extend(learned),
-            None => self.0.push((schema, triggers.to_vec(), learned)),
-        }
+        self.0.push((schema, triggers.to_vec(), writes));
     }
 }
 
@@ -273,11 +529,15 @@ pub(crate) struct BodyCaptures {
 
 /// Captures with the tables live bodies write and the triggers the batch
 /// leaves when they were decided.
-type KeptCaptures = (Rc<BTreeSet<String>>, Vec<TableTrigger>, Rc<Captures>);
+type KeptCaptures = (Rc<BTreeSet<String>>, Vec<Rc<TableTrigger>>, Rc<Captures>);
 
-/// Whether SQLite keeps no key into each table a key is bound to, with the
+/// Whether SQLite keeps no key into each target a key is bound to, with the
 /// triggers the batch leaves when it was answered.
-type NoKeys = (Vec<TableTrigger>, BTreeMap<TableKey, bool>);
+type NoKeys = (Vec<Rc<TableTrigger>>, BTreeMap<KeyTarget, bool>);
+
+/// The table a key references, with the columns it names where they decide
+/// whether SQLite keeps it.
+pub(crate) type KeyTarget = (TableKey, Vec<String>);
 
 /// A body, by the replica's address, the address of the function declaring
 /// it when the replica has one, and its folded name.
@@ -314,36 +574,36 @@ impl BodyCaptures {
         self.written_by.insert(body, written);
     }
 
-    /// Whether SQLite keeps no key into `table` in the replica at `replica`
+    /// Whether SQLite keeps no key into `target` in the replica at `replica`
     /// with the batch leaving `batch`, when kept.
     pub(crate) fn no_key(
         &self,
         replica: usize,
-        batch: &[TableTrigger],
-        table: &TableKey,
+        batch: &[Rc<TableTrigger>],
+        target: &KeyTarget,
     ) -> Option<bool> {
         self.no_keys
             .get(&replica)?
             .iter()
             .find(|(kept, _)| kept.as_slice() == batch)?
             .1
-            .get(table)
+            .get(target)
             .copied()
     }
 
-    /// Keeps whether SQLite keeps no key into `table`.
+    /// Keeps whether SQLite keeps no key into `target`.
     pub(crate) fn keep_no_key(
         &mut self,
         replica: usize,
-        batch: &[TableTrigger],
-        table: TableKey,
+        batch: &[Rc<TableTrigger>],
+        target: KeyTarget,
         answer: bool,
     ) {
         let kept = self.no_keys.entry(replica).or_default();
         if let Some((_, tables)) = kept.iter_mut().find(|(kept, _)| kept.as_slice() == batch) {
-            tables.insert(table, answer);
+            tables.insert(target, answer);
         } else {
-            kept.push((batch.to_vec(), BTreeMap::from([(table, answer)])));
+            kept.push((batch.to_vec(), BTreeMap::from([(target, answer)])));
         }
     }
 
@@ -353,7 +613,7 @@ impl BodyCaptures {
         &self,
         state: (usize, usize),
         observed: &BTreeSet<String>,
-        batch: &[TableTrigger],
+        batch: &[Rc<TableTrigger>],
     ) -> Option<Rc<Captures>> {
         self.captures
             .get(&state)?
@@ -369,7 +629,7 @@ impl BodyCaptures {
         &mut self,
         state: (usize, usize),
         observed: Rc<BTreeSet<String>>,
-        batch: &[TableTrigger],
+        batch: &[Rc<TableTrigger>],
         captures: Rc<Captures>,
     ) {
         self.captures.entry(state).or_default().push((observed, batch.to_vec(), captures));
@@ -379,10 +639,10 @@ impl BodyCaptures {
 /// Why each trigger's confined definer read proof leaves it to the server,
 /// or `None` where the proof keeps it, by the address of the schema it was
 /// proved against and the trigger, as written or by the address of the one
-/// the schema stores. Past the trigger and the schema, the proof reads only
-/// the acting role and the deployment the batch's options name.
+/// the schema stores, and by the acting role. Past those, the proof reads
+/// only the deployment the batch's options name.
 #[derive(Default, Clone)]
-pub(crate) struct UnconfinedDefinerReads(BTreeMap<usize, HeldReads>);
+pub(crate) struct UnconfinedDefinerReads(BTreeMap<(usize, String), HeldReads>);
 
 /// The reads [`UnconfinedDefinerReads`] keeps against one schema.
 #[derive(Default, Clone)]
@@ -409,27 +669,29 @@ impl<DB: sql_traits::traits::DatabaseLike> Clone for HeldTrigger<'_, DB> {
 impl<DB: sql_traits::traits::DatabaseLike> Copy for HeldTrigger<'_, DB> {}
 
 impl UnconfinedDefinerReads {
-    /// What is kept for `trigger` against `schema`.
+    /// What is kept for `trigger` against `schema` acting as `role`.
     pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         &self,
         schema: usize,
+        role: &str,
         trigger: HeldTrigger<'_, DB>,
     ) -> Option<&Option<String>> {
-        let held = self.0.get(&schema)?;
+        let held = self.0.get(&(schema, role.to_owned()))?;
         match trigger {
             HeldTrigger::Written(trigger) => held.written.get(trigger),
             HeldTrigger::Stored(trigger) => held.stored.get(&address(trigger)),
         }
     }
 
-    /// Keeps `unconfined` for `trigger` against `schema`.
+    /// Keeps `unconfined` for `trigger` against `schema` acting as `role`.
     pub(crate) fn keep<DB: sql_traits::traits::DatabaseLike>(
         &mut self,
         schema: usize,
+        role: &str,
         trigger: HeldTrigger<'_, DB>,
         unconfined: Option<String>,
     ) {
-        let held = self.0.entry(schema).or_default();
+        let held = self.0.entry((schema, role.to_owned())).or_default();
         match trigger {
             HeldTrigger::Written(trigger) => held.written.insert(trigger.clone(), unconfined),
             HeldTrigger::Stored(trigger) => held.stored.insert(address(trigger), unconfined),

@@ -8,9 +8,10 @@
 //! table for the duration of the `UPDATE`, with the event the body runs
 //! after, and every `BEFORE` or `AFTER UPDATE` trigger fires only on a row
 //! the marker table does not hold, since PostgreSQL fires no trigger for
-//! what a `BEFORE` trigger assigns. Those triggers name the marker table
-//! whether or not the table has a maintenance trigger yet, so one created
-//! later needs none of them translated again.
+//! what a `BEFORE` trigger assigns. They read the marker at `OLD.rowid`, which
+//! the body's write keeps where it moves the row. Those triggers name the
+//! marker table whether or not the table has a maintenance trigger yet, so one
+//! created later needs none of them translated again.
 //!
 //! The row-security guard on the table's `UPDATE` reads the marker too.
 //! PostgreSQL holds the row a `BEFORE INSERT` trigger returns to the `INSERT`
@@ -38,7 +39,11 @@
 //! CONFLICT` naming a conflict target, the inserts strict validation sends
 //! past the view, and not to a plain insert. The view marks right before its
 //! forwarding insert, whose `BEFORE INSERT` guard clears the mark, so a write
-//! a trigger of the forwarded row makes is held to the policies again.
+//! a trigger of the forwarded row makes is held to the policies again. A guard
+//! judging the row once its triggers have filled it runs last and leaves the
+//! mark to the view, which clears its own after the insert. An insert those
+//! triggers make past the view then passes the `SELECT` policies, which the
+//! server holds it to.
 //!
 //! The record table keeps per-row records a framed `AFTER UPDATE` trigger of
 //! [`trigger_slots`](super::trigger_slots) reads, cleared by a `BEFORE
@@ -59,7 +64,7 @@ use crate::{
     impls::{
         ast_builder,
         expr_helpers::is_null,
-        function_helpers::string_literal,
+        function_helpers::{simple_function_expr, string_literal},
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display, strip_folded_suffix,
         },
@@ -284,6 +289,25 @@ pub(crate) fn mark_forward(marker: &ObjectName) -> Statement {
 /// forwarded row.
 pub(crate) fn clear_forward(marker: &ObjectName) -> Statement {
     ast_builder::delete(marker.clone(), None)
+}
+
+/// Clears the latest mark [`mark_forward`] recorded, leaving the marks of the
+/// forwarding inserts it is nested in.
+pub(crate) fn clear_latest_forward(marker: &ObjectName) -> Statement {
+    let id = || Expr::Identifier(Ident::new("id"));
+    let latest = Expr::Subquery(Box::new(single_expr_query(
+        simple_function_expr("max", vec![id()], None),
+        from_relation(plain_table_factor(marker.clone())),
+        None,
+    )));
+    ast_builder::delete(
+        marker.clone(),
+        Some(Expr::BinaryOp {
+            left: Box::new(id()),
+            op: BinaryOperator::Eq,
+            right: Box::new(latest),
+        }),
+    )
 }
 
 /// The condition holding unless the view is forwarding a row.

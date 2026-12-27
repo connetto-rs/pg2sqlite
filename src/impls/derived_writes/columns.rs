@@ -2,7 +2,10 @@
 //! counts as read wherever a name in the statement could refer to it, and a
 //! whole row wherever the statement reads one without naming its columns.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 use core::ops::ControlFlow;
 
 use sql_traits::{
@@ -69,12 +72,15 @@ impl Columns {
 
     /// The columns of `read` a write changing these columns changes, each
     /// once, empty when both are whole rows or `read` reads only which rows
-    /// are there. Answers only what [`Self::meets`] admits.
-    pub(super) fn shared_with(&self, read: &Self) -> Vec<String> {
+    /// are there. A name of `read` missing from `held`, the columns of the
+    /// table, is left out. Answers only what [`Self::meets`] admits.
+    pub(super) fn shared_with(&self, read: &Self, held: &BTreeSet<Cow<'_, str>>) -> Vec<String> {
         match (self, read) {
             (Self::Row, Self::Row) => Vec::new(),
             (Self::Named(written), Self::Row) => written.iter().cloned().collect(),
-            (Self::Row, Self::Named(read)) => read.iter().cloned().collect(),
+            (Self::Row, Self::Named(read)) => {
+                read.iter().filter(|column| held.contains(column.as_str())).cloned().collect()
+            }
             (Self::Named(written), Self::Named(read)) => {
                 written.intersection(read).cloned().collect()
             }

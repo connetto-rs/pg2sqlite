@@ -13,7 +13,7 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{catalogs::BothCatalogs, translate::translate_default_on_server};
 
 fn translate_err(pg: &str) -> String {
     BothCatalogs::default()
@@ -45,11 +45,13 @@ fn to_json_with_the_wrong_arity_is_rejected() {
 /// statement is refused rather than failing on SQLite's BLOB refusal.
 #[test]
 fn a_json_constructor_over_a_vector_is_refused() {
-    let error = translate_err(
+    let error = translate_default_on_server(
         "CREATE EXTENSION vector;
          CREATE TABLE e (id INT PRIMARY KEY, v vector(3));
          SELECT json_build_array(v) FROM e;",
-    );
+    )
+    .expect_err("expected a translation error")
+    .to_string();
     assert!(error.contains("vector"), "the refusal must name the type: {error}");
 }
 

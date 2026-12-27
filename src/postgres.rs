@@ -1,5 +1,7 @@
 //! Translating a batch over the catalog of the PostgreSQL server it runs on.
 
+#[cfg(feature = "parity")]
+use alloc::rc::Rc;
 use core::fmt;
 
 use diesel::{
@@ -10,7 +12,7 @@ use diesel::{
 };
 use pg_diesel::{
     PgDieselDatabase,
-    database::{PgDatabaseBuildError, PgDieselDatabaseBuilder},
+    database::{PgDatabaseBuildError, PgDieselDatabaseBuilder, PgSharedObjects},
     v18::schema::pg_catalog::{pg_class::pg_class, pg_index::pg_index},
 };
 use sql_traits::structs::Deployment;
@@ -126,22 +128,20 @@ impl OnServer<'_, '_, '_> {
         batch.translate_with_manifest_over(options, |options| ServerIngestor::open(server, options))
     }
 
-    /// What [`Pg2Sqlite::translate_with_manifest_as`] answers.
+    /// The catalog the batch ends at beside what
+    /// [`Self::translate_with_manifest`] answers.
     ///
     /// # Errors
     ///
     /// Returns an error if the server refuses a statement, if reading its
-    /// catalog fails, or the first error translating as each role in turn
-    /// meets.
-    pub fn translate_with_manifest_as<'r>(
+    /// catalog fails, or if translation fails.
+    #[cfg(feature = "parity")]
+    pub(crate) fn translate_with_catalog(
         self,
         options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
-    ) -> Result<Vec<(TranslationReport, TranslationManifest)>, Error> {
+    ) -> Result<(Rc<PgDieselDatabase>, TranslationReport, TranslationManifest), Error> {
         let Self { batch, server } = self;
-        batch.translate_with_manifest_as_over(options, roles, |options| {
-            ServerIngestor::open(server, options)
-        })
+        batch.translate_with_catalog_over(options, |options| ServerIngestor::open(server, options))
     }
 
     /// What [`Pg2Sqlite::translate_to_sql`] answers.
@@ -338,6 +338,9 @@ pub(crate) struct ServerIngestor<'s> {
     database: String,
     schemas: &'s [String],
     open: bool,
+    /// The objects of the last snapshot, which the next one holds again where
+    /// no statement changed them.
+    shared: PgSharedObjects,
 }
 
 impl<'s> ServerIngestor<'s> {
@@ -361,7 +364,7 @@ impl<'s> ServerIngestor<'s> {
         if !setup.is_empty() {
             connection.batch_execute(&setup).map_err(|error| Error::Server(Box::new(error)))?;
         }
-        Ok(Self { connection, database, schemas, open: false })
+        Ok(Self { connection, database, schemas, open: false, shared: PgSharedObjects::default() })
     }
 
     /// The name of the newest index on `table`, quoted where PostgreSQL
@@ -408,14 +411,13 @@ impl Ingestion for ServerIngestor<'_> {
     }
 
     fn snapshot(&mut self) -> Result<PgDieselDatabase, Error> {
-        let Self { connection, database, schemas, open } = self;
-        let read = |connection: &mut PgConnection| {
-            PgDieselDatabase::try_from(
-                PgDieselDatabaseBuilder::default()
-                    .connection(connection)
-                    .catalog(&*database)
-                    .schemas(schemas.iter()),
-            )
+        let Self { connection, database, schemas, open, shared } = self;
+        let mut read = |connection: &mut PgConnection| {
+            PgDieselDatabaseBuilder::default()
+                .connection(connection)
+                .catalog(&*database)
+                .schemas(schemas.iter())
+                .read_shared(shared)
         };
         let database = if *open {
             read(connection)
@@ -433,5 +435,100 @@ impl Ingestion for ServerIngestor<'_> {
             return self.snapshot().map(Some);
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+    use core::{
+        ptr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use std::env;
+
+    use diesel::{Connection, connection::InstrumentationEvent};
+    use pg_diesel::{model_metadata::PgTable, test_support::Pool};
+    use sql_traits::traits::{DatabaseLike, TableLike};
+
+    use super::*;
+
+    /// The table `name` of `database`.
+    fn table<'database>(database: &'database PgDieselDatabase, name: &str) -> &'database PgTable {
+        database.tables().find(|table| table.table_name() == name).expect("the table is read")
+    }
+
+    #[test]
+    fn snapshots_hold_a_table_no_statement_changed_once() {
+        let pool = Pool::from_env(env::temp_dir()).expect("the pool opens");
+        let lease = pool.lease().expect("a cluster is leased");
+        let database = lease.create_database().expect("a database is created");
+        let mut connection = database.connect().expect("the database accepts a connection");
+        connection
+            .batch_execute("CREATE TABLE kept (id int); CREATE TABLE altered (id int);")
+            .expect("the tables are created");
+        let mut server = Server::new(&mut connection, ["public"]);
+        let mut ingestor = ServerIngestor::open(&mut server, &Pg2SqliteOptions::default())
+            .expect("the batch starts");
+
+        let first = ingestor.snapshot().expect("the first snapshot is read");
+        ingestor
+            .connection
+            .batch_execute("ALTER TABLE altered ADD COLUMN note text;")
+            .expect("the table changes");
+        let second = ingestor.snapshot().expect("the second snapshot is read");
+
+        assert!(ptr::eq(table(&first, "kept"), table(&second, "kept")));
+        let columns = |database| {
+            table(database, "altered").columns(database).expect("the table is held").count()
+        };
+        assert_eq!((columns(&first), columns(&second)), (1, 2));
+    }
+
+    #[test]
+    fn a_snapshot_reads_unchanged_built_in_rows_once() {
+        let pool = Pool::from_env(env::temp_dir()).expect("the pool opens");
+        let lease = pool.lease().expect("a cluster is leased");
+        let database = lease.create_database().expect("a database is created");
+        let mut connection = database.connect().expect("the database accepts a connection");
+        let mut server = Server::new(&mut connection, ["public"]);
+        let mut ingestor = ServerIngestor::open(&mut server, &Pg2SqliteOptions::default())
+            .expect("the batch starts");
+        ingestor.snapshot().expect("the first snapshot is read");
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&queries);
+        ingestor.connection.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+            if matches!(event, InstrumentationEvent::StartQuery { .. }) {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        ingestor.snapshot().expect("the second snapshot is read");
+        let beside_held = queries.swap(0, Ordering::Relaxed);
+        ingestor.shared = PgSharedObjects::default();
+        ingestor.snapshot().expect("the third snapshot is read");
+        let beside_none = queries.load(Ordering::Relaxed);
+
+        assert!(
+            beside_held < beside_none,
+            "{beside_held} queries, {beside_none} without held rows"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_over_a_closed_connection_is_a_failed_read() {
+        let pool = Pool::from_env(env::temp_dir()).expect("the pool opens");
+        let lease = pool.lease().expect("a cluster is leased");
+        let database = lease.create_database().expect("a database is created");
+        let mut connection = database.connect().expect("the database accepts a connection");
+        let mut server = Server::new(&mut connection, ["public"]);
+        let mut ingestor = ServerIngestor::open(&mut server, &Pg2SqliteOptions::default())
+            .expect("the batch starts");
+        ingestor
+            .connection
+            .batch_execute("SELECT pg_terminate_backend(pg_backend_pid())")
+            .expect_err("the server closes the connection");
+
+        assert!(matches!(ingestor.snapshot(), Err(Error::ServerRead(_))));
     }
 }

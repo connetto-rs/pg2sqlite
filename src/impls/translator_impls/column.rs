@@ -20,6 +20,7 @@ use crate::{
             typed_text_literal,
         },
         translator_impls::{
+            column_option::parenthesize_default,
             data_type::{
                 bit_binary_digits_check_expr, bit_exact_length_check_expr, bit_length,
                 bit_max_length_check_expr, character_length, character_length_bound_expr,
@@ -338,40 +339,25 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
                     .unwrap_or(o)
                     .translate_with_warnings(schema, options, emit);
             };
-            let expression = crate::impls::scope_context::bare_literals(
-                expr.clone(),
-                Some(declared.as_ref().spelled(schema).as_ref()),
-                schema,
+            let value = crate::impls::role_arms::raising_denials(
+                |options: &crate::options::TranslationContext<'_, DB>,
+                 emit: crate::warnings::WarningSink<'_>| {
+                    translated_default(column, (declared.as_ref(), expr), schema, options, emit)
+                },
                 options,
+                emit,
             )?;
-            let scaled = scaled_default(declared.as_ref(), &column.name, &expression, schema)?;
-            let default_expr = if is_uuid_data_type(declared.as_ref(), schema)
-                && is_blob_uuid_representation(options)
-            {
-                wrap_uuid_column_default(&column.name, scaled, options)?
-            } else {
-                scaled
-            };
-            let translated = ColumnOptionDef {
+            Ok(Some(ColumnOptionDef {
                 name: o.name.clone(),
-                option: ColumnOption::Default(default_expr),
-            }
-            .translate_with_warnings(schema, options, emit)?;
-            let source =
-                crate::impls::timezone::timestamp_awareness(expr, schema, options).ok().flatten();
-            crate::impls::shared_helpers::temporal_precision_replay_refusal(
-                expr,
-                declared.as_ref(),
-                schema,
-                options,
-            )?;
-            temporal_default(&column.data_type, translated, source, expr, schema, options)
+                option: ColumnOption::Default(parenthesize_default(value)),
+            }))
         })
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .flatten()
         .collect();
 
+    reject_role_reading_generation(&column.name, &translated_options, options)?;
     translated_options.extend(jsonb_collation(column, table, schema, options)?);
 
     for bound in declared_bound_checks(column, schema, options)? {
@@ -396,25 +382,78 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
+/// Refuses the generated column `name`, whose translated options are
+/// `translated`, when its expression calls the runtime role function.
+fn reject_role_reading_generation(
+    name: &Ident,
+    translated: &[ColumnOptionDef],
+    options: &crate::options::Pg2SqliteOptions,
+) -> Result<(), crate::errors::Error> {
+    for option in translated {
+        if let ColumnOption::Generated { generation_expr: Some(expr), .. } = &option.option {
+            crate::impls::session_variable::reject_runtime_role(
+                expr,
+                &format_args!("The generated column {name}"),
+                options,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The `DEFAULT` `written` for `column`, of the type `declared`, as the
+/// translated column evaluates it.
+///
+/// # Errors
+///
+/// Refuses a default that has no translation the column can hold.
+fn translated_default<DB: sql_traits::traits::DatabaseLike>(
+    column: &ColumnDef,
+    (declared, written): (&DB::DataType, &Expr),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let expression = crate::impls::scope_context::bare_literals(
+        written.clone(),
+        Some(declared.spelled(schema).as_ref()),
+        schema,
+        options,
+    )?;
+    let scaled = scaled_default(declared, &column.name, &expression, schema)?;
+    let default = if is_uuid_data_type(declared, schema) && is_blob_uuid_representation(options) {
+        wrap_uuid_column_default(&column.name, scaled, options)?
+    } else {
+        scaled
+    };
+    // SQLite refuses a subquery in a `DEFAULT`.
+    let options = &options.without_subqueries();
+    let translated = sqlparser_expr_eval::minimal_parentheses(default)
+        .translate_with_warnings(schema, options, emit)?;
+    let source =
+        crate::impls::timezone::timestamp_awareness(written, schema, options).ok().flatten();
+    crate::impls::shared_helpers::temporal_precision_replay_refusal(
+        written, declared, schema, options,
+    )?;
+    temporal_default(&column.data_type, translated, source, written, schema, options)
+}
+
 /// A temporal column's translated `DEFAULT` in the text the column holds,
 /// exactly as a written value would be converted, an instant read in the
 /// request's zone.
 fn temporal_default<DB: sql_traits::traits::DatabaseLike>(
     data_type: &DataType,
-    option: Option<ColumnOptionDef>,
+    mut value: Expr,
     source: Option<crate::impls::timezone::TimestampAwareness>,
     written: &Expr,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Option<ColumnOptionDef>, Error> {
+) -> Result<Expr, Error> {
     let Some(kind) = crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(
         crate::impls::type_kind::written_type(data_type, schema).as_ref(),
         schema,
     )) else {
-        return Ok(option);
-    };
-    let Some(ColumnOptionDef { name, option: ColumnOption::Default(mut value) }) = option else {
-        return Ok(option);
+        return Ok(value);
     };
     while let Expr::Nested(inner) = value {
         value = *inner;
@@ -426,7 +465,7 @@ fn temporal_default<DB: sql_traits::traits::DatabaseLike>(
         schema,
         options,
     )?;
-    let value = crate::impls::shared_helpers::convert_temporal_value(
+    crate::impls::shared_helpers::convert_temporal_value(
         kind,
         value,
         source,
@@ -434,13 +473,7 @@ fn temporal_default<DB: sql_traits::traits::DatabaseLike>(
         Some(written),
         Some("a temporal default"),
         Some(crate::impls::shared_helpers::ZoneSite { schema, options }),
-    )?;
-    Ok(Some(ColumnOptionDef {
-        name,
-        option: ColumnOption::Default(
-            crate::impls::translator_impls::column_option::parenthesize_default(value),
-        ),
-    }))
+    )
 }
 
 /// Every bound PostgreSQL enforces through the column's declared type, as
@@ -534,7 +567,7 @@ fn integer_range_bound<DB: sql_traits::traits::DatabaseLike>(
 /// It is dialect-specific in the AST, so it carries its keyword as a token
 /// and must be emitted immediately after `PRIMARY KEY`, which is the only
 /// place SQLite's grammar takes it.
-fn autoincrement_option() -> ColumnOptionDef {
+pub(crate) fn autoincrement_option() -> ColumnOptionDef {
     ColumnOptionDef {
         name: None,
         option: ColumnOption::DialectSpecific(vec![sqlparser::tokenizer::Token::make_keyword(
@@ -804,7 +837,10 @@ fn report_column_downgrades<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Where a downgrade of `column`, declared on `table`, happened.
-fn column_location(column: &ColumnDef, table: &ObjectName) -> crate::warnings::DowngradeLocation {
+pub(crate) fn column_location(
+    column: &ColumnDef,
+    table: &ObjectName,
+) -> crate::warnings::DowngradeLocation {
     crate::warnings::DowngradeLocation::Column {
         table: last_ident_value_or_display(table),
         column: column.name.value.clone(),

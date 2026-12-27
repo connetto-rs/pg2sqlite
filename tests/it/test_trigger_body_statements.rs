@@ -132,6 +132,29 @@ fn found_after_a_write_through_a_view_is_refused() {
     assert!(error.to_string().contains("lands on a view"), "{error}");
 }
 
+/// A second run of a volatile call may answer other rows than the first.
+#[test]
+fn found_after_a_read_calling_a_volatile_function_is_refused() {
+    let declared = format!(
+        "{TABLE} CREATE FUNCTION draw(low float8) RETURNS float8 LANGUAGE sql STABLE \
+         AS $$ SELECT low + random() $$;"
+    );
+    for (schema, read, called) in [
+        (TABLE, "PERFORM 1 FROM r WHERE random() < 0.5;", "random"),
+        (TABLE, "PERFORM count(*) FROM r HAVING random() < 0.5;", "random"),
+        (TABLE, "PERFORM gen_random_uuid() FROM r;", "gen_random_uuid"),
+        (declared.as_str(), "PERFORM 1 FROM r WHERE draw(0) < 0.5;", "random"),
+    ] {
+        let error = translate_body_over(
+            schema,
+            "",
+            &format!("{read} IF FOUND THEN RAISE EXCEPTION 'found'; END IF;"),
+        )
+        .expect_err(read);
+        assert!(error.to_string().contains(&format!("calls `{called}` a second time")), "{error}");
+    }
+}
+
 /// A binding that reads one a write made unreadable fails only where it is
 /// read.
 #[test]

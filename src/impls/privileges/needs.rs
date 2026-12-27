@@ -30,11 +30,14 @@ use crate::{
     errors::Error,
     impls::{
         expr_helpers::for_each_child_expr,
-        object_name::{last_ident, last_ident_value_or_display, resolve_translation_table},
-        query_builder::{make_query, make_simple_select, plain_table_factor},
+        object_name::{
+            last_ident, last_ident_value_or_display, resolve_translation_table, stored_table_name,
+        },
+        query_builder::{from_relation, make_query, make_simple_select, plain_table_factor},
         shared_helpers::join_constraint_ref,
         translator_impls::insert::row_width,
     },
+    options::TranslationContext,
 };
 
 type Role<DB> = <DB as DatabaseLike>::Role;
@@ -70,6 +73,57 @@ pub(crate) fn unheld_table<'s, DB: sql_traits::traits::DatabaseLike>(
         }
     }
     Ok(None)
+}
+
+/// The first table on which `role` lacks a privilege the subqueries of
+/// `condition`, a policy's on `table`, need. The row judged needs none, since
+/// PostgreSQL checks the columns the statement itself reads of it.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(crate) fn unheld_by_policy<'s, DB: sql_traits::traits::DatabaseLike>(
+    condition: &Expr,
+    table: &'s Table<DB>,
+    role: &Role<DB>,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<&'s Table<DB>>, Error> {
+    let judged = from_relation(plain_table_factor(stored_table_name(table)));
+    let mut needs = Needs { schema, tables: Vec::new(), named: Vec::new(), ctes: Vec::new() };
+    needs.written_root(&reads_query(Vec::new(), judged, Some(condition.clone())), 1)?;
+    for (read, need) in needs.tables {
+        if !core::ptr::eq(read, table)
+            && !need.held_by(&*RoleTable::kept(read, role, schema, options)?)
+        {
+            return Ok(Some(read));
+        }
+    }
+    Ok(None)
+}
+
+/// The columns of `table` that `insert` reads, folded, which PostgreSQL
+/// checks `SELECT` on.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(crate) fn columns_read<DB: sql_traits::traits::DatabaseLike>(
+    insert: &Insert,
+    table: &Table<DB>,
+    schema: &DB,
+) -> Result<BTreeSet<String>, Error> {
+    let mut needs = Needs { schema, tables: Vec::new(), named: Vec::new(), ctes: Vec::new() };
+    needs.insert(insert)?;
+    let need = needs.tables.into_iter().find(|(listed, _)| core::ptr::eq(*listed, table));
+    let Some((_, need)) = need else { return Ok(BTreeSet::new()) };
+    if need.select_all {
+        return Ok(table
+            .columns(schema)?
+            .map(|column| column.column_name().to_lowercase())
+            .collect());
+    }
+    Ok(need.select)
 }
 
 /// What one table needs.
@@ -470,9 +524,14 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Needs<'s, DB> {
                 read.extend(update.selection.iter().cloned());
             }
         }
-        read.extend(returned(insert.returning.as_deref()));
-        if read.is_empty() {
-            return Ok(());
+        let returned = returned(insert.returning.as_deref());
+        if insert
+            .returning
+            .iter()
+            .flatten()
+            .any(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)))
+        {
+            self.need(table).select_all = true;
         }
         let aliased = |alias: Option<Ident>| {
             let mut factor = plain_table_factor(name.clone());
@@ -482,11 +541,16 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Needs<'s, DB> {
             }
             TableWithJoins { relation: factor, joins: Vec::new() }
         };
-        let relations = vec![
-            aliased(insert.table_alias.as_ref().map(|alias| alias.alias.clone())),
-            aliased(Some(Ident::new("excluded"))),
-        ];
-        self.written_root(&reads_query(read, relations, None), 2)
+        let target = || aliased(insert.table_alias.as_ref().map(|alias| alias.alias.clone()));
+        if !read.is_empty() {
+            let relations = vec![target(), aliased(Some(Ident::new("excluded")))];
+            self.written_root(&reads_query(read, relations, None), 2)?;
+        }
+        // `RETURNING` sees the written row alone, never `excluded`.
+        if !returned.is_empty() {
+            self.written_root(&reads_query(returned, vec![target()], None), 1)?;
+        }
+        Ok(())
     }
 
     fn update(&mut self, update: &Update) -> Result<(), Error> {

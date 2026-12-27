@@ -213,3 +213,53 @@ fn savepoints_keep_their_selected_writes_inside_the_source_transaction() {
         .expect("attached rows");
     assert_eq!((notes, papers), (vec![2], vec![2]));
 }
+
+/// However the files are opened, a trigger on a shared table runs the last
+/// body its function was given.
+#[test]
+fn every_opening_fires_the_last_version_of_a_trigger_on_a_shared_table() {
+    let noting = |factor: i32| {
+        format!(
+            "CREATE OR REPLACE FUNCTION note_paper() RETURNS trigger AS $$
+             BEGIN INSERT INTO notes VALUES(NEW.id * {factor}); RETURN NEW; END;
+             $$ LANGUAGE plpgsql;"
+        )
+    };
+    let script = translated(&format!(
+        "CREATE TABLE notes(id INT PRIMARY KEY);
+         CREATE TABLE papers(id INT PRIMARY KEY, body TEXT NOT NULL);
+         {}
+         CREATE TRIGGER paper_note AFTER INSERT ON papers FOR EACH ROW
+             EXECUTE FUNCTION note_paper();
+         {}
+         INSERT INTO papers VALUES(1, 'seed');
+         {}",
+        noting(1),
+        noting(10),
+        noting(100),
+    ));
+    let files = tempfile::TempDir::new().expect("files");
+    let noted_after = |connection: &mut SqliteConnection, id: i32| {
+        diesel::insert_into(schema::papers::table)
+            .values((schema::papers::id.eq(id), schema::papers::body.eq("later")))
+            .execute(connection)
+            .expect("write the shared table");
+        schema::notes::table
+            .select(schema::notes::id)
+            .order(schema::notes::id)
+            .load::<i32>(connection)
+            .expect("notes")
+    };
+    {
+        let mut both = initialized(&files, &script, FreshFiles::Both);
+        assert_eq!(noted_after(&mut both, 2), [10, 200]);
+    }
+    {
+        let mut reopened = connection(&files, "main.db");
+        run(&mut reopened, script.connect().expect("connection part"));
+        assert_eq!(noted_after(&mut reopened, 3), [10, 200, 300]);
+    }
+    let mut second = second_connection(&files);
+    run(&mut second, script.initialize(FreshFiles::Main).expect("main-only initialization"));
+    assert_eq!(noted_after(&mut second, 4), [400]);
+}

@@ -236,9 +236,13 @@ fn run_translate(mut state: AppState, pg_sql: &str, opts: &state::WebOptions) {
         Ok(output) => {
             let session_var_funcs: Vec<String> =
                 opts.session_variables.iter().map(|entry| entry.function.clone()).collect();
-            let apply_result =
-                db::reopen(&session_var_funcs, opts.replica_functions, &output.functions)
-                    .and_then(|()| db::run_script(&output.sqlite_sql));
+            let apply_result = db::reopen(
+                opts.role_function(),
+                &session_var_funcs,
+                opts.replica_functions,
+                &output.functions,
+            )
+            .and_then(|()| db::run_script(&output.sqlite_sql));
             if let Err(e) = &apply_result {
                 log::warn!("apply to in-memory SQLite failed: {e}");
             }

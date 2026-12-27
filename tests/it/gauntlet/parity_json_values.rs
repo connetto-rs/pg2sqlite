@@ -216,3 +216,109 @@ fn json_constructors_convert_every_argument_as_postgresql_does() {
         .collect();
     assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
 }
+
+/// `json_object` and `jsonb_object` read an object out of text arrays, in
+/// pairs or as two arrays side by side.
+#[test]
+fn json_object_reads_text_arrays_as_postgresql_does() {
+    let mut pg = setup_pg();
+    let mut sqlite = setup_sqlite();
+    let one = Rows::One(1).filter();
+    let null_row = Rows::One(3).filter();
+    let all = Rows::All.filter();
+    let arguments = [
+        ("ARRAY['a', '1', 'b', NULL]", &one),
+        ("ARRAY['a', s, 'b', '']", &one),
+        ("ARRAY['z', '1', 'a', '2', 'z', '3']", &one),
+        ("ARRAY[['a', '1'], ['b', NULL]]", &one),
+        ("ARRAY[]::text[]", &one),
+        ("NULL::text[]", &one),
+        ("ARRAY['a', 'b'], ARRAY['1', NULL]", &one),
+        ("ARRAY['z', 'a', 'z'], ARRAY['1', '2', '3']", &one),
+        ("ARRAY[]::text[], ARRAY[]::text[]", &one),
+        ("ARRAY['a'], NULL::text[]", &one),
+        ("NULL::text[], ARRAY['a']", &one),
+        ("ARRAY['id', s]", &null_row),
+        ("array_agg(id::text ORDER BY id), array_agg(s ORDER BY id)", &all),
+    ];
+    // Each reads a column, since PostgreSQL folds a call over constants and
+    // raises while planning it.
+    let failing = [
+        ("ARRAY[s]", "array must have even number of elements"),
+        ("ARRAY[NULL, s]", "null value not allowed for object key"),
+        ("ARRAY[[s, '1', '2']]", "array must have two columns"),
+        ("ARRAY[s, 'b'], ARRAY['1']", "mismatched array dimensions"),
+        ("ARRAY[s, NULL], ARRAY['1', '2']", "null value not allowed for object key"),
+        ("ARRAY[[s, 'b']], ARRAY[['1', '2']]", "wrong number of array subscripts"),
+    ];
+
+    let mut mismatches = Vec::new();
+    for constructor in ["json_object", "jsonb_object"] {
+        for (argument, filter) in arguments {
+            let expression = format!("{constructor}({argument})");
+            let expected = postgres_answer(pg.connection(), &expression, filter);
+            let actual = sqlite_answer(pg.connection(), &mut sqlite, &expression, filter);
+            if actual.as_ref() != Ok(&expected) {
+                mismatches.push(format!("{expression}: {expected:?} against {actual:?}"));
+            }
+        }
+        for (argument, message) in failing {
+            let expression = format!("{constructor}({argument})");
+            // The probe is a constructor call, which the DSL has no function
+            // for.
+            let refused =
+                diesel::sql_query(format!("SELECT {expression}::text AS val FROM json_vals {one}"))
+                    .get_result::<Val>(pg.connection())
+                    .err()
+                    .map(|error| error.to_string());
+            let actual = sqlite_answer(pg.connection(), &mut sqlite, &expression, &one);
+            if refused.as_deref() != Some(message)
+                || !actual.as_ref().is_err_and(|error| error.contains(message))
+            {
+                mismatches.push(format!("{expression}: {refused:?} against {actual:?}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+}
+
+/// The call with no argument reads no array, so it needs no representation
+/// for them, while a call over one does.
+#[test]
+fn json_object_needs_an_array_representation_only_for_arrays() {
+    let mut pg = setup_pg();
+    let mut sqlite = setup_sqlite();
+    let filter = Rows::One(1).filter();
+    let expected = postgres_answer(pg.connection(), "json_object()", &filter);
+    let actual = sqlite_answer(pg.connection(), &mut sqlite, "json_object()", &filter);
+    assert_eq!(actual, Ok(expected));
+
+    let translate = |expression: &str| {
+        BothCatalogs::default()
+            .sql(&format!("SELECT {expression};"))
+            .expect("parse probe")
+            .translate_to_sql(&Pg2SqliteOptions::default())
+    };
+    translate("json_object()").expect("no array to store");
+    let refusal = translate("json_object(ARRAY['a', '1'])").expect_err("an array").to_string();
+    assert!(refusal.contains("with_array_representation"), "{refusal}");
+}
+
+/// The forms with no array to read are refused, naming what to write.
+#[test]
+fn json_object_refuses_what_it_cannot_read() {
+    for (expression, hint) in [
+        ("json_object('{a,1}')", "ARRAY[...]"),
+        ("json_object('{a}', '{1}')", "json_build_object"),
+        ("json_object('a': 1)", "json_build_object"),
+        ("json_object(ARRAY['a', random()::text])", "random"),
+    ] {
+        let refusal = BothCatalogs::default()
+            .sql(&format!("SELECT {expression};"))
+            .expect("parse probe")
+            .translate_to_sql(&options())
+            .expect_err(expression)
+            .to_string();
+        assert!(refusal.contains(hint), "{expression}: {refusal}");
+    }
+}

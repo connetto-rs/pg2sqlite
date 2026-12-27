@@ -71,13 +71,18 @@ pub(crate) fn trigger_definition(
         condition,
         exec_body: None,
         statements_as: false,
-        statements: Some(ConditionalStatements::BeginEnd(BeginEndStatements {
-            begin_token: keyword_token("BEGIN", Keyword::BEGIN),
-            statements,
-            end_token: keyword_token("END", Keyword::END),
-        })),
+        statements: Some(begin_end(statements)),
         characteristics: None,
     }
+}
+
+/// `BEGIN statements END`.
+pub(crate) fn begin_end(statements: Vec<Statement>) -> ConditionalStatements {
+    ConditionalStatements::BeginEnd(BeginEndStatements {
+        begin_token: keyword_token("BEGIN", Keyword::BEGIN),
+        statements,
+        end_token: keyword_token("END", Keyword::END),
+    })
 }
 
 pub(crate) fn insert(table: ObjectName, columns: Vec<ObjectName>, source: Query) -> Statement {

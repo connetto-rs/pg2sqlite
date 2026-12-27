@@ -2,7 +2,10 @@
 
 use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
-use super::deployment::{caller, deployment, scalar};
+use super::{
+    acting::ActingAs,
+    deployment::{caller, deployment, scalar},
+};
 
 /// The options of the standard RLS fixtures, whose policies read
 /// `app.user_id` through `current_app_user`. UUID columns are stored as
@@ -33,5 +36,5 @@ pub fn options(acting: &str, department: bool) -> Pg2SqliteOptions {
             .with_deployment(deployment([acting], [caller("app.user_id", "uuid")]))
             .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
     }
-    options.with_acting_role(acting)
+    options.acting_as(acting)
 }

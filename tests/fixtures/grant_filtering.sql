@@ -1,6 +1,7 @@
 -- Test fixture for grant-based table filtering
--- Tables without grants are omitted, SELECT-only tables get a read-only view
--- with exemptible backing guards, and writable tables get full RLS triggers.
+-- Tables without grants stay empty and refuse every read, SELECT-only tables
+-- get a read-only view with exemptible backing guards, and writable tables get
+-- full RLS triggers.
 
 -- Create the application role
 CREATE ROLE app_user;
@@ -15,7 +16,6 @@ CREATE TABLE audit_logs (
     event_type TEXT NOT NULL,
     payload TEXT
 );
--- No grants to app_user means this table won't be created in SQLite
 
 -- Table 2: Read-only reference table (SELECT only for app_user)
 CREATE TABLE users (

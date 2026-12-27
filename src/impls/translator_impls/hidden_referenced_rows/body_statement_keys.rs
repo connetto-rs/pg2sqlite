@@ -8,7 +8,8 @@ use sql_traits::{
     traits::{ColumnLike, ForeignKeyLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    ConstraintReferenceMatchKind, Ident, ObjectName, ReferentialAction, Statement, TriggerEvent,
+    ConstraintReferenceMatchKind, FunctionSecurity, Ident, ObjectName, ReferentialAction,
+    Statement, TriggerEvent,
 };
 
 use super::{Key, Names, Parts, no_sqlite_key, quoted_name, sqlite, string_literal};
@@ -69,7 +70,7 @@ fn written_by<DB: sql_traits::traits::DatabaseLike>(
 /// sets only while the cache holds `schema`.
 ///
 /// The live bodies are those of the live triggers and of the definer functions
-/// the acting role may execute, every definer function when the translation
+/// some acting role may execute, every definer function when the translation
 /// names no acting role. A call made outside a body needs the acting role's
 /// `EXECUTE`, and the bodies a body calls count with it.
 fn observed<DB: sql_traits::traits::DatabaseLike>(
@@ -102,18 +103,23 @@ fn observed<DB: sql_traits::traits::DatabaseLike>(
             include(function, crate::impls::trigger_function::trigger_function(schema, function)?);
         }
     }
-    let mut acting = None;
+    let mut served = None;
     for function in schema.functions() {
-        if definer::returns_trigger(function, schema)
+        if function.security_mode() != FunctionSecurity::Definer
+            || definer::returns_trigger(function, schema)
             || definer::definer_owner(function, schema)?.is_none()
         {
             continue;
         }
-        let role = match acting {
-            Some(role) => role,
-            None => *acting.insert(crate::impls::session_variable::acting_role(schema, options)?),
+        let roles = match &served {
+            Some(roles) => roles,
+            None => served.insert(crate::impls::session_variable::served_roles(schema, options)?),
         };
-        if role.map_or(Ok(true), |role| function.can_execute(role, schema))? {
+        let mut called = roles.is_empty();
+        for role in roles {
+            called = called || function.can_execute(*role, schema)?;
+        }
+        if called {
             include(&target_object_name(&function.target_name()), Some(function));
         }
     }
@@ -281,8 +287,6 @@ struct Capture {
     table: ObjectName,
     /// Where the key sits among the keys its table declares.
     position: usize,
-    /// The table the key references.
-    referenced_table: ObjectName,
     temporary: bool,
     name: String,
     names: Names,
@@ -344,7 +348,6 @@ impl Capture {
         let capture = Self {
             table: stored_table_name(key.table),
             position,
-            referenced_table: stored_table_name(parent),
             temporary: key.table.is_temporary(),
             name: key.name().to_owned(),
             names,
@@ -747,15 +750,27 @@ impl Captures {
         let cache = options.batch_cache();
         let held = cache.borrow().holds(replica);
         let mut no_key = |key: &super::ForeignKey<DB>| {
-            let name = super::super::trigger_slots::table_key(&target_object_name(
+            let table = super::super::trigger_slots::table_key(&target_object_name(
                 &key.referenced_table_name(),
             ));
+            // The columns decide only where the acting roles read different
+            // ones.
+            let columns = if options.get_runtime_role_function().is_some() {
+                key.referenced_column_names().map(|(name, _)| name.to_owned()).collect()
+            } else {
+                Vec::new()
+            };
+            let name = (table, columns);
             let kept = held.then(|| cache.borrow().body_captures.no_key(replica, batch, &name));
             if let Some(Some(answer)) = kept {
                 return Ok(answer);
             }
-            let answer =
-                no_sqlite_key(&target_object_name(&key.referenced_table_name()), schema, options)?;
+            let answer = no_sqlite_key(
+                &target_object_name(&key.referenced_table_name()),
+                key.referenced_column_names(),
+                schema,
+                options,
+            )?;
             if held {
                 cache.borrow_mut().body_captures.keep_no_key(replica, batch, name, answer);
             }
@@ -776,21 +791,24 @@ impl Captures {
         Ok(Self(captures))
     }
 
+    /// Whether no key is captured, so no body statement checks one.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// The captures of the keys `table` declares.
     fn of_table<'c, T: TableLike>(&'c self, table: &'c T) -> impl Iterator<Item = &'c Capture> {
         let table = stored_table_name(table);
         self.0.iter().filter(move |capture| capture.table == table)
     }
 
-    /// The tables carrying an object of a capture one of `self` and `other`
-    /// keeps and the other does not.
+    /// The tables declaring the key of a capture one of `self` and `other`
+    /// keeps and the other does not, whose translation creates its objects.
     pub(crate) fn moved<'c>(&'c self, other: &'c Self) -> impl Iterator<Item = &'c ObjectName> {
         let only = |kept: &'c Self, other: &'c Self| {
             kept.0.iter().filter(move |capture| !other.0.contains(capture))
         };
-        only(self, other)
-            .chain(only(other, self))
-            .flat_map(|capture| [&capture.table, &capture.referenced_table])
+        only(self, other).chain(only(other, self)).map(|capture| &capture.table)
     }
 }
 
@@ -822,7 +840,7 @@ pub(crate) fn checks<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
-    if Captures::of(schema, options)?.0.is_empty() {
+    if Captures::of(schema, options)?.is_empty() {
         return Ok(Vec::new());
     }
     sqlite(&format!("INSERT INTO {CHECKS} (frame) VALUES ({});", active_frame()), |parser| {

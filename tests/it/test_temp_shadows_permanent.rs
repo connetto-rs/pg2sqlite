@@ -1,6 +1,10 @@
+use diesel::connection::SimpleConnection;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{catalogs::BothCatalogs, run_translated::run_translated_default};
+use crate::helpers::{
+    catalogs::BothCatalogs,
+    run_translated::{run_translated_default, run_translated_on},
+};
 
 #[test]
 fn temporary_trigger_cannot_write_a_shadowed_permanent_table() {
@@ -39,6 +43,75 @@ fn dropping_shadowing_index_preserves_permanent_unique_index() {
          SELECT count(*) FROM public.scratch UNION ALL SELECT count(*) FROM scratch;",
     );
     assert_eq!(rows, vec![Some("2".to_string()), Some("3".to_string())]);
+}
+
+#[test]
+fn dropping_a_qualified_index_preserves_the_temporary_one_shadowing_it() {
+    let rows = run_translated_default(
+        "CREATE TABLE scratch (id INTEGER, tag INTEGER);
+         CREATE TEMP TABLE scratch (id INTEGER, tag INTEGER);
+         CREATE UNIQUE INDEX scratch_id ON public.scratch(id);
+         CREATE UNIQUE INDEX scratch_id ON scratch(tag);
+         DROP INDEX public.scratch_id;
+         INSERT INTO public.scratch VALUES (1,10),(1,20),(2,10) ON CONFLICT DO NOTHING;
+         INSERT INTO scratch VALUES (1,10),(1,20),(2,10) ON CONFLICT DO NOTHING;
+         SELECT count(*) FROM public.scratch UNION ALL SELECT count(*) FROM scratch;",
+    );
+    assert_eq!(rows, vec![Some("3".to_string()), Some("2".to_string())]);
+}
+
+/// PostgreSQL 18.7 keeps the unique key of the index left standing, whichever
+/// of the two the statement drops.
+#[test]
+fn dropping_a_nulls_not_distinct_index_leaves_its_namesake_enforcing() {
+    let unique = "NULLS NOT DISTINCT";
+    for (lasting, passing, drop, kept) in [
+        (unique, unique, "DROP INDEX public.shared_name", ["2", "1"]),
+        (unique, unique, "DROP INDEX shared_name", ["1", "2"]),
+        (unique, unique, "DROP INDEX pg_temp.shared_name", ["1", "2"]),
+        (unique, "", "DROP INDEX shared_name", ["1", "2"]),
+        ("", unique, "DROP INDEX public.shared_name", ["2", "1"]),
+    ] {
+        let rows = run_translated_default(&format!(
+            "CREATE TABLE lasting (id INTEGER, tag INTEGER);
+             CREATE TEMP TABLE passing (id INTEGER, tag INTEGER);
+             CREATE UNIQUE INDEX shared_name ON lasting(id) {lasting};
+             CREATE UNIQUE INDEX shared_name ON passing(tag) {passing};
+             {drop};
+             INSERT INTO lasting VALUES (NULL,1),(NULL,2) ON CONFLICT DO NOTHING;
+             INSERT INTO passing VALUES (1,NULL),(2,NULL) ON CONFLICT DO NOTHING;
+             SELECT count(*) FROM lasting UNION ALL SELECT count(*) FROM passing;"
+        ));
+        assert_eq!(rows, kept.map(|count| Some(count.to_owned())), "{lasting} {passing} {drop}");
+    }
+}
+
+#[test]
+fn an_attached_index_keeps_its_database_beside_a_temporary_namesake() {
+    let indexes = [
+        "CREATE UNIQUE INDEX shared_name ON lasting(id);",
+        "CREATE UNIQUE INDEX shared_name ON passing(tag);",
+    ];
+    for [first, second] in [indexes, [indexes[1], indexes[0]]] {
+        let mut connection = crate::helpers::establish_connection();
+        connection.batch_execute("ATTACH ':memory:' AS shared").expect("attach");
+        let rows = run_translated_on(
+            &mut connection,
+            &format!(
+                "CREATE TABLE lasting (id INTEGER, tag INTEGER);
+                 CREATE TEMP TABLE passing (id INTEGER, tag INTEGER);
+                 {first} {second}
+                 INSERT INTO lasting VALUES (1,10),(1,20) ON CONFLICT DO NOTHING;
+                 DROP INDEX public.shared_name;
+                 INSERT INTO lasting VALUES (1,30);
+                 INSERT INTO passing VALUES (1,10),(2,10) ON CONFLICT DO NOTHING;
+                 SELECT count(*) FROM lasting UNION ALL SELECT count(*) FROM passing;"
+            ),
+            &Pg2SqliteOptions::default().with_attached_tables("shared", ["lasting"]),
+            &[],
+        );
+        assert_eq!(rows, vec![Some("2".to_string()), Some("1".to_string())]);
+    }
 }
 
 #[test]
@@ -214,4 +287,30 @@ fn a_view_reading_a_temporary_table_shadows_the_permanent_view() {
          SELECT id FROM v UNION ALL SELECT id FROM public.v;",
     );
     assert_eq!(rows, [Some("2".to_owned()), Some("1".to_owned())]);
+}
+
+/// PostgreSQL 18 fires the trigger left standing, whichever of the two the
+/// statement drops.
+#[test]
+fn dropping_a_trigger_leaves_its_namesake_on_the_other_table_firing() {
+    for (dropped, kept) in [("public", "temporary"), ("pg_temp", "permanent")] {
+        let rows = run_translated_default(&format!(
+            "CREATE TABLE log (entry TEXT);
+             CREATE FUNCTION log_permanent() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO log VALUES ('permanent'); RETURN NEW; END $$;
+             CREATE FUNCTION log_temporary() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO log VALUES ('temporary'); RETURN NEW; END $$;
+             CREATE TABLE scratch (id INTEGER);
+             CREATE TRIGGER logs AFTER INSERT ON scratch
+                 FOR EACH ROW EXECUTE FUNCTION log_permanent();
+             CREATE TEMP TABLE scratch (id INTEGER);
+             CREATE TRIGGER logs AFTER INSERT ON pg_temp.scratch
+                 FOR EACH ROW EXECUTE FUNCTION log_temporary();
+             DROP TRIGGER logs ON {dropped}.scratch;
+             INSERT INTO public.scratch VALUES (1);
+             INSERT INTO pg_temp.scratch VALUES (1);
+             SELECT entry FROM log;"
+        ));
+        assert_eq!(rows, vec![Some(kept.to_owned())], "dropped on {dropped}");
+    }
 }

@@ -8,7 +8,10 @@ use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 const RUNS: &str = "
 CREATE ROLE app;
@@ -29,7 +32,7 @@ const BODY: &str = "SELECT 'measured'::text FROM runs run WHERE run.id = checked
 
 fn options() -> Pg2SqliteOptions {
     let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
-    Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role("app")
+    Pg2SqliteOptions::default().with_deployment(deployment).acting_as("app")
 }
 
 /// `run_deviations` declared with `attributes` over `body`.

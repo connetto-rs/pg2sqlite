@@ -12,7 +12,7 @@ use pg2sqlite::{
 };
 use sqlstate::pg;
 
-use crate::helpers::{self, catalogs::BothCatalogs, deployment::deployment};
+use crate::helpers::{self, acting::ActingAs, catalogs::BothCatalogs, deployment::deployment};
 
 diesel::define_sql_function! {
     /// Whether the server is delivering rows past the generated guards.
@@ -96,7 +96,7 @@ fn options() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("server_delivery")
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// The replica `app` writes, holding resources 1 to 4 under resource 1.
@@ -184,7 +184,7 @@ fn lock_refusal(statement: &str, role: &str) -> String {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment([role], []))
-        .with_acting_role(role);
+        .acting_as(role);
     match BothCatalogs::default()
         .sql(&format!("{SCRIPT} {statement}"))
         .expect("parse")
@@ -377,7 +377,7 @@ fn holds_resource_moves(role: &str) -> bool {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment([role], []))
-        .with_acting_role(role);
+        .acting_as(role);
     let mut connection =
         helpers::apply_with_options(HELPER_SCRIPT, &options).expect("the script applies");
     diesel::select(diesel::dsl::exists(

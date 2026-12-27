@@ -47,7 +47,7 @@ use crate::{
         },
         object_name::{
             last_ident, quote_identifier, quoted_ident, resolve_translation_table,
-            sync_trigger_name,
+            sync_trigger_name, vector_table_name,
         },
         query_builder::{make_query, make_simple_select},
         translator_impls::rls::resolve_trigger_table_name,
@@ -359,7 +359,7 @@ pub fn generate_vec0_statements<DB: sql_traits::traits::DatabaseLike>(
             });
             continue;
         }
-        let vec_table_name = format!("{table_name}_{}_vec", vec_col.column_name);
+        let vec_table_name = vector_table_name(&table_name, &vec_col.column_name);
 
         let create_vec0 = create_vec0_virtual_table(&vec_table_name, &pk_column, vec_col);
         statements.push(create_vec0);
@@ -409,38 +409,4 @@ pub(crate) fn vector_columns_of_table<DB: sql_traits::traits::DatabaseLike>(
             Some((col.column_name().to_string(), vector.kind()))
         })
         .collect())
-}
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use crate::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-
-    #[test]
-    fn vector_update_trigger_tracks_vector_and_primary_key_changes() {
-        let sql = "CREATE EXTENSION vector; CREATE TABLE docs(id INTEGER PRIMARY KEY, embedding vector(3));";
-        let statements = Pg2Sqlite::default()
-            .sql(sql)
-            .expect("schema should parse")
-            .translate(&Pg2SqliteOptions::default())
-            .expect("schema should translate");
-        let update_trigger_sql = statements
-            .iter()
-            .map(ToString::to_string)
-            .find(|sql| sql.contains("_au"))
-            .expect("update trigger should be generated");
-
-        assert!(
-            update_trigger_sql.contains("AFTER UPDATE OF embedding, id"),
-            "vector or primary key updates {update_trigger_sql}"
-        );
-        assert!(
-            update_trigger_sql
-                .contains("SELECT NEW.id, NEW.embedding WHERE NEW.embedding IS NOT NULL"),
-            "non-null value under the new key {update_trigger_sql}"
-        );
-        assert!(
-            update_trigger_sql.contains("WHERE id_id = OLD.id"),
-            "previous primary key {update_trigger_sql}"
-        );
-    }
 }

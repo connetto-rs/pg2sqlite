@@ -18,7 +18,7 @@ use pg2sqlite::{
 use sql_traits::structs::{Deployment, SessionSetting, SettingValue};
 use sqlparser::ast::DataType;
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 /// The answer of a helper reading `ids_<previous>` twice, as its rows and as
 /// their parents.
@@ -93,7 +93,7 @@ fn options() -> Pg2SqliteOptions {
             "current_app_user",
         ))
         .with_deployment(deployment)
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// A connection registering the helper functions of `translated` and
@@ -172,7 +172,7 @@ fn a_merged_slot_trigger_past_a_thousand_cursors_prepares() {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment)
-        .with_acting_role("app");
+        .acting_as("app");
     let translated = helpers::translate_script(&referenced_parent(280), &options)
         .unwrap_or_else(|error| panic!("the schema fails to translate: {error}"));
     let mut connection = loaded(&translated);

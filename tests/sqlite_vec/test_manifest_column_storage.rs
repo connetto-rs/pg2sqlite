@@ -16,7 +16,10 @@ use pg2sqlite::{
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, raw_query},
+    helpers::{
+        catalogs::{BothCatalogs, on_server, translate_on_server},
+        raw_query,
+    },
 };
 
 /// The storage of each column of `table`, in declaration order.
@@ -33,11 +36,10 @@ fn storage_of(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, ColumnStorag
         .collect()
 }
 
-fn storage_of_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, ColumnStorage)> {
-    Pg2Sqlite::default()
-        .sql(pg)
-        .expect("parse")
-        .translation_manifest(options)
+/// [`storage_of`] over the server's catalog alone.
+fn storage_of_on_server(pg: &str, options: &Pg2SqliteOptions) -> Vec<(String, ColumnStorage)> {
+    let batch = Pg2Sqlite::default().sql(pg).expect("parse");
+    on_server(&batch, |server| server.translation_manifest(options))
         .expect("manifest")
         .tables
         .into_iter()
@@ -54,13 +56,19 @@ enum Expectation {
 
 /// Checks column storage metadata and decodes the stored value.
 fn check_column_storage(name: &str, sql: &str, options: &Pg2SqliteOptions, expected: &Expectation) {
-    let storage = storage_of(sql, options);
+    let on_server_alone = matches!(expected, Expectation::Vector(_));
+    let storage =
+        if on_server_alone { storage_of_on_server(sql, options) } else { storage_of(sql, options) };
     if let Expectation::Metadata(expected) = expected {
         assert_eq!(&storage, expected, "{name}");
         return;
     }
-    let statements =
-        BothCatalogs::default().sql(sql).expect(name).translate_to_sql(options).expect(name);
+    let statements = if on_server_alone {
+        translate_on_server(sql, options)
+    } else {
+        BothCatalogs::default().sql(sql).expect(name).translate(options)
+    }
+    .expect(name);
     let mut connection = match expected {
         Expectation::Vector(..) => helpers::vec_connection(),
         _ => SqliteConnection::establish(":memory:").expect(name),
@@ -171,7 +179,7 @@ fn a_vector_column_needs_the_schema_to_install_pgvector() {
 
     let installed = format!("CREATE EXTENSION vector; {table}");
     assert_eq!(
-        storage_of_parserdb(&installed, &options).into_iter().find(|(name, _)| name == "v"),
+        storage_of_on_server(&installed, &options).into_iter().find(|(name, _)| name == "v"),
         Some((
             "v".to_owned(),
             ColumnStorage::Vector { dimensions: Some(3), element: VectorElement::Float32 }

@@ -1,9 +1,10 @@
-//! A `CROSS JOIN LATERAL` over a `UNION ALL` of plain selects reads the same
-//! rows on both engines, in a plain query and as the step of a recursive walk,
-//! cycles included.
+//! A `CROSS JOIN LATERAL` over a `UNION ALL` of plain selects or a `VALUES`
+//! list reads the same rows on both engines, in a plain query and as the step
+//! of a recursive walk, cycles included.
 
 use diesel::{connection::SimpleConnection, prelude::*, sql_types::Text};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use sql_traits::structs::ParserDB;
 use sqlparser::ast::Statement;
 
 use crate::helpers::{establish_connection, postgres as postgres_harness};
@@ -12,6 +13,7 @@ const SCHEMA: &str = "
 CREATE TABLE nodes (id TEXT PRIMARY KEY);
 CREATE TABLE edges (id TEXT NOT NULL, parent_id TEXT NOT NULL);
 CREATE TABLE owned (id TEXT NOT NULL, project_id TEXT NOT NULL);
+CREATE TABLE held (id TEXT PRIMARY KEY, first_holder TEXT, second_holder TEXT, rank INTEGER);
 ";
 
 /// A table whose column PostgreSQL compares under its own collation, which
@@ -22,6 +24,17 @@ mod schema {
     diesel::table! { nodes (id) { id -> Text, } }
     diesel::table! { edges (id, parent_id) { id -> Text, parent_id -> Text, } }
     diesel::table! { owned (id, project_id) { id -> Text, project_id -> Text, } }
+    diesel::table! {
+        held (id) { id -> Text, first_holder -> Nullable<Text>, second_holder -> Nullable<Text>, }
+    }
+    diesel::table! {
+        containers (id) {
+            id -> Integer,
+            placed_into -> Nullable<Integer>,
+            retrieved_from -> Nullable<Integer>,
+        }
+    }
+    diesel::table! { requests (id) { id -> Integer, } }
 }
 
 const NODES: [&str; 5] = ["a", "b", "c", "d", "e"];
@@ -29,6 +42,13 @@ const NODES: [&str; 5] = ["a", "b", "c", "d", "e"];
 const EDGES: [(&str, &str); 3] = [("a", "b"), ("b", "a"), ("c", "b")];
 /// `c` is also owned by `b`, and `d` by `c`.
 const OWNED: [(&str, &str); 2] = [("c", "b"), ("d", "c")];
+const HELD: [(&str, Option<&str>, Option<&str>); 5] = [
+    ("a", Some("b"), Some("b")),
+    ("b", Some("a"), None),
+    ("c", None, Some("b")),
+    ("d", Some("c"), Some("a")),
+    ("e", None, None),
+];
 
 macro_rules! seed {
     ($connection:expr) => {{
@@ -55,6 +75,19 @@ macro_rules! seed {
                         (schema::owned::id.eq(id), schema::owned::project_id.eq(project))
                     })
                     .to_vec(),
+            )
+            .execute(connection)
+            .unwrap();
+        diesel::insert_into(schema::held::table)
+            .values(
+                HELD.map(|(id, first, second)| {
+                    (
+                        schema::held::id.eq(id),
+                        schema::held::first_holder.eq(first),
+                        schema::held::second_holder.eq(second),
+                    )
+                })
+                .to_vec(),
             )
             .execute(connection)
             .unwrap();
@@ -175,6 +208,148 @@ fn a_lateral_union_in_set_operations_conditions_and_joins_reads_the_same_rows_on
     }
 }
 
+/// Each row of a `VALUES` list over the outer row's columns is read once per
+/// outer row, duplicates and nulls included, under the names the alias lists
+/// or the ones PostgreSQL gives the columns.
+#[test]
+fn a_lateral_values_list_reads_the_same_rows_on_both_engines() {
+    let mut postgres = postgres_harness::fresh_database();
+    let mut sqlite = establish_connection();
+    seed!(postgres.connection());
+    seed!(&mut sqlite);
+
+    for (query, rows) in [
+        (
+            "SELECT h.id AS node, step.holder AS reached FROM held h
+             CROSS JOIN LATERAL (VALUES (h.first_holder), (h.second_holder)) step (holder)
+             WHERE step.holder IS NOT NULL",
+            6,
+        ),
+        (
+            "SELECT read.node, coalesce(read.holder, 'none') AS reached FROM (
+               SELECT h.id AS node, step.holder FROM held h
+               CROSS JOIN LATERAL (VALUES (h.first_holder), (h.second_holder)) step (holder)
+             ) read",
+            10,
+        ),
+        (
+            "SELECT step.column2 AS node, step.column1 AS reached FROM held h, LATERAL (
+               VALUES (h.first_holder, h.id), (h.id, h.second_holder)
+             ) step WHERE step.column1 IS NOT NULL AND step.column2 IS NOT NULL",
+            6,
+        ),
+        (
+            "SELECT h.id AS node, step.holder AS reached FROM held h CROSS JOIN LATERAL (
+               SELECT e.parent_id FROM edges e WHERE e.id = h.id UNION ALL VALUES (h.id)
+             ) step (holder)",
+            8,
+        ),
+        (
+            "WITH RECURSIVE chains AS (
+               SELECT h.id AS node, step.reached FROM held h
+               CROSS JOIN LATERAL (VALUES (h.first_holder), (h.second_holder)) step (reached)
+               WHERE step.reached IS NOT NULL
+               UNION
+               SELECT chain.node, step.reached FROM chains chain
+               JOIN held h ON h.id = chain.reached
+               CROSS JOIN LATERAL (VALUES (h.first_holder), (h.second_holder)) step (reached)
+               WHERE step.reached IS NOT NULL
+             )
+             SELECT c.node, c.reached FROM chains c",
+            9,
+        ),
+    ] {
+        let expected = pairs(query, postgres.connection());
+        assert_eq!(expected.len(), rows, "{query}");
+        assert_eq!(pairs(&translated(query), &mut sqlite), expected, "{query}");
+    }
+}
+
+/// A trigger refuses a write while the containers hold each other in a cycle,
+/// which it finds by walking a `VALUES` list of each container's holders.
+#[test]
+fn a_trigger_walking_lateral_values_refuses_the_same_cycles_on_both_engines() {
+    const SOURCE: &str = "
+CREATE TABLE containers (id INTEGER PRIMARY KEY, placed_into INTEGER, retrieved_from INTEGER);
+CREATE TABLE requests (id INTEGER PRIMARY KEY);
+CREATE FUNCTION validate_request() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        WITH RECURSIVE chains AS (
+            SELECT node.id, holder.value
+            FROM containers node
+            CROSS JOIN LATERAL (VALUES (node.placed_into), (node.retrieved_from)) holder(value)
+            WHERE holder.value IS NOT NULL
+            UNION
+            SELECT chain.id, holder.value
+            FROM chains chain JOIN containers node ON node.id = chain.value
+            CROSS JOIN LATERAL (VALUES (node.placed_into), (node.retrieved_from)) holder(value)
+            WHERE holder.value IS NOT NULL
+        )
+        SELECT 1 FROM chains WHERE id = value
+    ) THEN
+        RAISE EXCEPTION 'holder cycle';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER validate_request AFTER INSERT ON requests
+FOR EACH ROW EXECUTE FUNCTION validate_request();
+";
+    macro_rules! outcomes {
+        ($connection:expr) => {{
+            use schema::{containers, requests};
+            let connection = $connection;
+            diesel::insert_into(containers::table)
+                .values(vec![
+                    (containers::id.eq(1), containers::placed_into.eq(Some(2))),
+                    (containers::id.eq(2), containers::placed_into.eq(Some(3))),
+                    (containers::id.eq(3), containers::placed_into.eq(None)),
+                ])
+                .execute(connection)
+                .unwrap();
+            [(1, None), (2, Some(1)), (3, None)].map(|(request, holder)| {
+                diesel::update(containers::table.find(3))
+                    .set(containers::retrieved_from.eq(holder))
+                    .execute(connection)
+                    .unwrap();
+                diesel::insert_into(requests::table)
+                    .values(requests::id.eq(request))
+                    .execute(connection)
+                    .map_err(|error| error.to_string())
+            })
+        }};
+    }
+
+    let mut postgres = postgres_harness::fresh_database();
+    postgres.connection().batch_execute(SOURCE).unwrap();
+    let mut sqlite = establish_connection();
+    for statement in Pg2Sqlite::default()
+        .sql(SOURCE)
+        .unwrap()
+        .translate(&Pg2SqliteOptions::default())
+        .unwrap_or_else(|error| panic!("refused: {error}"))
+        .into_vec()
+    {
+        sqlite.batch_execute(&statement.to_string()).unwrap();
+    }
+
+    for outcomes in [outcomes!(postgres.connection()), outcomes!(&mut sqlite)] {
+        let [open, cycle, reopened] = outcomes;
+        assert!(open.is_ok(), "{open:?}");
+        assert!(cycle.as_ref().is_err_and(|error| error.contains("holder cycle")), "{cycle:?}");
+        assert!(reopened.is_ok(), "{reopened:?}");
+    }
+}
+
+fn assert_refused(query: &str, schema: &ParserDB) {
+    let translated = Pg2Sqlite::default()
+        .sql(query)
+        .unwrap()
+        .translate_with_schema(schema, &Pg2SqliteOptions::default());
+    assert!(translated.is_err(), "translated {query}: {translated:?}");
+}
+
 /// A lateral whose arms, written in place, could answer differently from the
 /// lateral is refused: a bare column of the select or of an arm, or a nested
 /// query, whose names an arm's relations or values could claim, arms whose
@@ -276,10 +451,32 @@ fn a_lateral_union_whose_arms_could_read_differently_in_place_is_refused() {
            SELECT * FROM edges e WHERE e.id = n.id
          ) step",
     ] {
-        let translated = Pg2Sqlite::default()
-            .sql(query)
-            .unwrap()
-            .translate_with_schema(&schema, &Pg2SqliteOptions::default());
-        assert!(translated.is_err(), "translated {query}: {translated:?}");
+        assert_refused(query, &schema);
+    }
+}
+
+/// A `VALUES` list is refused where its rows bring a column to several types,
+/// where a value is no column of a table read under its own name, and where
+/// the list limits its rows.
+#[test]
+fn a_lateral_values_list_that_could_read_differently_in_place_is_refused() {
+    let schema = Pg2Sqlite::default().sql(SCHEMA).unwrap().build_schema().unwrap();
+    for query in [
+        "SELECT h.id, step.holder FROM held h
+         CROSS JOIN LATERAL (VALUES (h.first_holder), (h.rank)) step (holder)",
+        "SELECT h.id, step.holder FROM held h
+         CROSS JOIN LATERAL (VALUES (h.first_holder), ('x')) step (holder)",
+        "SELECT h.id, step.holder FROM held h
+         CROSS JOIN LATERAL (VALUES (h.first_holder), (upper(h.id))) step (holder)",
+        "SELECT h.a, step.holder FROM held AS h (a, id)
+         CROSS JOIN LATERAL (VALUES (h.a), (h.id)) step (holder)",
+        "WITH held AS (SELECT e.id, e.parent_id AS first_holder FROM edges e)
+         SELECT h.id, step.holder FROM held h
+         CROSS JOIN LATERAL (VALUES (h.id), (h.first_holder)) step (holder)",
+        "SELECT h.id, step.holder FROM held h CROSS JOIN LATERAL (
+           VALUES (h.first_holder), (h.second_holder) LIMIT 1
+         ) step (holder)",
+    ] {
+        assert_refused(query, &schema);
     }
 }

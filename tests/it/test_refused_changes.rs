@@ -103,3 +103,28 @@ DELETE FROM t WHERE id = 1;",
         "{script:?}"
     );
 }
+
+/// A script leaves out a trigger version nothing fires, which a database
+/// built by an earlier script could hold, so no batch may replace a trigger
+/// of a schema already built.
+#[test]
+fn a_batch_against_an_existing_schema_replaces_no_trigger() {
+    const FUNCTION: &str = "CREATE OR REPLACE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql \
+                            AS $$ BEGIN RETURN NEW; END $$;";
+    const TRIGGER: &str = "CREATE TRIGGER stamp AFTER INSERT ON docs FOR EACH ROW EXECUTE \
+                           FUNCTION stamp();";
+    let schema = Pg2Sqlite::default()
+        .sql(&format!("CREATE TABLE docs (id INTEGER PRIMARY KEY); {FUNCTION} {TRIGGER}"))
+        .unwrap()
+        .build_schema()
+        .unwrap();
+    for batch in [FUNCTION.to_owned(), format!("DROP TRIGGER stamp ON docs; {TRIGGER}")] {
+        let error = Pg2Sqlite::default()
+            .sql(&batch)
+            .unwrap()
+            .translate_to_sql_with_schema(&schema, &Pg2SqliteOptions::default())
+            .expect_err(&batch)
+            .to_string();
+        assert!(error.contains("A batch translated against an existing schema"), "{error}");
+    }
+}

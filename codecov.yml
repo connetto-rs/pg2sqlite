@@ -1,0 +1,7 @@
+# Each test shard in .github/workflows/rust.yml uploads its own report, and the
+# coverage of a commit is complete once all of them have.
+codecov:
+  notify:
+    after_n_builds: 4
+comment:
+  after_n_builds: 4

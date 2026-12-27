@@ -3,7 +3,7 @@
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::catalogs::{BothCatalogs, translate_on_server};
 
 /// Asserts that translating `pg` with default options is refused, and that
 /// the refusal names `needle`.
@@ -46,6 +46,17 @@ pub fn translate_default(sql: &str) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The statements `sql` translates to with default options over the server's
+/// catalog alone.
+///
+/// # Errors
+///
+/// Returns the error parsing or translating `sql` raises.
+pub fn translate_default_on_server(sql: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
+    translate_on_server(sql, &super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .map(|script| script.iter().map(ToString::to_string).collect())
 }
 
 pub fn translate_default_parserdb(sql: &str) -> String {

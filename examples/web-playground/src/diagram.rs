@@ -188,8 +188,12 @@ fn built(
     let manifest = translator.translation_manifest(options)?;
     let session_functions: Vec<String> =
         settings.session_variables.iter().map(|entry| entry.function.clone()).collect();
-    let mut connection =
-        db::open(&session_functions, settings.replica_functions, &script.functions)?;
+    let mut connection = db::open(
+        settings.role_function(),
+        &session_functions,
+        settings.replica_functions,
+        &script.functions,
+    )?;
     let sql: String = script.iter().map(|statement| format!("{statement};\n")).collect();
     connection.batch_execute(&sql).map_err(DiagramError::Apply)?;
     Ok(Sources::read(translator.build_schema(), script.into_vec(), &manifest, &mut connection))

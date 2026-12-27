@@ -89,8 +89,9 @@ pub(crate) fn hold_forward_views(
             else {
                 continue;
             };
-            let declared = declaration(&declarations, index, &view_key)
-                .expect("a generated view stands for a declared table");
+            // A view the source declares may stand before a table of rows
+            // delivered for it. It reads what the source created before it.
+            let Some(declared) = declaration(&declarations, index, &view_key) else { continue };
             let naming = naming.get_or_insert_with(|| NamingUnits::of(translated));
             let mut emitted = core::mem::take(&mut translated[index]);
             let tail = emitted.split_off(end);
@@ -155,9 +156,9 @@ pub(crate) fn hold_forward_views(
 fn superseded_triggers(
     window: &[Statement],
     tail: &[Statement],
-    named_later: impl Fn(&str) -> bool,
+    named_later: impl Fn(&TriggerKey) -> bool,
 ) -> Vec<bool> {
-    let mut named: BTreeSet<String> = tail.iter().filter_map(trigger_name).collect();
+    let mut named: BTreeSet<TriggerKey> = tail.iter().filter_map(trigger_name).collect();
     let mut superseded = vec![false; window.len()];
     for (position, statement) in window.iter().enumerate().rev() {
         let Some(name) = trigger_name(statement) else { continue };
@@ -169,10 +170,10 @@ fn superseded_triggers(
 }
 
 /// The name SQLite files the trigger `statement` creates or drops under.
-fn trigger_name(statement: &Statement) -> Option<String> {
+fn trigger_name(statement: &Statement) -> Option<TriggerKey> {
     match statement {
-        Statement::CreateTrigger(create) => Some(key(&create.name)),
-        Statement::DropTrigger(drop) => Some(key(&drop.trigger_name)),
+        Statement::CreateTrigger(create) => Some(trigger_key(&create.name)),
+        Statement::DropTrigger(drop) => Some(trigger_key(&drop.trigger_name)),
         _ => None,
     }
 }
@@ -184,7 +185,7 @@ fn trigger_name(statement: &Statement) -> Option<String> {
 /// after the one moving them.
 struct NamingUnits {
     relations: BTreeMap<String, BTreeSet<usize>>,
-    triggers: BTreeMap<String, BTreeSet<usize>>,
+    triggers: BTreeMap<TriggerKey, BTreeSet<usize>>,
 }
 
 impl NamingUnits {
@@ -204,15 +205,15 @@ impl NamingUnits {
 
     /// Whether a unit after `after` and up to `through` creates or drops the
     /// trigger SQLite files under `trigger`.
-    fn names_trigger_between(&self, trigger: &str, after: usize, through: usize) -> bool {
+    fn names_trigger_between(&self, trigger: &TriggerKey, after: usize, through: usize) -> bool {
         Self::between(&self.triggers, trigger, after, through)
     }
 
     /// Whether `units` records a unit after `after` and up to `through` under
     /// `name`.
-    fn between(
-        units: &BTreeMap<String, BTreeSet<usize>>,
-        name: &str,
+    fn between<Name: Ord + core::borrow::Borrow<Query>, Query: Ord + ?Sized>(
+        units: &BTreeMap<Name, BTreeSet<usize>>,
+        name: &Query,
         after: usize,
         through: usize,
     ) -> bool {
@@ -557,6 +558,17 @@ fn belongs_to_view(statement: &Statement, view: &str) -> bool {
 }
 
 /// The name SQLite files `name` under.
-fn key(name: &ObjectName) -> String {
+pub(super) fn key(name: &ObjectName) -> String {
     last_ident_value_or_display(name).to_ascii_lowercase()
+}
+
+/// Whether a trigger is named in `temp`, and the name SQLite files it under
+/// there.
+pub(super) type TriggerKey = (bool, String);
+
+/// The key of the trigger an emitted statement calls `name`.
+pub(super) fn trigger_key(name: &ObjectName) -> TriggerKey {
+    let temporary = name.0.len() > 1
+        && name.0[0].as_ident().is_some_and(|schema| schema.value.eq_ignore_ascii_case("temp"));
+    (temporary, key(name))
 }

@@ -19,11 +19,11 @@
 //!    level security view and trigger set is the clearest case. This list is
 //!    closed and each member says where its effect is realised.
 //!
-//! A caller-set option may also ask for a drop. `RoleTableAccess::Deny`, from
-//! the acting role named with `with_acting_role`, drops in silence a table the
-//! role holds no privilege on, and its indexes, its triggers, the foreign keys
-//! into it and every statement writing or altering it leave with it, as
-//! `off_replica` describes. `with_server_derived_write_function` drops a
+//! A caller-set option may also ask for a drop. A table no role
+//! `with_runtime_role_function` answers reads stays as an empty one, and its
+//! indexes, its triggers, the foreign keys into it and every statement writing
+//! or altering it are dropped in silence, as `off_replica` describes.
+//! `with_server_derived_write_function` drops a
 //! foreign key whose action writes rows, with a `LeftToServer` warning. Each
 //! is documented at the option that sets it.
 //!
@@ -32,8 +32,12 @@
 //! stronger than discovering it at run time.
 
 use alloc::borrow::Cow;
+use core::ops::ControlFlow;
 
-use sql_traits::traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike};
+use sql_traits::{
+    traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike},
+    utils::walk::walk_relations_mut,
+};
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, AlterTableType, AlterType, AlterTypeOperation, AlterView,
     AlterViewOperation, BeginTransactionKind, BinaryOperator, CascadeOption, ColumnDef,
@@ -51,35 +55,41 @@ use crate::{
     impls::{
         ast_builder,
         derived_writes::{
-            added_key_check_left_to_server, definer_hidden_read, foreign_key_left_to_server,
+            added_key_check_left_to_server, foreign_key_left_to_server, left_to_server,
             trigger_left_to_server,
         },
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display,
+            normalize_declared_relation_name_for_sqlite,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
             resolve_declared_table, resolve_declared_table_in, resolve_translation_table,
-            sqlite_unqualified_object_name, unqualify_own_columns,
+            sqlite_unqualified_object_name, stored_table_name, unqualify_own_columns,
         },
         placeholder::rewrite_placeholders_for_sqlite,
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
         query_builder::plain_table_with_joins,
         refused_changes::{drop_or_rename, drop_or_rename_refusal},
+        role_arms::firing_besides,
+        role_set::{covers_every, for_roles},
         translator_impls::{
             check_triggers,
             column::translate_column_def,
             condition_injection::inject_condition_into_dml_statement,
+            create_index::full_text_index_drops,
             create_trigger::{TriggerRelation, written_trigger_relation},
             hidden_referenced_rows::{self, declared},
-            nulls_not_distinct::{companion_drops, table_companions},
+            nulls_not_distinct::{companion_drop, table_companions},
             off_replica::{self, OffReplica, Write},
             overlay,
+            reentry::{self, MaintainedEvent},
             rls::{
-                generate_rls_statements_with_context, generate_view_statements,
+                generate_rls_statements_with_context, generate_view_statements, maintains,
                 rename_table_for_rls, validate_table_policies, write_guard_condition_expr,
             },
-            unfired::is_unfired,
+            unfired::never_firing,
             vector::{generate_vec0_statements, has_vector_columns},
-            view_table::{self, ViewForm, ViewTable},
+            view_table::{self, ViewShape, ViewTable},
+            view_triggers::{DeliveredRows, view_triggers},
         },
     },
     traits::translator::TranslatorWithContext,
@@ -122,9 +132,11 @@ fn append_guarded_statements<DB: sql_traits::traits::DatabaseLike>(
 
 /// Translates `create_trigger`, or leaves it off the replica, to the server
 /// when a definer body it runs reads rows the acting role may not, which the
-/// replica lacks, or since the acting role never fires it. A replacing
-/// trigger left out still drops the trigger it replaces, which may have been
-/// kept.
+/// replica lacks, or since the acting role never fires it. One left to the
+/// server for some of the roles served fires for the others alone, and the
+/// body of one some role never fires is translated for the others. A
+/// replacing trigger left out still drops the trigger it replaces, which may
+/// have been kept.
 fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
     create_trigger: &sqlparser::ast::CreateTrigger,
@@ -135,16 +147,18 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
     use crate::traits::translator::TranslatorWithContext;
 
     let written = || crate::impls::derived_writes::written_trigger_function(create_trigger, schema);
-    let left_to_server = definer_hidden_read(
+    let left = left_to_server(
         crate::impls::batch_cache::HeldTrigger::Written(create_trigger),
         written,
         schema,
         options,
     )?;
-    let left_out = left_to_server.is_some() || is_unfired(create_trigger, schema, options)?;
-    if let Some(reason) = left_to_server {
-        emit(trigger_left_to_server(create_trigger, reason));
-    }
+    let never = never_firing(create_trigger, schema, options)?;
+    let left_out = covers_every(left.as_ref().map(|left| &left.roles), never.as_ref());
+    let left = left.map(|left| {
+        emit(trigger_left_to_server(create_trigger, left.reason));
+        left.roles
+    });
     if left_out {
         if create_trigger.or_replace {
             let replaced = Statement::DropTrigger(sqlparser::ast::DropTrigger {
@@ -157,25 +171,28 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
         }
         return Ok(());
     }
-    if super::deferred_constraint::is_deferred(create_trigger) {
-        statements.extend(super::deferred_constraint::translate(
-            create_trigger,
-            schema,
-            options,
-            emit,
-        )?);
-        return Ok(());
-    }
-    statements.extend(super::view_triggers::superseded(create_trigger, schema)?);
-    for (maybe_drop_trigger, translated_trigger) in
-        create_trigger.translate_with_warnings(schema, options, emit)?
-    {
-        if let Some(drop_trigger) = maybe_drop_trigger {
-            statements.push(drop_trigger.into());
+    let mut rewritten = super::view_triggers::rewritten_by(create_trigger, schema, options)?;
+    firing_besides(left.as_ref(), never.as_ref(), options, |options| {
+        if super::deferred_constraint::is_deferred(create_trigger) {
+            statements.extend(super::deferred_constraint::translate(
+                create_trigger,
+                schema,
+                options,
+                emit,
+            )?);
+            return Ok(());
         }
-        statements.push(translated_trigger.into());
-    }
-    Ok(())
+        statements.append(&mut rewritten);
+        for (maybe_drop_trigger, translated_trigger) in
+            create_trigger.translate_with_warnings(schema, options, emit)?
+        {
+            if let Some(drop_trigger) = maybe_drop_trigger {
+                statements.push(drop_trigger.into());
+            }
+            statements.push(translated_trigger.into());
+        }
+        Ok(())
+    })
 }
 
 /// Statements that move data into or out of the database. SQLite has no
@@ -333,8 +350,8 @@ fn reject_unsupported_statement(statement: &Statement, reason: &str) -> Error {
 /// Emits a view definition, preceded by `DROP VIEW IF EXISTS` when it replaces
 /// one, since SQLite has no `CREATE OR REPLACE VIEW`, and followed by the
 /// triggers writing through it. A view the replica holds as a table emits
-/// that table, replacing the one a replaced view held, and a view it leaves
-/// off emits nothing.
+/// that table, replacing the one a replaced view held, a view it holds as both
+/// the table ahead of the view, and a view it leaves off emits nothing.
 fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
     create_view: &CreateView,
     schema: &DB,
@@ -342,14 +359,15 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let declared = super::create_view::declared_view(schema, create_view)?;
-    let form = match declared {
-        Some(view) => ViewForm::of(view, schema, options)?,
-        None => ViewForm::View,
+    let shape = match declared {
+        Some(view) => ViewShape::of(view, schema, options)?,
+        None => ViewShape::View,
     };
     let mut statements: Vec<Statement> = Vec::new();
-    match (form, declared) {
-        (ViewForm::Off, _) => return Ok(statements),
-        (ViewForm::Table, Some(view)) => {
+    let mut split = None;
+    match (shape, declared) {
+        (ViewShape::Off, _) => return Ok(statements),
+        (ViewShape::Table(roles), Some(view)) => {
             let sqlite_name = view_table::sqlite_name(view, schema)?;
             if create_view.or_replace {
                 statements.push(ast_builder::drop_table(sqlite_name.clone(), true));
@@ -357,19 +375,36 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
             statements.extend(ViewTable::of(view, schema)?.statements(
                 view,
                 &sqlite_name,
+                (&roles, false),
                 schema,
                 options,
                 emit,
             )?);
             return Ok(statements);
         }
-        (ViewForm::View | ViewForm::Table, _) => {}
+        (ViewShape::Split(roles), Some(view)) => {
+            split = Some((roles, view, view_table::delivered_name(view, schema, options)?));
+        }
+        (ViewShape::View | ViewShape::Table(_) | ViewShape::Split(_), _) => {}
     }
     if create_view.or_replace {
         statements
             .push(ast_builder::drop_view(sqlite_unqualified_object_name(&create_view.name), true));
+        if let Some((_, _, name)) = &split {
+            statements.push(ast_builder::drop_table(name.clone(), true));
+        }
     }
-    let translated = create_view.translate_with_warnings(schema, options, emit)?;
+    let computing = split.as_ref().map(|(roles, ..)| roles.computing(options));
+    let options = computing.as_ref().unwrap_or(options);
+    let mut translated = create_view.translate_with_warnings(schema, options, emit)?;
+    let mut delivered = None;
+    if let Some((roles, view, name)) = &split {
+        let rows = core::mem::replace(&mut *translated.query, ast_builder::values(Vec::new()));
+        *translated.query = roles.rows(*view, rows, schema, options)?;
+        let (made, rows) = DeliveredRows::of(*view, roles, name, schema, options, emit)?;
+        statements.extend(made);
+        delivered = Some(rows);
+    }
     let triggers = match declared {
         Some(view) => {
             let checked = if view.check_option().is_some() {
@@ -377,10 +412,11 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
             } else {
                 None
             };
-            super::view_triggers::view_triggers(
+            view_triggers(
                 view,
                 &translated.name,
                 checked.as_ref(),
+                delivered.as_ref(),
                 schema,
                 options,
                 emit,
@@ -472,6 +508,49 @@ fn drop_label(object_type: ObjectType) -> &'static str {
     }
 }
 
+/// Names the relation of `create_table` in the views and triggers of
+/// `statements`, its translation, with the database it lives in when a
+/// temporary relation of `schema` shadows it. An unqualified name reaches the
+/// temporary one.
+///
+/// # Errors
+///
+/// Propagates a name SQLite has no form for.
+fn qualify_shadowed<DB: sql_traits::traits::DatabaseLike>(
+    statements: &mut [Statement],
+    create_table: &sqlparser::ast::CreateTable,
+    schema: &DB,
+) -> Result<(), Error> {
+    let qualified = normalize_declared_relation_name_for_sqlite(
+        schema,
+        &create_table.name,
+        create_table.temporary,
+    )?;
+    if create_table.temporary || qualified.0.len() == 1 {
+        return Ok(());
+    }
+    let Some(shadowed) = last_ident(&qualified) else { return Ok(()) };
+    let qualify = |name: &mut ObjectName| {
+        if let [ObjectNamePart::Identifier(only)] = name.0.as_slice()
+            && only.value.eq_ignore_ascii_case(&shadowed.value)
+        {
+            *name = qualified.clone();
+        }
+    };
+    for statement in statements {
+        match statement {
+            Statement::CreateView(view) => qualify(&mut view.name),
+            Statement::CreateTrigger(trigger) => qualify(&mut trigger.table_name),
+            _ => continue,
+        }
+        let _: ControlFlow<()> = walk_relations_mut(statement, |name| {
+            qualify(name);
+            ControlFlow::Continue(())
+        });
+    }
+    Ok(())
+}
+
 fn translate_create_table<DB: sql_traits::traits::DatabaseLike>(
     create_table: &sqlparser::ast::CreateTable,
     schema: &DB,
@@ -526,16 +605,16 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Vec<Statement>>, Error> {
-    let Some(role) = crate::impls::session_variable::acting_role(schema, options)? else {
+    if crate::impls::session_variable::first_served(schema, options)?.is_none() {
         return Ok(None);
-    };
+    }
     let Some(table) = resolve_declared_table_in(schema, options, create_table)? else {
         return Ok(None);
     };
 
-    let grants = RoleTable::in_batch(table, Some(role), schema, options)?;
+    let grants = RoleTable::acting(table, schema, options)?;
     if !grants.reads_any() {
-        return Ok(Some(Vec::new()));
+        return super::rls::unread_table(table, schema, options, &grants).map(Some);
     }
 
     let row_security = table.has_row_level_security(schema)?;
@@ -545,13 +624,16 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
         }
         let view_statements = generate_view_statements(table, schema, options, &grants, emit)?;
         let withheld = super::withheld::Withheld::of(table, schema, &grants)?;
-        let statements = build_create_table_statements(
+        let mut statements = build_create_table_statements(
             &withheld.release(create_table),
             schema,
-            options,
+            &options.with_withheld(&withheld),
             Some(view_statements),
             emit,
         )?;
+        for key in withheld.computed_keys(create_table, table, schema)? {
+            statements.extend(key.translate_with_warnings(schema, options, emit)?);
+        }
         return Ok(Some(statements));
     }
 
@@ -582,23 +664,36 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
         written,
     );
     let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
+    let after_policies = rls_statements.iter().flatten().any(|statement| {
+        matches!(statement, Statement::CreateTrigger(guard) if super::rls::judges_stored_row(guard))
+    });
     let (checked_table, enforced) = check_triggers::split(
         create_table,
+        after_policies,
         (schema, written),
         scoped.as_ref().unwrap_or(options),
         emit,
     )?;
     let translated_table = checked_table.translate_with_warnings(schema, options, emit)?;
-    let emitted_table = match rls_statements {
+    let mut emitted_table = match rls_statements {
         Some(_) => rename_table_for_rls(&translated_table, options, schema),
         None => translated_table,
     };
+    if options.withheld().is_some()
+        && let Some(table) = resolve_declared_table_in(schema, options, create_table)?
+    {
+        let markers = super::unbound_rows::markers(table, schema, options)?;
+        emitted_table.columns.extend(markers.iter().map(|marker| marker.column(options)));
+    }
     let companions = table_companions(create_table, &emitted_table.name, schema, options, emit)?;
     let interval_companions = crate::impls::interval::ddl::companion_statements(
         &interval_companions,
         &emitted_table.name,
     );
     refuse_overlaid_stored_judgement(create_table, &enforced, schema, options)?;
+    if let Some(table) = resolve_declared_table_in(schema, options, create_table)? {
+        super::replica_filled::refuse_moved_row(table, enforced.judged_stored(), schema, options)?;
+    }
     let overlaid = resolve_declared_table_in(schema, options, create_table)?
         .is_some_and(|table| overlay::is_overlaid(table, options));
     let enforcing_triggers = enforced.into_triggers(&emitted_table.name, overlaid, options);
@@ -618,7 +713,34 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     statements.extend(referenced_sides);
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
+    let table = last_ident_value_or_display(&create_table.name);
+    let is_written_through_view = statements.iter().any(|statement| {
+        matches!(statement, Statement::CreateTrigger(trigger)
+            if trigger.period == Some(TriggerPeriod::InsteadOf)
+                && last_ident_value_or_display(&trigger.table_name).eq_ignore_ascii_case(&table))
+    });
+    if is_written_through_view {
+        emit(uncounted_writes(table));
+    }
     Ok(statements)
+}
+
+/// The warning a table held as a view earns, whose writes SQLite does not
+/// count.
+fn uncounted_writes(table: String) -> crate::warnings::TranslationWarning {
+    crate::warnings::TranslationWarning::LossyDowngrade {
+        construct: "affected row count".to_owned(),
+        from: "the rows written".to_owned(),
+        to: "zero".to_owned(),
+        location: crate::warnings::DowngradeLocation::Object(
+            crate::warnings::DeclaredObject::Table { name: table },
+        ),
+        reason: "The replica holds the table as a view whose INSTEAD OF triggers do the write, \
+                 and SQLite leaves the rows such a trigger writes out of changes(). RETURNING on \
+                 the view answers every row the statement visits, those a policy keeps from \
+                 being written included. Read the rows back to learn what a write did."
+            .to_owned(),
+    }
 }
 
 /// Refuses a constraint of `create_table` judged on the stored row when the
@@ -673,7 +795,8 @@ fn overlay_if_derived<DB: sql_traits::traits::DatabaseLike>(
 /// Appends `BEFORE` triggers refusing the writes `grants` does not allow on
 /// `table`, a plain table, every write as read-only when it allows none. A
 /// definer body passes them, its writes held to its owner's privileges, and so
-/// do a foreign key action and a `TRUNCATE`.
+/// do a foreign key action, a `TRUNCATE` and the `UPDATE` standing for what a
+/// `BEFORE` trigger assigns to `NEW`, which PostgreSQL asks no privilege for.
 fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
     table: &DB::Table,
@@ -695,32 +818,48 @@ fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
     } else {
         pg2sqlite_runtime::write_guard::permission_denied(&table_ident)
     };
-    let condition = super::definer::unless_running(
-        write_guard_condition_expr(None, options),
-        &super::definer::and_system_frames(
-            super::definer::definer_owners(schema, options)?,
-            table,
-            schema,
-            options,
-        )?,
+    let definers = super::definer::definer_owners(schema, options)?;
+    let owners = super::definer::and_system_frames(definers, table, schema, options)?;
+    let maintained = [MaintainedEvent::Insert, MaintainedEvent::Update]
+        .into_iter()
+        .any(|event| maintains(table, schema, options, event));
+    let written_by_caller = maintained
+        .then(|| {
+            let stored = stored_table_name(table);
+            let identity = reentry::row_identity(&stored, schema)?;
+            Ok::<_, Error>(reentry::unmarked(&reentry::marker_table(&stored), "OLD", identity))
+        })
+        .transpose()?;
+    let never_updating = grants.update_refused();
+    // The columns the roles updating some column may not, a role updating none
+    // being refused whatever it assigns.
+    let updates = core::iter::once((never_updating.clone(), Vec::new())).chain(
+        grants
+            .not_updatable()
+            .into_iter()
+            .map(|(roles, columns)| (roles.without(&never_updating), columns)),
     );
-    let unwritable: Vec<Ident> = grants.not_updatable().map(quoted_ident).collect();
-    let update = if !grants.updates_any() {
-        Some(TriggerEvent::Update(Vec::new()))
-    } else if unwritable.is_empty() {
-        None
-    } else {
-        Some(TriggerEvent::Update(unwritable))
-    };
-    let denied = [
-        ("insert", (!grants.inserts_any()).then_some(TriggerEvent::Insert)),
-        ("update", update),
-        ("delete", (!grants.deletes()).then_some(TriggerEvent::Delete)),
-    ];
+    let updates = updates
+        .filter(|(roles, _)| !roles.is_none())
+        .map(|(roles, columns)| {
+            (roles, TriggerEvent::Update(columns.into_iter().map(quoted_ident).collect()))
+        })
+        .enumerate()
+        .map(|(index, (roles, event))| ("update", index, roles, event));
+    let denied = core::iter::once(("insert", 0, grants.insert_refused(), TriggerEvent::Insert))
+        .chain(updates)
+        .chain([("delete", 0, grants.delete_refused(), TriggerEvent::Delete)]);
 
-    for (verb, event) in denied {
-        let Some(event) = event else { continue };
-        let trigger_name = format!("{table_ident}{marker}_{verb}");
+    for (verb, index, roles, event) in denied {
+        if roles.is_none() {
+            continue;
+        }
+        let caller = written_by_caller.clone().filter(|_| verb == "update");
+        let condition = super::definer::unless_running(
+            write_guard_condition_expr(for_roles(&roles, caller, options), options),
+            &owners,
+        );
+        let trigger_name = super::rls::numbered(format!("{table_ident}{marker}_{verb}"), index);
         reject_reserved_name_collision(options, &table_ident, &trigger_name)?;
         statements.push(ast_builder::trigger(
             name(&trigger_name),
@@ -728,7 +867,7 @@ fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
             TriggerPeriod::Before,
             event,
             false,
-            condition.clone(),
+            condition,
             vec![ast_builder::raise_statement("ABORT", Some(&message), None)],
         ));
     }
@@ -776,15 +915,15 @@ fn role_access_for_object_name<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<RoleTableAccess, Error> {
-    let Some(role) = crate::impls::session_variable::acting_role(schema, options)? else {
+    if crate::impls::session_variable::first_served(schema, options)?.is_none() {
         return Ok(RoleTableAccess::Allow);
-    };
+    }
 
     let Some(table) = resolve_translation_table(schema, table_name)? else {
         return Err(Error::TableNotFoundInSchema { table_name: table_name.to_string() });
     };
 
-    if RoleTable::in_batch(table, Some(role), schema, options)?.reads_any() {
+    if RoleTable::acting(table, schema, options)?.reads_any() {
         Ok(RoleTableAccess::Allow)
     } else {
         Ok(RoleTableAccess::Deny)
@@ -946,6 +1085,17 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
             );
             let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
             let options = scoped.as_ref().unwrap_or(options);
+            super::writer_check::refuse_added_checks(
+                column_def,
+                &check_triggers::CheckedTable {
+                    name: &alter_table.name,
+                    columns: vec![&column_def.name],
+                    declared: resolve_translation_table(schema, &alter_table.name)?,
+                    schema,
+                    written,
+                    options,
+                },
+            )?;
             let withheld = super::withheld::Withheld::of_named(&alter_table.name, schema, options)?;
             // No key columns, since SQLite cannot add a primary key with ALTER
             // TABLE.
@@ -954,7 +1104,7 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
                 &alter_table.name,
                 &[],
                 schema,
-                options,
+                &options.with_withheld(&withheld),
                 emit,
             )?;
             unqualify_own_columns(&mut added, &alter_table.name);
@@ -998,8 +1148,14 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
                 options,
                 emit,
             )?
-            || hidden_referenced_rows::hidden_rows(&key.foreign_table, schema, options)?
-                .is_some()
+            || hidden_referenced_rows::no_sqlite_key(
+                &key.foreign_table,
+                key.referred_columns
+                    .iter()
+                    .map(|column| (column.value.as_str(), column.quote_style.is_some())),
+                schema,
+                options,
+            )?
             || added_key_check_left_to_server(key, &alter_table.name, schema, options, emit)? =>
         {
             Ok(None)
@@ -1113,8 +1269,9 @@ pub(crate) fn truncation<'s, DB: sql_traits::traits::DatabaseLike>(
         });
     }
 
-    let mut statements = Vec::with_capacity(targets.len());
-    let mut seen = false;
+    // PostgreSQL checks every target before it empties one.
+    let mut statements = truncate_role_refusals(&targets, schema, options)?;
+    let mut seen = !statements.is_empty();
     for TruncateTarget { target, table, .. } in emptying_order(targets, schema)? {
         if let Some(table) = table {
             seen = seen || sees_truncation(table, schema, options)?;
@@ -1261,6 +1418,36 @@ fn truncate_refusal<'s, DB: sql_traits::traits::DatabaseLike>(
         }
     }
     Ok(None)
+}
+
+/// The statements refusing a `TRUNCATE` of `targets` to the roles holding no
+/// `TRUNCATE` on one of them, where another role the translation serves holds
+/// it.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+fn truncate_role_refusals<DB: sql_traits::traits::DatabaseLike>(
+    targets: &[TruncateTarget<'_, '_, DB>],
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let mut refusals = Vec::new();
+    if options.running_as().is_some() {
+        return Ok(refusals);
+    }
+    for target in targets.iter().filter(|target| !target.leaves) {
+        let Some(table) = target.table else { continue };
+        let refused = RoleTable::acting(table, schema, options)?.truncate_refused();
+        if !refused.is_none() {
+            refusals.push(ast_builder::raise_statement(
+                "ABORT",
+                Some(&pg2sqlite_runtime::write_guard::permission_denied(table.table_name())),
+                for_roles(&refused, None, options),
+            ));
+        }
+    }
+    Ok(refusals)
 }
 
 /// The targets staying on the replica, ordered so each table is emptied after
@@ -2035,7 +2222,9 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
         }
         let mut translated: Vec<Statement> = match self {
             Self::CreateTable(create_table) => {
-                translate_create_table(create_table, schema, options, emit)?
+                let mut statements = translate_create_table(create_table, schema, options, emit)?;
+                qualify_shadowed(&mut statements, create_table, schema)?;
+                statements
             }
             Self::CreateIndex(create_index) => {
                 match role_access_for_object_name(&create_index.table_name, schema, options)? {
@@ -2049,14 +2238,14 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
             Self::CreateTrigger(create_trigger) => {
                 match written_trigger_relation(create_trigger, schema) {
                     Ok(TriggerRelation::View(view)) => {
-                        match ViewForm::of(view, schema, options)? {
-                            ViewForm::Off => return Ok(Vec::new()),
-                            ViewForm::Table => {
+                        match ViewShape::of(view, schema, options)? {
+                            ViewShape::Off => return Ok(Vec::new()),
+                            ViewShape::Table(_) | ViewShape::Split(_) => {
                                 return Err(Error::forward_refusal(format!(
                                     "trigger {} is an INSTEAD OF trigger on view {}, which the \
-                                     replica holds as a table of the rows the server delivers, \
-                                     since the view reads a table off the acting role's replica \
-                                     with its owner's rights. A trigger on that table would also \
+                                     replica holds as a table of the rows the server delivers an \
+                                     acting role, since the view reads a table that role does \
+                                     not receive with its owner's rights. A trigger on that table would also \
                                      run on the rows the server delivers. Grant the role a \
                                      privilege on the tables the view reads, or leave the \
                                      trigger to the server.",
@@ -2064,7 +2253,7 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                                     view.stored_view_name()
                                 )));
                             }
-                            ViewForm::View => {}
+                            ViewShape::View => {}
                         }
                     }
                     _ => {
@@ -2258,14 +2447,22 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                         }
                         // SQLite drops one object per statement.
                         let mut statements = Vec::with_capacity(kept.len());
+                        let mut companions = Vec::new();
                         for name in kept.iter() {
+                            let emitted =
+                                normalize_schema_qualified_object_name_for_sqlite(schema, name)?;
+                            if let Some(drops) = full_text_index_drops(name, &emitted, written)? {
+                                statements.extend(drops);
+                                continue;
+                            }
+                            companions.extend(companion_drop(name, &emitted, written));
                             statements.push(ast_builder::drop_object(
                                 *object_type,
-                                normalize_schema_qualified_object_name_for_sqlite(schema, name)?,
+                                emitted,
                                 *if_exists,
                             ));
                         }
-                        statements.extend(companion_drops(&kept, written));
+                        statements.extend(companions);
                         statements
                     }
                     // These never reached the output, so a drop removes nothing
@@ -2337,7 +2534,7 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                     &drop_trigger.trigger_name,
                     drop_trigger.table_name.as_ref().map(super::trigger_slots::table_key).as_ref(),
                 );
-                vec![Statement::DropTrigger(sqlparser::ast::DropTrigger {
+                let mut statements = vec![Statement::DropTrigger(sqlparser::ast::DropTrigger {
                     if_exists: drop_trigger.if_exists || left_out,
                     trigger_name: match &drop_trigger.table_name {
                         Some(table) => {
@@ -2356,7 +2553,11 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                     },
                     table_name: None, // SQLite doesn't use ON table_name
                     option: None,     // SQLite doesn't support CASCADE/RESTRICT
-                })]
+                })];
+                if let Some(table) = &drop_trigger.table_name {
+                    statements.extend(super::view_triggers::restored_on(table, schema, options)?);
+                }
+                statements
             }
             // Outcome 3, warn and drop. Grouped by the reason each drop cannot
             // change a result.

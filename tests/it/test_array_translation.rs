@@ -2,10 +2,14 @@
 //!
 //! Diesel executes the emitted SQL against in-memory SQLite.
 
+use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
-use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
+use crate::helpers::{
+    apply_translated_ddl, case_fold_functions, catalogs::BothCatalogs, postgres::ServerDatabase,
+    run_translated as run_translated_helper,
+};
 
 /// Options with JSON-backed arrays enabled.
 fn json_arrays() -> Pg2SqliteOptions {
@@ -46,7 +50,7 @@ fn reject_default(pg: &str) -> String {
 /// Translate a whole PostgreSQL script under JSON arrays and return the first
 /// column of its last statement, having applied the rest.
 fn run_translated(pg: &str) -> Vec<Option<String>> {
-    run_translated_with(pg, &crate::helpers::case_fold_functions::with_functions(json_arrays()))
+    run_translated_with(pg, &case_fold_functions::with_functions(json_arrays()))
 }
 
 /// A table with an array column plus the seed rows every function test shares.
@@ -321,16 +325,6 @@ fn unnest_over_a_wrapped_column_reference_is_rejected() {
     assert!(err.contains("LATERAL"), "got: {err}");
 }
 
-/// Pins the known divergence: PostgreSQL yields NULL when either operand is
-/// NULL, and this yields false. Both exclude the row from a `WHERE` clause,
-/// which is the only place the difference is observable, the same trade the
-/// module header already records for `x <op> ALL(arr)`.
-#[test]
-fn overlap_with_a_null_operand_is_false_rather_than_null() {
-    let rows = run_translated("SELECT NULL::INT[] && ARRAY[1];");
-    assert_eq!(rows, vec![Some("0".to_string())]);
-}
-
 #[test]
 fn array_cat_concatenates_elements_and_keeps_the_nonnull_operand() {
     for (name, fixture, query, expected) in &[
@@ -373,4 +367,107 @@ fn a_column_named_like_a_json_each_column_reads_its_own_row() {
     ] {
         assert_eq!(run_translated(&format!("{SHADOWING_FIXTURE}{query};")), expected, "{query}");
     }
+}
+
+const QUANTIFIED: &[&str] = &[
+    "n = ANY (tags)",
+    "n <> ANY (tags)",
+    "n < ANY (tags)",
+    "n = ALL (tags)",
+    "n <> ALL (tags)",
+    "n > ALL (tags)",
+    "s LIKE ANY (words)",
+    "s NOT LIKE ANY (words)",
+    "s ILIKE ANY (words)",
+    "s NOT ILIKE ANY (words)",
+];
+
+diesel::table! {
+    answers (condition, id) {
+        condition -> Integer,
+        id -> Integer,
+        answer -> Nullable<Bool>,
+    }
+}
+
+/// The conditions the replica answers otherwise than PostgreSQL on a row of
+/// `t`, which `table` creates and fills.
+fn misread(table: &str, conditions: &[&str]) -> Vec<String> {
+    let answers = conditions
+        .iter()
+        .enumerate()
+        .map(|(index, condition)| {
+            format!("SELECT {index} AS condition, id, ({condition}) AS answer FROM t")
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let batch = format!("{table} CREATE VIEW answers AS {answers};");
+    let mut server = ServerDatabase::empty();
+    server.connection().batch_execute(&batch).expect("PostgreSQL takes the batch");
+    let mut replica =
+        apply_translated_ddl(&batch, &case_fold_functions::with_functions(json_arrays()));
+
+    let query = answers::table.order((answers::condition, answers::id));
+    let on_server: Vec<(i32, i32, Option<bool>)> =
+        query.load(server.connection()).expect("PostgreSQL reads");
+    let on_replica: Vec<(i32, i32, Option<bool>)> =
+        query.load(&mut replica).expect("the replica reads");
+    assert!(on_server.len() >= conditions.len());
+    assert_eq!(on_replica.len(), on_server.len());
+    on_server
+        .iter()
+        .zip(&on_replica)
+        .filter(|(expected, answered)| expected != answered)
+        .map(|((condition, id, expected), (.., answered))| {
+            let condition = conditions[usize::try_from(*condition).expect("an index")];
+            format!("{condition} on row {id}: {answered:?}, not {expected:?}")
+        })
+        .collect()
+}
+
+#[test]
+fn a_comparison_quantified_over_an_array_answers_as_postgres_does() {
+    let misread = misread(
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, tags INT[], s TEXT, words TEXT[]);
+         INSERT INTO t VALUES
+           (1, 3, ARRAY[2], 'a', ARRAY['b']),
+           (2, NULL, ARRAY[2], NULL, ARRAY['b']),
+           (3, 3, ARRAY[2, NULL], 'a', ARRAY['b', NULL]),
+           (4, 3, NULL, 'a', NULL),
+           (5, 3, ARRAY[]::INT[], 'a', ARRAY[]::TEXT[]),
+           (6, NULL, ARRAY[]::INT[], NULL, ARRAY[]::TEXT[]),
+           (7, 3, ARRAY[NULL, 3, 4], 'a', ARRAY[NULL, 'a', 'b']);",
+        QUANTIFIED,
+    );
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[test]
+fn array_containment_and_overlap_answer_as_postgres_does() {
+    // Columns named as those of `json_each`, which the rewrite walks.
+    let misread = misread(
+        "CREATE TABLE t (id INT PRIMARY KEY, key INT[], value INT[]);
+         INSERT INTO t VALUES
+           (1, ARRAY[1], ARRAY[1, NULL]),
+           (2, ARRAY[1, NULL], ARRAY[2]),
+           (3, ARRAY[1], NULL),
+           (4, NULL, ARRAY[1]),
+           (5, NULL, NULL),
+           (6, ARRAY[1, 2], ARRAY[2, 2]),
+           (7, ARRAY[1, NULL], ARRAY[1, NULL]),
+           (8, ARRAY[NULL]::INT[], ARRAY[NULL]::INT[]),
+           (9, ARRAY[]::INT[], ARRAY[]::INT[]),
+           (10, ARRAY[]::INT[], NULL),
+           (11, ARRAY[]::INT[], ARRAY[NULL]::INT[]),
+           (12, ARRAY[1], ARRAY[2]);",
+        &[
+            "key @> value",
+            "key <@ value",
+            "key && value",
+            "key @> ARRAY[1]",
+            "ARRAY[1, NULL] <@ value",
+            "key && ARRAY[1, NULL]",
+        ],
+    );
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
 }

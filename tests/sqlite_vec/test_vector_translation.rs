@@ -15,7 +15,11 @@
 
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs, support};
+use crate::{
+    helpers,
+    helpers::{catalogs::BothCatalogs, translate::translate_default_on_server},
+    support,
+};
 
 #[test]
 fn test_multiple_vector_columns() -> Result<(), Box<dyn std::error::Error>> {
@@ -28,7 +32,7 @@ fn test_multiple_vector_columns() -> Result<(), Box<dyn std::error::Error>> {
         );
     ";
 
-    let translated = helpers::translate_default_statements(sql)?;
+    let translated = translate_default_on_server(sql)?;
 
     let translated_sql: Vec<_> = translated.clone();
 
@@ -85,12 +89,12 @@ fn test_order_by_distance() -> Result<(), Box<dyn std::error::Error>> {
         CREATE EXTENSION vector;
         CREATE TABLE items(
             id INTEGER PRIMARY KEY,
-            embedding BLOB
+            embedding vector(3)
         );
         SELECT * FROM items ORDER BY embedding <-> '[0.1,0.2,0.3]'::vector LIMIT 10;
     ";
 
-    let translated = helpers::translate_default_statements_parserdb(sql)?;
+    let translated = translate_default_on_server(sql)?;
     let select_stmt = helpers::user_statement_of(&translated, "SELECT");
     assert!(select_stmt.contains("ORDER BY"), "Should contain ORDER BY, got: {select_stmt}");
     assert!(
@@ -102,4 +106,29 @@ fn test_order_by_distance() -> Result<(), Box<dyn std::error::Error>> {
     support::apply_vec_statements(&translated);
 
     Ok(())
+}
+
+#[test]
+fn vector_update_trigger_tracks_vector_and_primary_key_changes() {
+    let statements = translate_default_on_server(
+        "CREATE EXTENSION vector; CREATE TABLE docs(id INTEGER PRIMARY KEY, embedding vector(3));",
+    )
+    .expect("schema should translate");
+    let update_trigger_sql = statements
+        .iter()
+        .find(|sql| sql.contains("_au"))
+        .expect("update trigger should be generated");
+
+    assert!(
+        update_trigger_sql.contains("AFTER UPDATE OF embedding, id"),
+        "vector or primary key updates {update_trigger_sql}"
+    );
+    assert!(
+        update_trigger_sql.contains("SELECT NEW.id, NEW.embedding WHERE NEW.embedding IS NOT NULL"),
+        "non-null value under the new key {update_trigger_sql}"
+    );
+    assert!(
+        update_trigger_sql.contains("WHERE id_id = OLD.id"),
+        "previous primary key {update_trigger_sql}"
+    );
 }

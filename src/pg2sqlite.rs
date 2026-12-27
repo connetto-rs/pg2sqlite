@@ -11,8 +11,9 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         AlterFunction, AlterFunctionOperation, AlterTableOperation, CascadeOption, CreateIndex,
-        CreateTrigger, DropBehavior, DropTrigger, Ident, IndexType, ObjectName, ObjectNamePart,
-        ObjectType, ReferentialAction, Statement, TriggerEvent, Value, ValueWithSpan,
+        CreateTrigger, DropBehavior, DropTrigger, Expr, Ident, IndexType, ObjectName,
+        ObjectNamePart, ObjectType, ReferentialAction, Statement, TriggerEvent, Value,
+        ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
     parser::{Parser, ParserError},
@@ -25,15 +26,16 @@ use crate::{
     catalog::{Ingestion, local_ingestor},
     history,
     impls::{
-        batch_cache::{KeyClasses, RoleIndependent, address},
+        batch_cache::{KeyClasses, address},
         column_access,
         emitted_namespace::{Source, reject_name_collisions, sourced},
         object_name::{last_ident_value_or_display, stored_table_name},
         privileges::statement_refusals::Record,
+        stored_triggers::StoredTriggers,
         transaction_blocks::Disposition,
         translator_impls::{
             body_storage,
-            create_index::{FtsTranslation, analyze_fts_index},
+            create_index::fts_index_columns,
             deferred_constraint, definer,
             helper_answers::Answerers,
             hidden_referenced_rows::{
@@ -46,39 +48,56 @@ use crate::{
             rls::generate_rls_audit_table,
             statement::is_data_movement_statement,
             table_shape,
-            trigger_follower::{Reemission, TriggerFollower},
+            trigger_follower::{Reemission, TriggerFollower, alters_row_security_alone},
             trigger_slots::{TriggerSlots, folded},
             truncation,
         },
     },
-    options::{Declaration, Pg2SqliteOptions, TranslationContext},
+    options::{Declaration, Pg2SqliteOptions, TranslationContext, names_temporary_table},
     prelude::ReverseTranslator,
     reversed::ReversedStatement,
     script::{HelperFunction, Script},
     traits::translator::TranslatorWithContext,
 };
 
-/// Registers a GIN / GiST FTS index so the `@@ to_tsquery` rewrite can gate on
-/// a declared index. Without the catalog the rewrite referenced an undeclared
-/// `<table>_fts` virtual table, causing a runtime error.
-fn register_fts_index<DB: crate::catalog::Catalog>(
-    create_index: &CreateIndex,
+/// Registers the GIN or GiST full-text index `name` over `keys` of
+/// `table`, a name and whether it is of a temporary table, so the
+/// `@@ to_tsquery` rewrite reads no FTS5 table left undeclared. `created`
+/// tells whether an earlier batch created it.
+fn register_fts_index<'k, DB: crate::catalog::Catalog>(
+    (table, name, created): ((&str, bool), &str, bool),
+    method: Option<&IndexType>,
+    keys: impl IntoIterator<Item = &'k Expr>,
     schema: &DB,
     context: &mut TranslationContext<'_, DB>,
 ) {
-    if !matches!(
-        create_index.using,
-        Some(sqlparser::ast::IndexType::GIN | sqlparser::ast::IndexType::GiST)
-    ) {
+    if !matches!(method, Some(IndexType::GIN | IndexType::GiST)) {
         return;
     }
-    let FtsTranslation::Fts5 { columns, .. } = analyze_fts_index(create_index, schema) else {
-        return;
-    };
-    let table_name = last_ident_value_or_display(&create_index.table_name);
-    for col in columns {
-        context.add_fts_index(&table_name, &col);
+    if let Ok(held) = fts_index_columns(method, keys, schema) {
+        context.add_fts_index(table, name, held, created);
     }
+}
+
+/// Registers the full-text indexes `schema` holds from earlier batches.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading an index's keys meets.
+fn register_held_fts_indexes<DB: crate::catalog::Catalog>(
+    schema: &DB,
+    context: &mut TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    use sql_traits::traits::{IndexLike, TableIndexLike, TableLike};
+
+    for index in schema.indexes() {
+        let Some(name) = index.name() else { continue };
+        let keys = index.keys(schema)?.map(|key| key.expression());
+        let table = index.table(schema);
+        let index_of = ((table.table_name(), table.is_temporary()), name, true);
+        register_fts_index(index_of, index.access_method(), keys, schema, context);
+    }
+    Ok(())
 }
 
 /// Registers a GiST index over `geometry`/`geography` columns in the
@@ -124,6 +143,26 @@ fn register_deferred_key_checks<'s, DB: crate::catalog::Catalog>(
     Ok(())
 }
 
+/// Registers a deferred check a trigger of `schema`, the one the batch starts
+/// from, queues on the replica, where no check is registered yet. The batch
+/// drops no trigger of `schema`, so it reads only whether a commit drains any.
+/// A trigger left to the server queues nothing.
+fn register_stored_deferred_check<DB: crate::catalog::Catalog>(
+    schema: &DB,
+    context: &mut TranslationContext<'_, DB>,
+) {
+    if !context.deferred_triggers().is_empty() {
+        return;
+    }
+    let queued = schema.triggers().find_map(|trigger| {
+        deferred_constraint::DeferredTrigger::of(trigger)
+            .filter(|_| !context.leaves_out_trigger(trigger))
+    });
+    if let Some(queued) = queued {
+        context.add_deferred_trigger(queued);
+    }
+}
+
 /// Records on `options` the attached tables the triggers of `initial` and
 /// of `statements`, read against the batch's schema, derive writes into.
 ///
@@ -145,48 +184,36 @@ fn record_overlaid_tables<DB: crate::catalog::Catalog>(
     overlay::record_overlaid_tables(options, initial, declared)
 }
 
-/// Registers every trigger the replica leaves to the server, each read
-/// against the batch's schema, an earlier batch's against the schema it
-/// starts from, so no deferred check is queued for one, it shares no slot,
-/// and a `DROP TRIGGER` of one drops nothing. A trigger whose reading fails
-/// counts as kept, and its translation reports why.
+/// Registers every trigger of the batch the replica leaves to the server, each
+/// read against the batch's schema, so no deferred check is queued for one, it
+/// shares no slot, and a `DROP TRIGGER` of one drops nothing. A trigger whose
+/// reading fails counts as kept, and its translation reports why. The triggers
+/// of the schema the batch starts from are read as [`StoredTriggers`] reads
+/// them.
 fn register_left_out_triggers<DB: crate::catalog::Catalog>(
     statements: &[Statement],
     snapshots: &Snapshots<DB>,
-    initial_schema: Option<&DB>,
     context: &mut TranslationContext<'_, DB>,
 ) {
-    use sql_traits::traits::TriggerLike;
+    use crate::impls::{derived_writes::written_trigger_function, stored_triggers::left_roles};
 
-    use crate::impls::derived_writes::{definer_hidden_read, written_trigger_function};
-
-    let mut left_out = Vec::new();
-    if let Some(schema) = initial_schema {
-        for trigger in schema.triggers() {
-            if let Ok(Some(_)) = definer_hidden_read(
-                crate::impls::batch_cache::HeldTrigger::Stored(trigger),
-                || Ok(trigger.function(schema)),
+    let schema = &*snapshots.schema;
+    let left_out: Vec<_> = statements
+        .iter()
+        .filter_map(|statement| {
+            let Statement::CreateTrigger(trigger) = statement else { return None };
+            let roles = left_roles(
+                trigger,
+                crate::impls::batch_cache::HeldTrigger::Written(trigger),
+                || written_trigger_function(trigger, schema),
                 schema,
                 context,
-            ) {
-                left_out.push(trigger.name().to_owned());
-            }
-        }
-    }
-    for statement in statements {
-        if let Statement::CreateTrigger(trigger) = statement
-            && let Ok(Some(_)) = definer_hidden_read(
-                crate::impls::batch_cache::HeldTrigger::Written(trigger),
-                || written_trigger_function(trigger, &*snapshots.schema),
-                &*snapshots.schema,
-                context,
-            )
-        {
-            left_out.push(last_ident_value_or_display(&trigger.name));
-        }
-    }
-    for name in left_out {
-        context.add_left_out_trigger_name(&name);
+            )?;
+            Some((last_ident_value_or_display(&trigger.name), roles))
+        })
+        .collect();
+    for (name, roles) in left_out {
+        context.add_left_out_trigger(name, roles);
     }
 }
 
@@ -205,12 +232,9 @@ fn register_unfired_triggers<DB: crate::catalog::Catalog>(
 ) {
     use crate::{
         impls::translator_impls::unfired::unfired,
-        options::{
-            TableTrigger, follow_table_triggers, stored_table_trigger, written_table_trigger,
-        },
+        options::{TableTrigger, stored_table_trigger, written_table_trigger},
     };
 
-    context.record_every_trigger(statements, initial_schema);
     let (mut ever, mut fired) = (BTreeSet::new(), BTreeSet::new());
     let mut read = |triggers: &[TableTrigger], schema: &DB| {
         if triggers.is_empty() {
@@ -226,16 +250,14 @@ fn register_unfired_triggers<DB: crate::catalog::Catalog>(
             }
         }
     };
-    let mut live: Vec<TableTrigger> = initial_schema
+    let mut held: Vec<TableTrigger> = initial_schema
         .into_iter()
         .flat_map(|schema| schema.triggers().map(|trigger| stored_table_trigger(trigger, schema)))
         .collect();
     if let Some(schema) = initial_schema {
-        read(&live, schema);
+        read(&held, schema);
     }
-    let mut held = live.clone();
     for statement in statements {
-        follow_table_triggers(&mut live, statement);
         if let Statement::CreateTrigger(trigger) = statement {
             held.push(written_table_trigger(trigger));
         }
@@ -253,24 +275,33 @@ fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
 ) {
     use crate::impls::translator_impls::deferred_constraint::DeferredTrigger;
 
-    // An earlier batch's triggers still queue deferred checks and inline their
-    // functions. A trigger left to the server queues nothing on the replica.
+    // An earlier batch's triggers still inline their functions.
     for trigger in initial_schema.into_iter().flat_map(|schema| schema.triggers()) {
         use sql_traits::traits::TriggerLike;
 
-        if let Some(deferred) = DeferredTrigger::of(trigger)
-            && !context.leaves_out_trigger(trigger)
-        {
-            context.add_deferred_trigger(deferred);
-        }
         if let Some(function) = trigger.function_name() {
             context.add_trigger_function_name(function);
         }
     }
-    for statement in statements {
+    for (index, statement) in statements.iter().enumerate() {
         register_declared_object_name(statement, context);
-        if let Statement::CreateIndex(create_index) = statement {
-            register_fts_index(create_index, &*snapshots.schema, context);
+        if let Statement::CreateIndex(create_index) = statement
+            && let Some(name) = &create_index.name
+        {
+            register_fts_index(
+                (
+                    (
+                        &last_ident_value_or_display(&create_index.table_name),
+                        names_temporary_table(&create_index.table_name, snapshots.written(index)),
+                    ),
+                    &last_ident_value_or_display(name),
+                    false,
+                ),
+                create_index.using.as_ref(),
+                create_index.columns.iter().map(|key| &key.column.expr),
+                &*snapshots.schema,
+                context,
+            );
         }
         if let Statement::CreateTrigger(trigger) = statement {
             use sqlparser::ast::TriggerPeriod;
@@ -382,7 +413,7 @@ fn generated_prelude<'s, DB: crate::catalog::Catalog>(
         .any(definer::uses_stack)
         .then(|| ("the definer owner stack", definer::stack_table()));
     let deferred_queue = (!context.deferred_triggers().is_empty())
-        .then(deferred_constraint::queue_tables)
+        .then(|| deferred_constraint::queue_tables(translated.iter().flatten()))
         .into_iter()
         .flatten()
         .map(|statement| ("the deferred constraint check queue", statement));
@@ -449,6 +480,7 @@ fn finish_script(script: &mut Script, warnings: &mut Vec<crate::warnings::Transl
         .chain(script.connection.iter_mut().flatten())
         .chain(script.functions.iter_mut().map(|function| &mut function.body))
         .chain(script.before_commit.iter_mut())
+        .chain(script.pending_checks.iter_mut())
     {
         crate::impls::sqlite_precedence::group_operands(statement);
         crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
@@ -765,8 +797,8 @@ impl<DB: crate::catalog::Catalog> Snapshots<DB> {
 
     /// Settles [`Self::key_bindings`] once every event is known, reading the
     /// keys of a snapshot only past a statement of `statements`, the batch,
-    /// that can change them, and classing in `classes` each snapshot that
-    /// starts a run of equal keys.
+    /// that can change them, and classing in `classes` every snapshot a body
+    /// binds against, those of the declarations included.
     ///
     /// # Errors
     ///
@@ -777,27 +809,35 @@ impl<DB: crate::catalog::Catalog> Snapshots<DB> {
         classes: &mut KeyClasses,
     ) -> Result<(), crate::errors::Error> {
         let mut settled: Vec<Rc<DB>> = Vec::with_capacity(2 * self.events.len());
-        // The last settled snapshot with the class of its keys, and how many
-        // statements of the batch the last snapshot holds.
+        // The snapshot starting the last run of equal keys with their class,
+        // and how many statements of the batch the last snapshot holds.
         let mut bound: Option<(Rc<DB>, usize)> = None;
         let mut held = 0;
-        let sides = self
-            .events
-            .iter()
-            .flat_map(|event| [(event.index, &event.before), (event.index + 1, &event.after)]);
-        for (holds, snapshot) in sides {
+        let events = self.events.iter().flat_map(|event| {
+            [(event.index, &event.before, true), (event.index + 1, &event.after, true)]
+        });
+        let declarations = self.declarations.iter().map(|(index, snapshot)| {
+            let holds_statement = matches!(statements[*index], Statement::CreateView(_));
+            (index + usize::from(holds_statement), snapshot, false)
+        });
+        let mut snapshots: Vec<_> = events.chain(declarations).collect();
+        snapshots.sort_by_key(|(holds, ..)| *holds);
+        for (holds, snapshot, of_event) in snapshots {
             let since = core::mem::replace(&mut held, holds);
             let shared = match bound.take() {
-                Some(last) if statements[since..holds].iter().all(keeps_bound_keys) => last,
+                Some(last) if statements[since..holds].iter().all(keeps_bound_keys) => {
+                    classes.class_as(address(&**snapshot), last.1);
+                    last
+                }
                 last => {
-                    let keys = BoundKeys::of(&**snapshot)?;
-                    match last {
-                        Some((last, class)) if *classes.bound(class) == keys => (last, class),
-                        _ => (Rc::clone(snapshot), classes.classify(address(snapshot), keys)),
-                    }
+                    let class = classes.classify(address(&**snapshot), BoundKeys::of(&**snapshot)?);
+                    last.filter(|(_, last)| *last == class)
+                        .unwrap_or_else(|| (Rc::clone(snapshot), class))
                 }
             };
-            settled.push(Rc::clone(&shared.0));
+            if of_event {
+                settled.push(Rc::clone(&shared.0));
+            }
             bound = Some(shared);
         }
         let mut sides = settled.into_iter();
@@ -825,6 +865,9 @@ fn keeps_bound_keys(statement: &Statement) -> bool {
         | Statement::AlterRole { .. }
         | Statement::GrantRole(_)
         | Statement::Grant(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
         | Statement::Comment { .. }
         | Statement::AlterFunction(AlterFunction {
             operation: AlterFunctionOperation::OwnerTo(_) | AlterFunctionOperation::Actions { .. },
@@ -834,18 +877,7 @@ fn keeps_bound_keys(statement: &Statement) -> bool {
         Statement::DropPolicy(drop) => drop.drop_behavior != Some(DropBehavior::Cascade),
         Statement::Revoke(revoke) => revoke.cascade != Some(CascadeOption::Cascade),
         Statement::RevokeRole(revoke) => revoke.cascade != Some(CascadeOption::Cascade),
-        Statement::AlterTable(alter_table) => {
-            alter_table.operations.iter().all(|operation| {
-                matches!(
-                    operation,
-                    AlterTableOperation::EnableRowLevelSecurity
-                        | AlterTableOperation::DisableRowLevelSecurity
-                        | AlterTableOperation::ForceRowLevelSecurity
-                        | AlterTableOperation::NoForceRowLevelSecurity
-                        | AlterTableOperation::OwnerTo { .. }
-                )
-            })
-        }
+        Statement::AlterTable(alter_table) => alters_row_security_alone(alter_table),
         _ => false,
     }
 }
@@ -881,9 +913,10 @@ struct PreparedSchema<'a, DB: crate::catalog::Catalog> {
     options: Pg2SqliteOptions,
     snapshots: Snapshots<DB>,
     had_rls_tables: bool,
-    initial_schema: Option<DB>,
+    initial_schema: Option<Rc<DB>>,
     complete: bool,
     dispositions: Vec<crate::impls::transaction_blocks::Disposition>,
+    key_classes: KeyClasses,
 }
 
 impl<DB: crate::catalog::Catalog> PreparedSchema<'_, DB> {
@@ -900,20 +933,6 @@ impl<DB: crate::catalog::Catalog> PreparedSchema<'_, DB> {
     fn held(&self) -> Vec<Rc<DB>> {
         core::iter::once(&self.schema).chain(self.snapshots.held()).map(Rc::clone).collect()
     }
-
-    /// This preparation acting as `role`, sharing its schemas.
-    fn acting_as(&self, role: &str) -> Self {
-        Self {
-            sources: self.sources.clone(),
-            schema: Rc::clone(&self.schema),
-            options: self.options.clone().with_acting_role(role),
-            snapshots: self.snapshots.clone(),
-            had_rls_tables: self.had_rls_tables,
-            initial_schema: self.initial_schema.clone(),
-            complete: self.complete,
-            dispositions: self.dispositions.clone(),
-        }
-    }
 }
 
 struct PreparedStatements<'a, DB: crate::catalog::Catalog> {
@@ -921,7 +940,7 @@ struct PreparedStatements<'a, DB: crate::catalog::Catalog> {
     schema: Rc<DB>,
     /// The copy of the starting schema the statements were translated
     /// against, which results the batch cache keeps are read against.
-    initial_schema: Option<DB>,
+    initial_schema: Option<Rc<DB>>,
     statements: Vec<Vec<Statement>>,
     /// Tables the translation adds before the source's statements.
     prelude: Vec<Statement>,
@@ -979,7 +998,7 @@ struct Trackers {
     trigger_slots: TriggerSlots,
     marker_tables: MarkerTables,
     overlay_mirrors: OverlayMirrors,
-    shape_triggers: Vec<crate::options::TableTrigger>,
+    shape_triggers: Vec<Rc<crate::options::TableTrigger>>,
     key_checks: KeyChecks,
 }
 
@@ -1063,12 +1082,10 @@ impl Trackers {
         let target_context = at.context.with_body_key_schema(binding);
         let held_captures = Captures::of(before, &held_context)?;
         let captures = Captures::of(shape, &target_context)?;
-        let mut touched = table_shape::Touched::default();
-        touched.captures_moved(held_captures.moved(&captures));
         let (mut reshaped, tables) = {
             table_shape::reshaped(
                 (before, shape),
-                &touched,
+                held_captures.moved(&captures),
                 boundary,
                 &mut |statement, schema, side| {
                     let mut warnings = Vec::new();
@@ -1201,7 +1218,7 @@ fn translate_followed<DB: crate::catalog::Catalog>(
             let reemissions = follower.reemissions(
                 statement,
                 (before.binding, after.binding),
-                (&captures(before)?, &checked),
+                (&*captures(before)?, &checked),
                 &mut |source, sink| Trackers::translate(source, after, sink),
             )?;
             (reemissions, Some(checked))
@@ -1379,7 +1396,9 @@ impl Pg2Sqlite {
 
     pub(crate) fn schema_statement_is_ignored(statement: &Statement) -> bool {
         match statement {
-            Statement::CreateTrigger(_) | Statement::DropTrigger(_) => true,
+            Statement::CreateTrigger(_)
+            | Statement::AlterTrigger(_)
+            | Statement::DropTrigger(_) => true,
             Statement::Drop { object_type, .. } => {
                 !matches!(object_type, ObjectType::Table | ObjectType::View | ObjectType::Index)
             }
@@ -1613,18 +1632,17 @@ impl Pg2Sqlite {
     }
 
     /// The schemas the batch builds under `options` from `initial_schema`,
-    /// applying its statements to what `open` answers, with the key classes
-    /// they bind left in `shared`.
+    /// applying its statements to what `open` answers.
     fn prepare_schema<I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
         initial_schema: Option<&I::Catalog>,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
-        shared: &mut RoleIndependent,
     ) -> Result<PreparedSchema<'_, I::Catalog>, crate::errors::Error> {
         let statements = &self.pg_statements;
         crate::impls::translator_impls::rls::ensure_usable_rls_table_suffix(options)?;
         crate::impls::session_variable::check_mappings(options)?;
+        crate::impls::session_variable::check_runtime_role(options)?;
         crate::impls::refused_changes::reject_drops_and_renames(statements)?;
         crate::impls::translator_impls::create_table::reject_commit_dispositions(statements)?;
         crate::impls::translator_impls::create_trigger::reject_firing_changes(statements)?;
@@ -1640,7 +1658,7 @@ impl Pg2Sqlite {
             None => false,
         };
         let complete = initial_schema.is_some();
-        let initial_namespace = initial_schema.cloned();
+        let initial_namespace = initial_schema.cloned().map(Rc::new);
         let input = open(&options)?;
         // A batch over an existing schema creates no trigger and changes
         // nothing a trigger of that schema reads.
@@ -1655,8 +1673,9 @@ impl Pg2Sqlite {
         )?;
         let schema = finished_schema(input, &snapshots)?;
 
-        record_overlaid_tables(&mut options, initial_namespace.as_ref(), &sources, &snapshots)?;
-        snapshots.settle_key_bindings(statements, shared.key_classes())?;
+        record_overlaid_tables(&mut options, initial_schema, &sources, &snapshots)?;
+        let mut key_classes = KeyClasses::default();
+        snapshots.settle_key_bindings(statements, &mut key_classes)?;
         Ok(PreparedSchema {
             sources,
             schema,
@@ -1665,8 +1684,23 @@ impl Pg2Sqlite {
             had_rls_tables,
             complete,
             dispositions,
+            key_classes,
             initial_schema: initial_namespace,
         })
+    }
+
+    /// Whether the temporary table `statement` creates takes over the name of
+    /// a table of `schema`.
+    fn shadows_table<DB: crate::catalog::Catalog>(
+        statement: &Statement,
+        schema: &DB,
+    ) -> Result<bool, crate::errors::Error> {
+        let Statement::CreateTable(create) = statement else { return Ok(false) };
+        let Some(name) = crate::impls::object_name::last_ident(&create.name) else {
+            return Ok(false);
+        };
+        let name = ObjectName(vec![ObjectNamePart::Identifier(name.clone())]);
+        Ok(crate::impls::object_name::resolve_translation_table(schema, &name)?.is_some())
     }
 
     fn canonical_trigger_owner<DB: crate::catalog::Catalog>(
@@ -1756,6 +1790,8 @@ impl Pg2Sqlite {
                     statement,
                     Statement::Set(_) | Statement::Commit { .. } | Statement::Rollback { .. }
                 )
+                || (matches!(statement, Statement::CreateTable(create) if create.temporary)
+                    && Self::shadows_table(statement, &*shared_snapshot(&mut input, current)?)?)
             {
                 let before = shared_snapshot(&mut input, current)?;
                 bindings.push(ColumnChange { index, before });
@@ -1844,25 +1880,43 @@ impl Pg2Sqlite {
             had_rls_tables,
             complete: _,
             dispositions,
+            key_classes,
             initial_schema,
         } = prepared;
         let statements = &*sources;
+        let starting = initial_schema.as_deref();
         // The translation reads again what registering the triggers left to
         // the server proved against the same schemas. The schemas stay alive
         // in what this returns, so the caller forgets them.
-        context
-            .batch_cache()
-            .borrow_mut()
-            .keep_for(initial_schema.iter().chain([&*schema]).chain(snapshots.schemas()));
-        register_left_out_triggers(statements, &snapshots, initial_schema.as_ref(), context);
-        register_unfired_triggers(statements, &snapshots, initial_schema.as_ref(), context);
-        populate_prewalk_catalogs(statements, &snapshots, initial_schema.as_ref(), context);
-        register_deferred_key_checks(initial_schema.iter().chain([&*snapshots.schema]), context)?;
+        let mut cache = context.batch_cache().borrow_mut();
+        cache.key_classes = key_classes;
+        cache.keep_for(starting.into_iter().chain([&*schema]).chain(snapshots.schemas()));
+        drop(cache);
+        let serves_every_role = options.get_runtime_role_function().is_some();
+        if serves_every_role {
+            crate::impls::request_zone::check_shared(&*schema, context)?;
+        }
+        // A batch translated against a schema declares no column, though the
+        // schema may hold one an acting role cannot compute.
+        if starting.is_none() || serves_every_role {
+            crate::impls::translator_impls::withheld::check_generated_columns(&*schema, context)?;
+        }
+        context.record_every_trigger(statements, starting);
+        register_left_out_triggers(statements, &snapshots, context);
+        register_unfired_triggers(statements, &snapshots, starting, context);
+        if let Some(schema) = starting {
+            register_held_fts_indexes(schema, context)?;
+        }
+        populate_prewalk_catalogs(statements, &snapshots, starting, context);
+        register_deferred_key_checks(starting.into_iter().chain([&*snapshots.schema]), context)?;
+        if let Some(schema) = starting {
+            register_stored_deferred_check(schema, context);
+        }
         let (mut translated, mut warnings) = Self::translate_units(
             statements,
             &snapshots,
             &dispositions,
-            initial_schema.as_ref(),
+            starting,
             context,
             should_translate,
         )?;
@@ -1872,6 +1926,8 @@ impl Pg2Sqlite {
             options.get_rls_table_suffix(),
             |at, create_table| pass_through_view(&snapshots, context, at, create_table),
         )?;
+        crate::impls::translator_impls::unfired_versions::leave_out(statements, &mut translated);
+        crate::impls::translator_impls::replica_filled::fire_fills_first(&mut translated);
         let schemas = [&*schema, &*snapshots.schema].into_iter();
         let prelude = generated_prelude(&translated, schemas, &options, had_rls_tables, context)?;
         let client_functions =
@@ -1900,7 +1956,7 @@ impl Pg2Sqlite {
         let refusals_record =
             crate::impls::privileges::statement_refusals::table_for(&*schema, context)?;
         reject_name_collisions(
-            initial_schema.as_ref(),
+            starting,
             names,
             prelude
                 .iter()
@@ -1937,6 +1993,13 @@ impl Pg2Sqlite {
         let initial_triggers = context.seed_table_triggers(initial_schema);
         trackers.shape_triggers.clone_from(&initial_triggers);
         context.settle_batch_triggers(statements, &initial_triggers);
+        let stamps = crate::impls::translator_impls::insert_stamp::find(
+            statements,
+            initial_schema,
+            &*snapshots.schema,
+            context,
+        )?;
+        context.set_insert_stamps(stamps);
 
         let mut warnings = Vec::new();
         let mut translated = Vec::with_capacity(statements.len());
@@ -1953,6 +2016,10 @@ impl Pg2Sqlite {
                 )?;
             }
             context.follow_triggers(statement);
+            context.follow_fts_indexes(statement, snapshots.written(index));
+            if let Statement::Drop { object_type: ObjectType::Index, names, .. } = statement {
+                context.forget_fts_indexes(names, snapshots.written(index))?;
+            }
             if !should_translate(statement) {
                 translated.push(Vec::new());
                 continue;
@@ -2025,30 +2092,27 @@ impl Pg2Sqlite {
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
         read: impl FnOnce(&PlacedBatch<'_, '_, I::Catalog>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
-        let mut shared = RoleIndependent::default();
-        let prepared = self.prepare_schema(options, initial_schema, open, &mut shared)?;
-        Self::translate_schema(prepared, initial_schema, &mut shared, read)
+        let prepared = self.prepare_schema(options, initial_schema, open)?;
+        Self::translate_schema(prepared, initial_schema, read)
     }
 
     /// The translation of the batch `prepared` holds, starting from
     /// `initial_schema`, with what `read` answers from the batch once placed.
-    /// The results `shared` holds from translating the same preparation
-    /// under another acting role are read again, and those of this
-    /// translation left in it.
     fn translate_schema<R, DB: crate::catalog::Catalog>(
         prepared: PreparedSchema<'_, DB>,
         initial_schema: Option<&DB>,
-        shared: &mut RoleIndependent,
         read: impl FnOnce(&PlacedBatch<'_, '_, DB>) -> Result<R, crate::errors::Error>,
     ) -> Result<(PreparedTranslation, R), crate::errors::Error> {
         // The prepared options carry what the batch's triggers decide.
         let options = &prepared.options.clone();
         let held = prepared.held();
         let answerers = Answerers::of(&held, options);
+        let stored =
+            initial_schema.map(|schema| StoredTriggers::new(schema, prepared.context(options)));
         let mut context = prepared
             .context(options)
-            .with_helper_sets(answerers.as_ref().map(|answerers| answerers as _));
-        context.batch_cache().borrow_mut().adopt(core::mem::take(shared));
+            .with_helper_sets(answerers.as_ref().map(|answerers| answerers as _))
+            .with_stored_triggers(stored.as_ref());
         let PreparedStatements {
             sources,
             schema,
@@ -2068,12 +2132,11 @@ impl Pg2Sqlite {
         let left_to_server = if initial_schema.is_some() {
             Ok(Vec::new())
         } else {
+            // The batch cache keeps answers against the schema written.
+            let context = context.with_written_schema(&*schema);
             crate::impls::derived_writes::reads_left_to_server(&*schema, &sources, &context)
         };
-        let mut cache = context.batch_cache().borrow_mut();
-        *shared = cache.take_role_independent();
-        cache.forget();
-        drop(cache);
+        context.batch_cache().borrow_mut().forget();
         warnings.extend(left_to_server?);
         let record =
             Record::of(&*schema, &sources, &dispositions, initial_schema.is_some(), &context)?;
@@ -2082,7 +2145,6 @@ impl Pg2Sqlite {
             &mut statements,
             &*schema,
             initial_schema,
-            record.relations(),
             options,
         )?;
         let read = read(&PlacedBatch {
@@ -2122,11 +2184,15 @@ impl Pg2Sqlite {
             attached,
             refusals,
         );
-        let before_commit = (!context.deferred_triggers().is_empty())
-            .then(deferred_constraint::drain)
-            .into_iter()
-            .collect();
-        let mut script = Script { setup: Vec::new(), files, connection, before_commit, functions };
+        let defers_checks = !context.deferred_triggers().is_empty();
+        let mut script = Script {
+            setup: Vec::new(),
+            files,
+            connection,
+            before_commit: defers_checks.then(deferred_constraint::drain).into_iter().collect(),
+            pending_checks: defers_checks.then(deferred_constraint::pending),
+            functions,
+        };
         finish_script(&mut script, &mut warnings);
         Ok((PreparedTranslation { script, warnings }, read))
     }
@@ -2317,67 +2383,24 @@ impl Pg2Sqlite {
         self.translate_with_manifest_over(options, Self::local(None))
     }
 
-    /// Translates the loaded PostgreSQL statements to SQLite once for each
-    /// of `roles`, returning for each what
-    /// [`translate_with_manifest`](Self::translate_with_manifest) returns
-    /// under `options` acting as that role. The schemas the batch builds and
-    /// what reads them without the acting role are worked out once.
-    ///
-    /// # Errors
-    ///
-    /// * The first error translating as each role in turn meets.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// # use pg2sqlite::prelude::*;
-    /// # use sql_traits::structs::Deployment;
-    /// let options = Pg2SqliteOptions::default()
-    ///     .with_deployment(Deployment::new("reader", ["reader", "writer"], []).unwrap());
-    /// let translations = Pg2Sqlite::default()
-    ///     .sql("CREATE ROLE reader; CREATE ROLE writer; CREATE TABLE t (a INT);")?
-    ///     .translate_with_manifest_as(&options, ["reader", "writer"])?;
-    /// assert_eq!(translations.len(), 2);
-    /// # Ok::<(), Error>(())
-    /// ```
-    pub fn translate_with_manifest_as<'r>(
+    /// The catalog the batch ends at beside what
+    /// [`translate_with_manifest`](Self::translate_with_manifest) answers,
+    /// applying the batch to what `open` answers.
+    #[cfg(feature = "parity")]
+    pub(crate) fn translate_with_catalog_over<I: Ingestion>(
         &self,
         options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
-    ) -> Result<
-        Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
-        crate::errors::Error,
-    > {
-        self.translate_with_manifest_as_over(options, roles, Self::local(None))
-    }
-
-    /// What [`translate_with_manifest_as`](Self::translate_with_manifest_as)
-    /// answers, applying the batch to what `open` answers.
-    pub(crate) fn translate_with_manifest_as_over<'r, I: Ingestion>(
-        &self,
-        options: &Pg2SqliteOptions,
-        roles: impl IntoIterator<Item = &'r str>,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
     ) -> Result<
-        Vec<(crate::warnings::TranslationReport, crate::manifest::TranslationManifest)>,
+        (Rc<I::Catalog>, crate::warnings::TranslationReport, crate::manifest::TranslationManifest),
         crate::errors::Error,
     > {
         crate::impls::stack_headroom::on_deep_stack(|| {
-            let mut shared = RoleIndependent::default();
-            let prepared = self.prepare_schema(options, None, open, &mut shared)?;
-            roles
-                .into_iter()
-                .map(|role| {
-                    let (PreparedTranslation { script, warnings }, manifest) =
-                        Self::translate_schema(
-                            prepared.acting_as(role),
-                            None,
-                            &mut shared,
-                            Self::manifest,
-                        )?;
-                    Ok((crate::warnings::TranslationReport { script, warnings }, manifest))
-                })
-                .collect()
+            let prepared = self.prepare_schema(options, None, open)?;
+            let catalog = Rc::clone(&prepared.schema);
+            let (PreparedTranslation { script, warnings }, manifest) =
+                Self::translate_schema(prepared, None, Self::manifest)?;
+            Ok((catalog, crate::warnings::TranslationReport { script, warnings }, manifest))
         })
     }
 
@@ -2469,10 +2492,12 @@ impl Pg2Sqlite {
 
     /// The tables the translation under `options` emits: one
     /// [`TableManifestEntry`](crate::manifest::TableManifestEntry) per
-    /// source table, mapping its logical name to the physical table, and one
-    /// [`HelperTable`](crate::manifest::HelperTable) per table the
-    /// translation adds for itself. A role-configured `options` omits the
-    /// source tables the role cannot SELECT.
+    /// source table, mapping its logical name to the physical table, one
+    /// [`ViewManifestEntry`](crate::manifest::ViewManifestEntry) per view, and
+    /// one [`HelperTable`](crate::manifest::HelperTable) per table the
+    /// translation adds for itself. Tables and views list what each acting
+    /// role `options` translate for holds on them. `options` naming one acting
+    /// role omit the source tables the role cannot SELECT.
     ///
     /// # Errors
     ///
@@ -2552,11 +2577,15 @@ impl Pg2Sqlite {
         options: &Pg2SqliteOptions,
         open: impl FnOnce(&Pg2SqliteOptions) -> Result<I, crate::errors::Error>,
     ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
-        let mut shared = RoleIndependent::default();
-        let prepared = self.prepare_schema(options, None, open, &mut shared)?;
+        Self::manifest_of(self.prepare_schema(options, None, open)?)
+    }
+
+    /// The manifest of the batch `prepared` holds.
+    fn manifest_of<DB: crate::catalog::Catalog>(
+        prepared: PreparedSchema<'_, DB>,
+    ) -> Result<crate::manifest::TranslationManifest, crate::errors::Error> {
         let recorded = prepared.options.clone();
         let mut context = prepared.context(&recorded);
-        context.batch_cache().borrow_mut().adopt(shared);
         let PreparedStatements { sources, schema, mut statements, prelude, .. } =
             Self::translate_prepared(
                 prepared,
@@ -2564,14 +2593,8 @@ impl Pg2Sqlite {
                 Self::manifest_statement_needs_translation,
             )?;
         context.batch_cache().borrow_mut().forget();
-        let placed = crate::history::placement::place(
-            &sources,
-            &mut statements,
-            &*schema,
-            None,
-            [],
-            &context,
-        )?;
+        let placed =
+            crate::history::placement::place(&sources, &mut statements, &*schema, None, &context)?;
         Self::manifest(&PlacedBatch {
             schema: &*schema,
             sources: &sources,
@@ -2596,20 +2619,16 @@ impl Pg2Sqlite {
 
         let PlacedBatch { schema, sources, statements, prelude, placed, context } = *batch;
         let options: &Pg2SqliteOptions = context;
-        let role = crate::impls::session_variable::acting_role(schema, options)?;
+        let role = crate::impls::session_variable::first_served(schema, options)?;
 
         let mut entries = Vec::new();
         for table in schema.tables() {
             let grants = match role {
-                Some(role) => {
-                    Some(crate::impls::privileges::RoleTable::of(table, Some(role), schema)?)
+                Some(_) => {
+                    Some(crate::impls::privileges::RoleTable::acting(table, schema, context)?)
                 }
                 None => None,
             };
-            if grants.as_ref().is_some_and(|grants| !grants.reads_any()) {
-                continue;
-            }
-
             let logical = table.table_name().to_string();
             let physical = resolve_trigger_table_name(&logical, table, schema, context)?;
             let wrapper = if table.has_row_level_security(schema)? {
@@ -2651,23 +2670,36 @@ impl Pg2Sqlite {
                 } else {
                     (None, None)
                 };
+            let home = |name: &str| {
+                if table.is_temporary() { placed.home(name) } else { placed.permanent_home(name) }
+            };
             entries.push(TableManifestEntry {
-                logical_placement: placed.home(&logical),
-                physical_placement: placed.home(&physical),
+                logical_placement: home(&logical),
+                physical_placement: home(&physical),
                 logical,
                 physical,
                 overlay,
                 shared_write,
                 wrapper,
                 columns,
+                markers: crate::impls::translator_impls::unbound_rows::markers(
+                    table, schema, context,
+                )?
+                .into_iter()
+                .map(crate::impls::translator_impls::unbound_rows::Marker::into_name)
+                .collect(),
+                permissions: crate::impls::privileges::RoleTable::permissions(
+                    table, schema, context,
+                )?,
             });
         }
 
-        entries.extend(crate::impls::translator_impls::view_table::manifest_entries(
+        let (view_tables, views) = crate::impls::translator_impls::view_table::manifest_entries(
             schema,
             options,
             |name| placed.home(name),
-        )?);
+        )?;
+        entries.extend(view_tables);
 
         let helpers = crate::impls::helper_tables::listed(
             core::iter::once(prelude)
@@ -2677,7 +2709,7 @@ impl Pg2Sqlite {
             schema,
             context,
         )?;
-        Ok(TranslationManifest { tables: entries, helpers })
+        Ok(TranslationManifest { tables: entries, views, helpers })
     }
 
     /// Reverse translates a single SQLite DML statement to PostgreSQL, with
@@ -2822,5 +2854,65 @@ impl Pg2Sqlite {
                 })?;
 
         stmts.iter().map(|stmt| self.reverse_translate(stmt, schema, options)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pg2Sqlite, address};
+    use crate::options::Pg2SqliteOptions;
+
+    /// Classes the keys of `sql`, a batch, and answers the class of each
+    /// schema its triggers and views bind against, those of the declarations
+    /// first.
+    fn classes(sql: &str) -> Vec<Option<usize>> {
+        let translator = Pg2Sqlite::default().sql(sql).expect("the batch parses");
+        let prepared = translator
+            .prepare_schema(&Pg2SqliteOptions::default(), None, Pg2Sqlite::local(None))
+            .expect("the batch prepares");
+        let snapshots = &prepared.snapshots;
+        let declared = snapshots.declarations.iter().map(|(_, schema)| schema);
+        let sides = snapshots.events.iter().flat_map(|event| [&event.before, &event.after]);
+        declared.chain(sides).map(|schema| prepared.key_classes.class(address(&**schema))).collect()
+    }
+
+    /// A body bound against any of them reads the captures the others keep.
+    #[test]
+    fn every_schema_bodies_bind_against_is_classed_by_its_keys() {
+        let classes = classes(
+            "CREATE TABLE parent (id INT PRIMARY KEY);
+             CREATE TABLE child (id INT PRIMARY KEY, parent_id INT REFERENCES parent (id));
+             CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RETURN NEW; END $$;
+             CREATE TRIGGER on_parent BEFORE INSERT ON parent
+               FOR EACH ROW EXECUTE FUNCTION touch();
+             INSERT INTO parent VALUES (1);
+             CREATE VIEW parents AS SELECT id FROM parent;
+             CREATE TRIGGER on_child BEFORE INSERT ON child
+               FOR EACH ROW EXECUTE FUNCTION touch();",
+        );
+        assert!(classes.len() > 3, "{classes:?}");
+        assert!(classes.iter().all(Option::is_some), "{classes:?}");
+        let declared = &classes[..3];
+        assert!(declared.iter().all(|class| *class == declared[0]), "{classes:?}");
+    }
+
+    /// A key declared between two triggers parts what binds before it from
+    /// what binds after it.
+    #[test]
+    fn a_key_declared_between_two_triggers_parts_their_classes() {
+        let classes = classes(
+            "CREATE TABLE parent (id INT PRIMARY KEY);
+             CREATE TABLE child (id INT PRIMARY KEY, parent_id INT);
+             CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RETURN NEW; END $$;
+             CREATE TRIGGER on_parent BEFORE INSERT ON parent
+               FOR EACH ROW EXECUTE FUNCTION touch();
+             ALTER TABLE child ADD FOREIGN KEY (parent_id) REFERENCES parent (id);
+             CREATE TRIGGER on_child BEFORE INSERT ON child
+               FOR EACH ROW EXECUTE FUNCTION touch();",
+        );
+        assert_eq!(classes[..2], [Some(0), Some(1)], "{classes:?}");
+        assert!(classes.iter().all(Option::is_some), "{classes:?}");
     }
 }

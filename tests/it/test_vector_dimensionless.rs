@@ -3,16 +3,17 @@
 //! any message to the caller. After the fix a `LossyDrop` warning is emitted
 //! naming the column and explaining that vec0 needs an explicit dimension.
 
-use pg2sqlite::{prelude::Pg2SqliteOptions, warnings::TranslationWarning};
+use pg2sqlite::{
+    prelude::{Pg2Sqlite, Pg2SqliteOptions},
+    warnings::TranslationWarning,
+};
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::catalogs::on_server;
 
 /// Translate the schema and return any warnings.
 fn warnings_for(sql: &str) -> Vec<TranslationWarning> {
-    BothCatalogs::default()
-        .sql(sql)
-        .expect("parse")
-        .translate_with_report(&Pg2SqliteOptions::default())
+    let batch = Pg2Sqlite::default().sql(sql).expect("parse");
+    on_server(&batch, |server| server.translate_with_report(&Pg2SqliteOptions::default()))
         .expect("translate")
         .warnings
 }

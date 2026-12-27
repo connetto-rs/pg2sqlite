@@ -1,5 +1,7 @@
-//! A view the acting role reaches a table off its replica through, held on
-//! the replica as a table of the view's own columns.
+//! A view an acting role reaches a table off its replica through, held on
+//! the replica as a table of the view's own columns. Where another acting
+//! role receives what the view reads, a SQLite view under the view's name
+//! shows each role its own rows, the table's or the ones it computes.
 //!
 //! The server fills the table with the rows the view shows the role and
 //! applies a write landing in it through PostgreSQL's view, which runs the
@@ -9,8 +11,11 @@
 //! triggers refuse the client's writes PostgreSQL refuses through the view.
 
 use sql_traits::{
-    structs::{ExpressionContext, IdentifierCase, OperandType, TargetName},
-    traits::{ColumnLike, DataTypeLike, DatabaseLike, TableLike, ViewLike},
+    structs::{
+        ColumnPrivilege, ExpressionContext, IdentifierCase, OperandType, TablePrivileges,
+        TargetName,
+    },
+    traits::{ColumnLike, DataTypeLike, DatabaseLike, RoleLike, TableLike, ViewLike},
 };
 use sqlparser::ast::{
     ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, GroupByExpr, Ident, IndexColumn,
@@ -20,10 +25,10 @@ use sqlparser::ast::{
 use sqlparser_expr_eval::syntax::unnest;
 
 use super::{
-    off_replica::OffReplica,
+    plpgsql::may_raise,
     query::is_aggregate_expression,
     view_outputs::pin_outputs,
-    view_triggers::{Runner, runner, table_guards, undrawn_outputs},
+    view_triggers::{table_guards, undrawn_outputs},
     view_writes::{output_names, resolve_view},
 };
 #[cfg(not(feature = "std"))]
@@ -34,65 +39,72 @@ use crate::{
         ast_builder::blank_create_table,
         expression_type::parse_type_name,
         object_name::{
-            last_ident_value_or_display, normalize_declared_relation_name_for_sqlite,
-            resolve_translation_table, sqlite_unqualified_object_name, written_ident,
+            append_suffix, last_ident_value_or_display,
+            normalize_declared_relation_name_for_sqlite, resolve_translation_table,
+            sqlite_unqualified_object_name, written_ident,
         },
+        privileges::RoleTable,
+        query_builder::{from_relation, make_simple_select, plain_table_factor},
+        role_arms,
+        role_set::RoleSet,
         scoped_relations::relation_occurrences,
         session_variable,
         shared_helpers::column_storage,
         type_kind::{IntegerWidth, TypeKind},
     },
-    manifest::{ColumnManifestEntry, Placement, TableManifestEntry, WrapperKind},
+    manifest::{
+        ColumnManifestEntry, Placement, RolePermissions, TableManifestEntry, ViewManifestEntry,
+        WrapperKind,
+    },
     options::{Pg2SqliteOptions, TranslationContext},
     traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
 
-/// What the replica holds a view as for the acting role.
+type Role<DB> = <DB as DatabaseLike>::Role;
+
+/// What the replica gives one acting role for a view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ViewForm {
-    /// A SQLite view, the view reading only relations on the replica, or
-    /// reading with its reader's rights.
+enum ViewForm {
+    /// The rows the view computes, from relations the role reads, or with its
+    /// reader's rights.
     View,
-    /// The table holding the rows the view shows the role.
+    /// The rows the server delivers it.
     Table,
     /// Nothing, the role holding no privilege on a view that reads a table
-    /// off the replica with its owner's rights, or no privilege at all on a
-    /// view whose owner the policies of a table it reads bind, since
+    /// it does not receive with its owner's rights, or no privilege at all on
+    /// a view whose owner the policies of a table it reads bind, since
     /// PostgreSQL refuses the role before the owner's policies run.
     Off,
 }
 
+/// Whether a role holding `privileges` on a view may read or write it.
+pub(super) fn reaches(privileges: &TablePrivileges<usize>) -> bool {
+    privileges.select.on_any_column()
+        || privileges.insert.on_any_column()
+        || privileges.update.on_any_column()
+        || privileges.delete
+}
+
 impl ViewForm {
-    /// The form the replica holds `view` in for the acting role.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`OffReplica::of`] and resolving the row-level security of a
-    /// table the view reads do, and returns the lookup errors resolving the
-    /// view runs into.
-    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+    /// The form `role` gets `view` in.
+    fn of<DB: sql_traits::traits::DatabaseLike>(
         view: &DB::View,
+        role: &Role<DB>,
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
-        let Some(role) = session_variable::acting_role(schema, options)? else {
-            return Ok(Self::View);
-        };
-        let runner = runner(view, schema, options)?;
-        if matches!(runner, Runner::Caller) {
+        let owner = view.owner(schema)?.and_then(|name| schema.role(name));
+        if view.is_security_invoker() || owner.is_some_and(|owner| owner.name() == role.name()) {
             return Ok(Self::View);
         }
         let privileges = view.privileges(role, schema)?;
-        if reaches_off(view, schema, options)? {
+        if reads_past(view, role, schema, options, false)? {
             return Ok(if privileges.select.on_any_column() { Self::Table } else { Self::Off });
         }
-        if let Runner::Owner(owner) = runner
-            && !(privileges.select.on_any_column()
-                || privileges.insert.on_any_column()
-                || privileges.update.on_any_column()
-                || privileges.delete)
-            && policies_bind(view, owner, schema)?
+        if let Some(owner) = owner
+            && !reaches(&privileges)
+            && policies_bind(view, owner, schema, options)?
         {
             return Ok(Self::Off);
         }
@@ -100,16 +112,115 @@ impl ViewForm {
     }
 }
 
+/// What the replica holds a view as for the acting roles it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewShape {
+    /// A SQLite view.
+    View,
+    /// A table of the rows the server delivers the roles it holds.
+    Table(RoleSet),
+    /// Both, under a SQLite view choosing between them.
+    Split(SplitRoles),
+    /// Nothing, the view showing no role a row.
+    Off,
+}
+
+/// The roles a view holds rows for in each form, a role in one set at most.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitRoles {
+    /// The roles the view computes its rows for, those holding no privilege
+    /// on it included, since a body running as another role may read it for
+    /// them.
+    pub(crate) viewed: RoleSet,
+    /// The roles the server delivers the view's rows.
+    pub(crate) delivered: RoleSet,
+}
+
+impl SplitRoles {
+    /// `options` for translating the body the view computes its rows from,
+    /// as [`role_arms::in_force_among`] has it.
+    pub(crate) fn computing<'o, DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        options: &'o TranslationContext<'_, DB>,
+    ) -> TranslationContext<'o, DB> {
+        role_arms::in_force_among(&self.viewed, options)
+    }
+
+    /// The rows the view named `view` shows each role, `computed` for the
+    /// roles it computes them for and those of the table holding the
+    /// delivered ones for the others.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors resolving the view runs into.
+    pub(crate) fn rows<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        view: &DB::View,
+        computed: Query,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Query, Error> {
+        let columns = listed_names(view, schema)?
+            .into_iter()
+            .map(|name| SelectItem::UnnamedExpr(Expr::Identifier(Ident::with_quote('"', name))))
+            .collect();
+        let table = plain_table_factor(delivered_name(view, schema, options)?);
+        // A view underneath may fail on a row where its text does not show.
+        let mut alone = may_raise(&computed, options);
+        for name in relation_occurrences(view.definition()) {
+            alone |= resolve_view(&name, schema)?.is_some();
+        }
+        Ok(role_arms::split(
+            (&self.delivered, make_simple_select(columns, from_relation(table), None)),
+            (&self.viewed, computed),
+            alone,
+            options,
+        ))
+    }
+}
+
+impl ViewShape {
+    /// The shape the replica holds `view` in.
+    ///
+    /// # Errors
+    ///
+    /// Fails as resolving the row-level security of a table the view reads
+    /// does, returns the lookup errors resolving the view runs into, and
+    /// refuses a statement translated on its own under a runtime role
+    /// function.
+    pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
+        view: &DB::View,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Self, Error> {
+        let roles = session_variable::served_roles(schema, options)?;
+        let mut forms = Vec::with_capacity(roles.len());
+        for role in &roles {
+            forms.push(ViewForm::of(view, *role, schema, options)?);
+        }
+        let holding = |form| RoleSet::of(forms.iter().map(|held| *held == form));
+        let (viewed, delivered) = (holding(ViewForm::View), holding(ViewForm::Table));
+        Ok(match (viewed.is_none(), delivered.is_none()) {
+            _ if roles.is_empty() => Self::View,
+            (false, true) => Self::View,
+            (true, false) => Self::Table(delivered),
+            (false, false) => Self::Split(SplitRoles { viewed, delivered }),
+            (true, true) => Self::Off,
+        })
+    }
+}
+
 /// Whether the policies of a table `view` reads bind `owner`.
 fn policies_bind<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
-    owner: &<DB as DatabaseLike>::Role,
+    owner: &Role<DB>,
     schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
     for name in relation_occurrences(view.definition()) {
         if let Some(table) = resolve_translation_table(schema, &name)?
             && table.has_row_level_security(schema)?
-            && super::rls::binds_owner(table, owner, schema)?
+            && super::rls::binds_owner(table, owner, schema, options)?
         {
             return Ok(true);
         }
@@ -117,54 +228,70 @@ fn policies_bind<DB: sql_traits::traits::DatabaseLike>(
     Ok(false)
 }
 
-/// Whether `view` reads a table left off the replica, in its definition or
-/// in a view it reads that the replica holds as a view, or that it leaves
-/// off.
-///
-/// # Errors
-///
-/// Fails as [`ViewForm::of`] does.
-pub(crate) fn reaches_off<DB: sql_traits::traits::DatabaseLike>(
-    view: &DB::View,
-    schema: &DB,
-    options: &TranslationContext<'_, DB>,
-) -> Result<bool, Error> {
-    reads_past(view, schema, options, false)
-}
-
 /// Whether a write through `view` lands past the relations the replica holds
-/// as PostgreSQL holds them: `view` reads a table left off the replica, or a
-/// view the replica holds as a table or leaves off, in its definition or in
-/// a view it reads.
+/// as PostgreSQL holds them, for the roles it computes the view's rows for:
+/// `view` reads a table left off the replica, or a view the replica holds as
+/// a table or leaves off, in its definition or in a view it reads.
 ///
 /// # Errors
 ///
-/// Fails as [`ViewForm::of`] does.
+/// Fails as [`ViewShape::of`] does.
 pub(crate) fn writes_past_replica<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    reads_past(view, schema, options, true)
+    let roles = session_variable::served_roles(schema, options)?;
+    // A view underneath takes the same shape for every role this one
+    // computes its rows for.
+    for role in &roles {
+        if ViewForm::of(view, *role, schema, options)? == ViewForm::View {
+            return writes_past_replica_as(view, *role, schema, options);
+        }
+    }
+    match roles.first() {
+        Some(role) => writes_past_replica_as(view, *role, schema, options),
+        None => Ok(false),
+    }
 }
 
-/// Whether `view` reads a table left off the replica, a view left off it,
-/// or, when `tables_past` holds, a view the replica holds as a table, in its
-/// definition or in a view it reads.
+/// [`writes_past_replica`] for a write `role` makes.
+///
+/// # Errors
+///
+/// Fails as [`ViewShape::of`] does.
+pub(crate) fn writes_past_replica_as<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    role: &Role<DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    reads_past(view, role, schema, options, true)
+}
+
+/// Whether `view` reads a table `role` does not receive, a view it gets
+/// nothing of, or, when `tables_past` holds, a view the replica holds as a
+/// table alone, in its definition or in a view it reads.
 fn reads_past<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
+    role: &Role<DB>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
     tables_past: bool,
 ) -> Result<bool, Error> {
     for name in relation_occurrences(view.definition()) {
-        if OffReplica::of(&name, schema, options)?.is_some() {
+        if let Some(table) = resolve_translation_table(schema, &name)?
+            && !RoleTable::kept(table, role, schema, options)?.reads_any()
+        {
             return Ok(true);
         }
         if let Some(inner) = resolve_view(&name, schema)? {
-            let past = match ViewForm::of(inner, schema, options)? {
-                ViewForm::View => reads_past(inner, schema, options, tables_past)?,
-                ViewForm::Table => tables_past,
+            let past = match ViewForm::of(inner, role, schema, options)? {
+                ViewForm::View => reads_past(inner, role, schema, options, tables_past)?,
+                ViewForm::Table => {
+                    tables_past
+                        && matches!(ViewShape::of(inner, schema, options)?, ViewShape::Table(_))
+                }
                 ViewForm::Off => true,
             };
             if past {
@@ -175,27 +302,87 @@ fn reads_past<DB: sql_traits::traits::DatabaseLike>(
     Ok(false)
 }
 
+/// What each acting role `options` translate for holds on `view`.
+fn permissions<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Vec<RolePermissions>, Error> {
+    let names = output_names(view, schema)?;
+    session_variable::served_roles(schema, options)?
+        .into_iter()
+        .map(|role| {
+            let held = view.privileges(role, schema)?;
+            let columns = |privilege: &ColumnPrivilege<usize>| {
+                names
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| privilege.on_column(*position))
+                    .filter_map(|(_, name)| name.clone())
+                    .collect()
+            };
+            Ok(RolePermissions {
+                role: role.name().to_owned(),
+                select: columns(&held.select),
+                insert: columns(&held.insert),
+                update: columns(&held.update),
+                delete: held.delete,
+                truncate: held.truncate,
+            })
+        })
+        .collect()
+}
+
 /// The manifest entry of each view of `schema` the replica holds as a table
-/// for the acting role `options` names, `home` answering where an object
-/// lives.
+/// for the acting roles `options` name, and of each it holds as a view, `home`
+/// answering where an object lives. A view held as both has both, each with
+/// the roles it holds rows for, those the view shows none beside the view.
 ///
 /// # Errors
 ///
-/// Fails as [`ViewForm::of`] and [`ViewTable::of`] do, and refuses a column
+/// Fails as [`ViewShape::of`] and [`ViewTable::of`] do, and refuses a column
 /// whose storage the translation cannot settle.
 pub(crate) fn manifest_entries<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &Pg2SqliteOptions,
     home: impl Fn(&str) -> Placement,
-) -> Result<Vec<TableManifestEntry>, Error> {
+) -> Result<(Vec<TableManifestEntry>, Vec<ViewManifestEntry>), Error> {
     let context = TranslationContext::new(options);
     let mut entries = Vec::new();
+    let mut views = Vec::new();
     for view in schema.views() {
-        if ViewForm::of(view, schema, &context)? != ViewForm::Table {
+        let logical = view.stored_view_name().into_owned();
+        let shape = ViewShape::of(view, schema, &context)?;
+        if shape == ViewShape::Off {
             continue;
         }
-        let logical = view.stored_view_name().into_owned();
-        let physical = last_ident_value_or_display(&sqlite_name(view, schema)?);
+        let mut held = permissions(view, schema, options)?;
+        let viewed = match &shape {
+            ViewShape::Split(roles) => {
+                let mut position = 0;
+                let (table, rest) = held.into_iter().partition(|_| {
+                    position += 1;
+                    roles.delivered.holds(position - 1)
+                });
+                held = table;
+                Some(rest)
+            }
+            ViewShape::View => Some(core::mem::take(&mut held)),
+            ViewShape::Table(_) | ViewShape::Off => None,
+        };
+        if let Some(permissions) = viewed {
+            views.push(ViewManifestEntry {
+                placement: home(&logical),
+                name: logical.clone(),
+                permissions,
+            });
+        }
+        let name = match shape {
+            ViewShape::View | ViewShape::Off => continue,
+            ViewShape::Table(_) => sqlite_name(view, schema)?,
+            ViewShape::Split(_) => delivered_name(view, schema, options)?,
+        };
+        let physical = last_ident_value_or_display(&name);
         let columns = ViewTable::of(view, schema)?
             .columns
             .iter()
@@ -219,9 +406,11 @@ pub(crate) fn manifest_entries<DB: sql_traits::traits::DatabaseLike>(
             shared_write: None,
             wrapper: WrapperKind::ViewTable,
             columns,
+            markers: Vec::new(),
+            permissions: held,
         });
     }
-    Ok(entries)
+    Ok((entries, views))
 }
 
 /// The SQLite name of the table holding `view`.
@@ -246,13 +435,27 @@ pub(crate) fn sqlite_name<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
+/// The SQLite name of the table holding the rows the server delivers of a
+/// view split between the roles it computes them for and the others.
+///
+/// # Errors
+///
+/// Fails as [`sqlite_name`] does.
+pub(crate) fn delivered_name<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<ObjectName, Error> {
+    Ok(append_suffix(&sqlite_name(view, schema)?, options.get_rls_table_suffix()))
+}
+
 /// The columns of the table holding a view, with its key.
 pub(crate) struct ViewTable {
     /// One per output column, typed as PostgreSQL types the output.
     pub(crate) columns: Vec<ColumnDef>,
     /// The positions of the key's columns among
     /// [`columns`](Self::columns).
-    key: Vec<usize>,
+    pub(crate) key: Vec<usize>,
 }
 
 impl ViewTable {
@@ -282,10 +485,12 @@ impl ViewTable {
     }
 
     /// The statements creating the table holding `view` under `sqlite_name`,
-    /// with the guards refusing the client's writes PostgreSQL refuses
-    /// through the view. A key the acting role may not draw is no rowid alias,
-    /// in a table `WITHOUT ROWID`, so its guard sees a key the insert leaves
-    /// out as `NULL`.
+    /// for the roles `delivered` holds, with the guards refusing the client's
+    /// writes PostgreSQL refuses through the view. Where `split`, a SQLite
+    /// view stands in front, whose triggers hold the caller to its grants. A
+    /// key the acting role may not draw is no rowid alias, in a table
+    /// `WITHOUT ROWID`, so its guard sees a key the insert leaves out as
+    /// `NULL`.
     ///
     /// # Errors
     ///
@@ -294,14 +499,31 @@ impl ViewTable {
         &self,
         view: &DB::View,
         sqlite_name: &ObjectName,
+        (delivered, split): (&RoleSet, bool),
         schema: &DB,
         options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Vec<Statement>, Error> {
-        let undrawn_key: Vec<usize> = undrawn_outputs(view, schema, options)?
-            .into_iter()
-            .filter_map(|(position, _)| position.filter(|position| self.key.contains(position)))
-            .collect();
+        let mut undrawn_key: Vec<usize> = Vec::new();
+        for (position, sequence, refused) in undrawn_outputs(view, schema, options)? {
+            let Some(position) = position.filter(|position| self.key.contains(position)) else {
+                continue;
+            };
+            let drawing = delivered.without(&refused);
+            if drawing == *delivered {
+                continue;
+            }
+            // SQLite draws the key of every connection or of none.
+            if !drawing.is_none() {
+                return Err(Error::forward_refusal(format!(
+                    "view {} is a table on the replica, whose key draws from sequence {sequence}, \
+                     which only some of the acting roles may advance. Grant USAGE on it to every \
+                     acting role the table holds rows for or to none.",
+                    view.stored_view_name()
+                )));
+            }
+            undrawn_key.push(position);
+        }
         let mut create = blank_create_table(sqlite_name.clone());
         create.columns.clone_from(&self.columns);
         for position in &undrawn_key {
@@ -338,7 +560,7 @@ impl ViewTable {
             table.sqlite_table_options.options.push(SqliteTableOption::WithoutRowid);
         }
         let mut statements = vec![Statement::CreateTable(table)];
-        statements.extend(table_guards(view, sqlite_name, &names, schema, options)?);
+        statements.extend(table_guards(view, sqlite_name, &names, split, schema, options)?);
         Ok(statements)
     }
 }

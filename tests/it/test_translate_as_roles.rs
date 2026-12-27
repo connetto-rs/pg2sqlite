@@ -1,11 +1,12 @@
-//! One call translating a batch for several acting roles answers, for each
-//! role, what translating the batch for that role alone answers, and a
-//! statement translated on its own reads a helper's set as a batch does.
+//! A statement translated on its own reads a helper's set as a batch does.
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, Translator};
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    acting::ActingAs,
+    deployment::{caller, deployment},
+};
 
 const PG: &str = "
 CREATE ROLE member;
@@ -66,27 +67,9 @@ fn translator() -> Pg2Sqlite {
 }
 
 #[test]
-fn each_role_gets_the_translation_it_gets_alone() {
-    let roles = ["steward", "member", "steward"];
-    let together = translator()
-        .translate_with_manifest_as(&options(), roles)
-        .unwrap_or_else(|error| panic!("{error}"));
-    let alone: Vec<_> = roles
-        .iter()
-        .map(|role| {
-            translator()
-                .translate_with_manifest(&options().with_acting_role(*role))
-                .unwrap_or_else(|error| panic!("{role}: {error}"))
-        })
-        .collect();
-    assert_ne!(alone[0], alone[1], "the roles read the batch alike");
-    assert_eq!(together, alone);
-}
-
-#[test]
 fn a_statement_translated_on_its_own_reads_the_set_a_batch_reads() {
     const QUERY: &str = "SELECT org FROM admissions WHERE org IN (SELECT administered())";
-    let options = options().with_acting_role("member");
+    let options = options().acting_as("member");
     let schema = translator().build_schema().expect("schema");
     let Ok([statement]) =
         <[_; 1]>::try_from(Parser::parse_sql(&PostgreSqlDialect {}, QUERY).expect("parse"))

@@ -7,10 +7,7 @@
 
 use alloc::borrow::Cow;
 
-use sql_traits::{
-    traits::{ColumnCollation, ColumnLike, IndexLike, TableLike},
-    utils::identifier_resolution::identifiers_match,
-};
+use sql_traits::traits::{ColumnCollation, ColumnLike, IndexLike, TableIndexLike, TableLike};
 use sqlparser::ast::{
     ColumnDef, ColumnOption, ColumnOptionDef, CreateIndex, CreateTable, Expr, IndexColumn,
     NullsDistinctOption, ObjectName, ObjectNamePart, ObjectType, OrderByExpr, OrderByOptions,
@@ -22,13 +19,16 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        ast_builder,
         expr_helpers::is_null,
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
-            COLUMN_LOOKUP_CASE, last_ident, last_ident_value_or_display, quoted_ident,
-            resolve_declared_table_in, target_object_name,
+            COLUMN_LOOKUP_CASE, beside_index, index_named, last_ident_value_or_display,
+            quoted_ident, resolve_declared_table_in, target_object_name,
         },
-        translator_impls::{expr::sqlite_collation, insert::postgres_constraint_name},
+        translator_impls::{
+            expr::sqlite_collation, insert::postgres_constraint_name, unbound_rows::Marker,
+        },
     },
     traits::translator::TranslatorWithContext,
 };
@@ -133,10 +133,15 @@ pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
             .iter()
             .map(|column| column.translate_with_warnings(schema, options, emit))
             .collect::<Result<Vec<_>, _>>()?;
+        let end = options.withheld().and_then(|withheld| {
+            let written = unique.columns.iter().map(|column| &column.column.expr);
+            Marker::of_key(written, None, true, withheld, options)
+        });
         companions.extend(companion_index(
             name,
             emitted_table,
             &keys,
+            end.as_ref(),
             table,
             schema,
             None,
@@ -146,11 +151,14 @@ pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
     Ok(companions)
 }
 
-/// The companion of translated `keys`, or `None` when no key can be NULL.
+/// The companion of translated `keys`, ending in `end` when the key does
+/// not bind every acting role, or `None` when no key can be NULL.
+#[expect(clippy::too_many_arguments, reason = "each part of the index is the caller's to give")]
 pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     emitted_table: &ObjectName,
     keys: &[IndexColumn],
+    end: Option<&Marker>,
     table: Option<&DB::Table>,
     schema: &DB,
     predicate: Option<Expr>,
@@ -200,6 +208,7 @@ pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     if !nullable {
         return Ok(None);
     }
+    columns.extend(end.map(|end| index_column(Expr::Identifier(end.ident()))));
 
     Ok(Some(Statement::CreateIndex(CreateIndex {
         name: Some(single_name(&companion_name(name))),
@@ -220,41 +229,22 @@ pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     })))
 }
 
-/// Drops of the companions of the `NULLS NOT DISTINCT` indexes `names` reach.
-pub(crate) fn companion_drops<DB: sql_traits::traits::DatabaseLike>(
-    names: &[ObjectName],
+/// The drop of the companion of the `NULLS NOT DISTINCT` index `name` reaches
+/// in `schema`, `None` when it reaches no such index. `emitted` is the name
+/// the index itself is dropped by.
+pub(crate) fn companion_drop<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    emitted: &ObjectName,
     schema: &DB,
-) -> Vec<Statement> {
-    names
-        .iter()
-        .filter_map(last_ident)
-        .filter_map(|written| {
-            schema.indexes().find_map(|index| {
-                let stored = index.name()?;
-                (index.is_unique()
-                    && !index.nulls_distinct()
-                    && identifiers_match(
-                        stored,
-                        index.name_is_quoted(),
-                        &written.value,
-                        written.quote_style.is_some(),
-                    ))
-                .then(|| {
-                    Statement::Drop {
-                        object_type: ObjectType::Index,
-                        // An index whose keys cannot be NULL has no companion.
-                        if_exists: true,
-                        names: vec![single_name(&companion_name(stored))],
-                        cascade: false,
-                        restrict: false,
-                        purge: false,
-                        temporary: false,
-                        table: None,
-                    }
-                })
-            })
-        })
-        .collect()
+) -> Option<Statement> {
+    let index = index_named(name, schema)?;
+    if !index.is_unique() || index.nulls_distinct() {
+        return None;
+    }
+    let companion =
+        beside_index(&companion_name(index.name()?), emitted, index.table(schema).is_temporary());
+    // An index whose keys cannot be NULL has no companion.
+    Some(ast_builder::drop_object(ObjectType::Index, companion, true))
 }
 
 fn companion_name(name: &str) -> String {
@@ -265,7 +255,7 @@ fn single_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
 
-fn index_column(expr: Expr) -> IndexColumn {
+pub(crate) fn index_column(expr: Expr) -> IndexColumn {
     IndexColumn {
         column: OrderByExpr { expr, options: OrderByOptions::default(), with_fill: None },
         operator_class: None,

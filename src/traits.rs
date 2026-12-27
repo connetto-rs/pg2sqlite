@@ -8,5 +8,5 @@ pub use reverse_translator::ReverseTranslator;
 pub mod translation_options;
 pub use translation_options::{
     ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, RegexFunctions, SessionVariableMapping,
-    TimeZoneFunctions, UuidRepresentation, UuidVersion,
+    UuidRepresentation, UuidVersion,
 };

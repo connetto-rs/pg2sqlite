@@ -41,6 +41,21 @@ pub fn on_server<T>(batch: &Pg2Sqlite, translate: impl FnOnce(OnServer<'_, '_, '
     with_database(|connection| translate(batch.on_server(&mut Server::new(connection, schemas))))
 }
 
+/// What [`Pg2Sqlite::translate`] answers for `sql` over the server's catalog
+/// alone, for a batch reading types or functions an extension creates.
+///
+/// # Errors
+///
+/// Returns the error parsing or translating `sql` raises.
+///
+/// # Panics
+///
+/// Panics as [`with_database`] does.
+pub fn translate_on_server(sql: &str, options: &Pg2SqliteOptions) -> Result<Script, Error> {
+    let batch = Pg2Sqlite::default().sql(sql)?;
+    on_server(&batch, |server| server.translate(&catalog_options(options)))
+}
+
 /// `public`, the session's `pg_temp` and the schemas `batch` creates.
 fn created_schemas(batch: &Pg2Sqlite) -> Vec<String> {
     let mut schemas = vec!["public".to_owned(), "pg_temp".to_owned()];

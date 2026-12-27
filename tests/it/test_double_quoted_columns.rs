@@ -11,11 +11,15 @@ use diesel::{
     Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
 };
-use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, RefusalCategory, SqlState};
+use pg2sqlite::prelude::{Error, Pg2Sqlite, Pg2SqliteOptions, SqlState};
 use sql_traits::structs::ParserDB;
 use sqlstate::pg;
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
+use crate::helpers::{
+    acting::{ActingAs, authorize},
+    catalogs::BothCatalogs,
+    deployment::deployment,
+};
 
 diesel::table! {
     docs_rls (id) {
@@ -40,7 +44,7 @@ GRANT SELECT, INSERT ON notes TO app;
 const ROWS: [(i32, &str, Option<&str>); 2] = [(1, "alice", Some("a")), (2, "bob", Some("b"))];
 
 fn as_app() -> Pg2SqliteOptions {
-    without_acting_role().with_deployment(deployment(["app"], [])).with_acting_role("app")
+    without_acting_role().with_deployment(deployment(["app"], [])).acting_as("app")
 }
 
 fn without_acting_role() -> Pg2SqliteOptions {
@@ -118,7 +122,9 @@ fn run(statement: &str) -> Vec<(i32, String, Option<String>)> {
         .translate_to_sql_with_schema(&schema(), &as_app())
         .unwrap_or_else(|error| panic!("`{statement}`: {error}"));
     let mut connection = replica();
+    authorize(&mut connection, "app");
     connection.batch_execute(&script.into_vec().join(";\n")).unwrap();
+    connection.remove_authorizer();
     backing_rows(&mut connection)
 }
 
@@ -156,14 +162,16 @@ fn a_column_no_relation_holds_does_not_exist() {
     );
 }
 
-/// PostgreSQL writes a column the role may update but not read, and the
-/// replica cannot, since the policy view holds only what the role reads.
+/// PostgreSQL writes a column the role may update but not read.
 #[test]
-fn writing_a_write_only_column_is_refused_as_unrepresentable() {
-    let error = refusal("UPDATE docs SET body = 'x' WHERE id = 1", &as_app());
-    let Error::TranslationRefusal(refusal) = &error else { panic!("{error}") };
-    assert_eq!(refusal.category(), RefusalCategory::UnrepresentableSemantics);
-    assert!(refusal.detail().contains("body"), "{error}");
+fn a_write_only_column_is_written() {
+    assert_eq!(
+        run("UPDATE docs SET body = 'x' WHERE id = 1"),
+        [
+            (1, "alice".to_owned(), Some("x".to_owned())),
+            (2, "bob".to_owned(), Some("b".to_owned()))
+        ]
+    );
 }
 
 #[test]

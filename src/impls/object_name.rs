@@ -6,8 +6,8 @@ use sql_traits::{
     errors::LookupError,
     structs::{IdentifierCase, TargetName, WrittenRelation},
     traits::{
-        DatabaseLike, FunctionLike, IndexLike, Relation, SchemaLike, SequenceLike, TableLike,
-        UserDefinedTypeKind, UserDefinedTypeLike, ViewLike,
+        DatabaseLike, FunctionLike, IndexLike, Relation, SchemaLike, SequenceLike, TableIndexLike,
+        TableLike, UserDefinedTypeKind, UserDefinedTypeLike, ViewLike,
     },
     utils::{
         identifier_resolution::{identifiers_match, is_temporary_schema},
@@ -27,6 +27,50 @@ pub(crate) const COLUMN_LOOKUP_CASE: IdentifierCase = IdentifierCase::Folded;
 /// Returns the last identifier segment of an object name.
 pub(crate) fn last_ident(name: &ObjectName) -> Option<&Ident> {
     name.0.last().and_then(ObjectNamePart::as_ident)
+}
+
+/// The index `name` reaches in `schema`. An unqualified name reaches an index
+/// of a temporary table first.
+pub(crate) fn index_named<'db, DB: DatabaseLike>(
+    name: &ObjectName,
+    schema: &'db DB,
+) -> Option<&'db DB::Index> {
+    let written = last_ident(name)?;
+    let namesakes = || {
+        schema.indexes().filter(|index| {
+            index.name().is_some_and(|stored| {
+                identifiers_match(
+                    stored,
+                    index.name_is_quoted(),
+                    &written.value,
+                    written.quote_style.is_some(),
+                )
+            })
+        })
+    };
+    let is_temporary = |index: &DB::Index| index.table(schema).is_temporary();
+    let temporary = match name.0.as_slice() {
+        [namespace, _, ..] => {
+            namespace.as_ident().is_some_and(|namespace| {
+                is_temporary_schema(&namespace.value, namespace.quote_style.is_some())
+            })
+        }
+        _ => namesakes().any(is_temporary),
+    };
+    namesakes().find(|index| is_temporary(index) == temporary)
+}
+
+/// The name of `object`, emitted with an index, in the database of that index.
+/// `emitted` is the name the index itself is dropped by, and `temporary`
+/// whether it is on a temporary table.
+pub(crate) fn beside_index(object: &str, emitted: &ObjectName, temporary: bool) -> ObjectName {
+    let mut parts = emitted.0.clone();
+    parts.pop();
+    if temporary && parts.is_empty() {
+        parts.push(ObjectNamePart::Identifier(Ident::new("temp")));
+    }
+    parts.push(ObjectNamePart::Identifier(quoted_ident(object)));
+    ObjectName(parts)
 }
 
 /// Reads a written function or relation reference as the name to resolve,
@@ -228,23 +272,30 @@ pub(crate) fn unqualify_own_columns<V: WalkMut>(node: &mut V, table: &ObjectName
     });
 }
 
-/// The FTS5 shadow table built over `base`, derived in one place by the
-/// `create_index` builders that write it and the `expr` MATCH rewrite that
-/// reads it.
+/// The FTS5 table standing for the full-text index `index`, derived in one
+/// place by the `create_index` builders that write it and the `expr` MATCH
+/// rewrite that reads it.
 #[must_use]
-pub(crate) fn fts_table_name(base: &str) -> String {
-    format!("{base}_fts")
+pub(crate) fn fts_table_name(index: &str) -> String {
+    format!("{index}_fts")
 }
 
-/// What a table's name takes on to name the table pairing each row of its
-/// FTS5 index with its primary key.
+/// The name of the `vec0` table indexing the vector column `column` of the
+/// table `base`.
+pub(crate) fn vector_table_name(base: &str, column: &str) -> String {
+    format!("{base}_{column}_vec")
+}
+
+/// What a full-text index's name takes on to name the table pairing each row
+/// of its FTS5 table with the primary key of the indexed table.
 const FTS_KEYS_SUFFIX: &str = "_pg2sqlite_fts_keys";
 
-/// The table pairing each row of the FTS5 index over `base` with `base`'s
-/// primary key, when that key cannot be the FTS5 rowid.
+/// The table pairing each row of the FTS5 table of the full-text index `index`
+/// with the indexed table's primary key, when that key cannot be the FTS5
+/// rowid.
 #[must_use]
-pub(crate) fn fts_keys_table_name(base: &str) -> String {
-    format!("{base}{FTS_KEYS_SUFFIX}")
+pub(crate) fn fts_keys_table_name(index: &str) -> String {
+    format!("{index}{FTS_KEYS_SUFFIX}")
 }
 
 /// Whether `name` names a table [`fts_keys_table_name`] derives.
@@ -410,32 +461,31 @@ fn normalize_relation_name_for_sqlite<DB: sql_traits::traits::DatabaseLike>(
     }
     if (parts.explicit_schema.is_some() || permanent_declaration)
         && let Some(identifier) = parts.object_part.as_ident()
+        && (schema.tables().any(TableLike::is_temporary)
+            || schema.views().any(ViewLike::is_temporary))
         && (schema.tables().any(|table| {
-            table.is_temporary()
-                && identifiers_match(
-                    table.table_name(),
-                    table.table_name_is_quoted(),
-                    &identifier.value,
-                    identifier.quote_style.is_some(),
-                )
+            identifiers_match(
+                table.table_name(),
+                table.table_name_is_quoted(),
+                &identifier.value,
+                identifier.quote_style.is_some(),
+            ) && table.is_temporary()
         }) || schema.views().any(|view| {
-            view.is_temporary()
-                && identifiers_match(
-                    view.view_name(),
-                    view.view_name_is_quoted(),
+            identifiers_match(
+                view.view_name(),
+                view.view_name_is_quoted(),
+                &identifier.value,
+                identifier.quote_style.is_some(),
+            ) && view.is_temporary()
+        }) || schema.indexes().any(|index| {
+            index.name().is_some_and(|name| {
+                identifiers_match(
+                    name,
+                    index.name_is_quoted(),
                     &identifier.value,
                     identifier.quote_style.is_some(),
                 )
-        }) || schema.indexes().any(|index| {
-            sql_traits::traits::TableIndexLike::table(index, schema).is_temporary()
-                && index.name().is_some_and(|name| {
-                    identifiers_match(
-                        name,
-                        index.name_is_quoted(),
-                        &identifier.value,
-                        identifier.quote_style.is_some(),
-                    )
-                })
+            }) && sql_traits::traits::TableIndexLike::table(index, schema).is_temporary()
         }))
     {
         return Ok(ObjectName(vec![

@@ -11,7 +11,7 @@ use crate::impls::{
     shared_helpers::match_partial_not_supported_error,
     translator_impls::{
         clock_check::refuse_clock_check, expr::sqlite_collation,
-        hidden_referenced_rows::no_sqlite_key,
+        hidden_referenced_rows::no_sqlite_key, withheld::binding_readers,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -105,7 +105,7 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                         .translate_with_warnings(schema, &options, emit)
                         .and_then(|condition| {
                             refuse_clock_check(&check.expr, &condition)?;
-                            Ok(condition)
+                            Ok(binding_readers(&check.expr, condition, &options))
                         });
                 match translated {
                     Ok(condition) => {
@@ -199,9 +199,12 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                     return Err(match_partial_not_supported_error());
                 }
                 // A key into a table left off the replica leaves with it, and
-                // a key into rows the acting role may not read leaves its
-                // referencing check to the server.
-                if no_sqlite_key(&key.foreign_table, schema, options)? {
+                // a key into rows some acting role may not read leaves its
+                // referencing check to triggers or the server.
+                let referenced = referred_columns
+                    .iter()
+                    .map(|column| (column.value.as_str(), column.quote_style.is_some()));
+                if no_sqlite_key(&key.foreign_table, referenced, schema, options)? {
                     return Ok(None);
                 }
                 let updated_foreign_table = sqlite_referenced_table(schema, key, options)?;

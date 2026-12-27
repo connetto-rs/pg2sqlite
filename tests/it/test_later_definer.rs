@@ -8,7 +8,7 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 diesel::table! {
     /// What `audit_entry()` records of each entry.
@@ -73,7 +73,7 @@ const MADE_DEFINER: &str = "CREATE OR REPLACE FUNCTION audit_entry() RETURNS tri
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("app", ["app"], []).expect("a valid deployment"))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("rls_audit")
 }
 
@@ -100,6 +100,18 @@ fn replica(source: &str) -> SqliteConnection {
 fn an_invoker_body_is_held_to_the_acting_roles_grants() {
     let mut connection = replica(SCHEMA);
     connection.batch_execute("INSERT INTO entries VALUES (1)").expect_err("app cannot write audit");
+}
+
+#[test]
+fn a_definer_body_writes_as_the_owner_given_after_its_trigger() {
+    let definer =
+        SCHEMA.replacen("LANGUAGE plpgsql SET", "LANGUAGE plpgsql SECURITY DEFINER SET", 1);
+    let mut connection =
+        replica(&format!("{definer}\nALTER FUNCTION audit_entry() OWNER TO auditor;"));
+    connection.batch_execute("INSERT INTO entries VALUES (1)").expect("auditor writes audit");
+    let audited: Vec<(i32, Option<String>)> =
+        audit::table.select((audit::entry, audit::actor)).load(&mut connection).expect("audit");
+    assert_eq!(audited, [(1, Some("auditor".to_owned()))]);
 }
 
 #[test]

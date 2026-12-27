@@ -1,6 +1,6 @@
 //! Submodule defining a struct providing options for the translation.
 
-use alloc::{borrow::Cow, collections::BTreeSet};
+use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use sql_traits::{
     structs::{
@@ -16,16 +16,21 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         request_zone::{RequestZone, ZoneUnavailable},
+        role_set::RoleSet,
+        stored_triggers::StoredTriggers,
         translator_impls::{
             array::WholeRow,
+            definer_helper::SharedSets,
             helper_answers::HelperSets,
+            text_search::Configuration,
             trigger_row::{TriggerRow, TriggerRows},
             trigger_slots::{TableKey, table_key},
+            withheld::Withheld,
         },
     },
     traits::{
         ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, RegexFunctions,
-        SessionVariableMapping, TimeZoneFunctions, UuidRepresentation,
+        SessionVariableMapping, UuidRepresentation,
     },
     warnings::DeclaredObject,
 };
@@ -95,10 +100,6 @@ pub struct Pg2SqliteOptions {
     /// `unhex(replace(literal, '-', ''))` inline" (pure SQLite, no UDF
     /// setup). Set via `with_uuid_text_to_blob_function_name`.
     uuid_text_to_blob_function_name: Option<String>,
-    /// The host-registered SQLite functions that read a zone whose UTC offset
-    /// changes. `None` refuses what needs one. Set via
-    /// `with_time_zone_functions`.
-    time_zone_functions: Option<TimeZoneFunctions>,
     /// The host-registered SQLite functions and collation that canonicalise,
     /// read as text and compare `jsonb`. `None` refuses what needs any of
     /// them. Set via `with_jsonb_functions`.
@@ -123,8 +124,12 @@ pub struct Pg2SqliteOptions {
     /// The reserved marker used to name deny triggers for read-only non-RLS
     /// tables (`<table><marker>_insert` and so on).
     readonly_deny_trigger_suffix: String,
-    /// The deployment acting role this translation runs as.
-    acting_role: Option<String>,
+    /// The caller-registered function answering the role a connection acts
+    /// as. Set via `with_runtime_role_function`.
+    runtime_role_function: Option<String>,
+    /// The acting role a translation serving every acting role settles for in
+    /// the part it is on, `None` where that part serves them all.
+    settled_role: Option<String>,
     /// The role the schema's statements run as, owning what they create.
     schema_owner_role: Option<String>,
     /// The SQLite functions answering the deployment's session settings.
@@ -183,14 +188,15 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             uuid_function_name: Option::<String>::arbitrary(u)?,
             uuid_v7_function_name: Option::<String>::arbitrary(u)?,
             uuid_text_to_blob_function_name: Option::<String>::arbitrary(u)?,
-            time_zone_functions: Option::<TimeZoneFunctions>::arbitrary(u)?,
             jsonb_functions: Option::<JsonbFunctions>::arbitrary(u)?,
             case_fold_functions: Option::<CaseFoldFunctions>::arbitrary(u)?,
             regex_functions: Option::<RegexFunctions>::arbitrary(u)?,
             array_representation: Option::<ArrayRepresentation>::arbitrary(u)?,
             rls_table_suffix: String::arbitrary(u)?,
             readonly_deny_trigger_suffix: String::arbitrary(u)?,
-            acting_role: Option::<String>::arbitrary(u)?,
+            // Refused without a deployment.
+            runtime_role_function: None,
+            settled_role: None,
             schema_owner_role: Option::<String>::arbitrary(u)?,
             session_variables: Vec::<SessionVariableMapping>::arbitrary(u)?,
             deployment: None,
@@ -220,14 +226,14 @@ impl Default for Pg2SqliteOptions {
             uuid_function_name: None,
             uuid_v7_function_name: None,
             uuid_text_to_blob_function_name: None,
-            time_zone_functions: None,
             jsonb_functions: None,
             case_fold_functions: None,
             regex_functions: None,
             array_representation: None,
             rls_table_suffix: "_rls".to_string(),
             readonly_deny_trigger_suffix: "__readonly".to_string(),
-            acting_role: None,
+            runtime_role_function: None,
+            settled_role: None,
             schema_owner_role: None,
             session_variables: Vec::new(),
             deployment: None,
@@ -249,17 +255,66 @@ impl Default for Pg2SqliteOptions {
     }
 }
 
+/// A GIN or GiST full-text index, which an FTS5 table stands for.
+#[derive(Clone)]
+pub(crate) struct FtsIndex {
+    /// The table it is on, lowercased.
+    table: String,
+    /// Whether that table is temporary, and so may share its name with a
+    /// permanent one.
+    temporary: bool,
+    name: String,
+    configuration: Configuration,
+    columns: Vec<String>,
+    /// Whether the statements translated so far created it.
+    created: bool,
+}
+
+impl FtsIndex {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) const fn configuration(&self) -> Configuration {
+        self.configuration
+    }
+
+    /// The columns it holds.
+    pub(crate) fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// Whether it holds `column`, in any letter case.
+    pub(crate) fn holds(&self, column: &str) -> bool {
+        self.columns.iter().any(|held| held.eq_ignore_ascii_case(column))
+    }
+}
+
+/// Whether `name`, written against `schema`, reaches a temporary table.
+pub(crate) fn names_temporary_table<DB: sql_traits::traits::DatabaseLike>(
+    name: &sqlparser::ast::ObjectName,
+    schema: &DB,
+) -> bool {
+    use sql_traits::traits::TableLike;
+
+    // The translation of the statement reports a name that does not resolve.
+    crate::impls::object_name::resolve_translation_table(schema, name)
+        .is_ok_and(|table| table.is_some_and(TableLike::is_temporary))
+}
+
 /// The script-wide facts a pass before translation collects, shared by every
 /// [`TranslationContext`] derived for a query so a child costs no copying.
 #[derive(Default, Clone)]
 pub(crate) struct PrewalkCatalogs {
     spatial_indexes: Vec<(String, String)>,
-    fts_indexes: Vec<(String, String)>,
+    /// The full-text indexes, in the order declared.
+    fts_indexes: Vec<FtsIndex>,
     declared_object_names: Vec<String>,
     trigger_function_names: Vec<String>,
-    /// The names of the triggers the replica leaves to the server, which
-    /// never reach SQLite.
-    left_out_trigger_names: Vec<String>,
+    /// The names of the triggers of the batch the replica leaves to the server,
+    /// each with the roles it does so for. One left for every role never
+    /// reaches SQLite.
+    left_out_triggers: Vec<(String, RoleSet)>,
     /// The triggers, by table and folded name, the acting role fires in no
     /// schema of the batch holding them.
     unfired_triggers: BTreeSet<(TableKey, String)>,
@@ -284,12 +339,14 @@ pub(crate) struct PrewalkCatalogs {
     /// The triggers each table carries after the statements translated so
     /// far, which a write left off the replica with its table reads to find
     /// one PostgreSQL fires for it.
-    table_triggers: Vec<TableTrigger>,
+    table_triggers: Vec<Rc<TableTrigger>>,
     /// The triggers each table carries once the batch's statements have run,
     /// which decide how a foreign key action writing the table runs and whom
     /// the triggers it fires run as, since SQLite fixes a key's actions with
     /// its table.
-    batch_triggers: Vec<TableTrigger>,
+    batch_triggers: Vec<Rc<TableTrigger>>,
+    /// The `BEFORE INSERT` triggers computed before their row is stored.
+    insert_stamps: Vec<crate::impls::translator_impls::insert_stamp::InsertStamp>,
     /// Every trigger a schema of the batch holds, those of the schema it
     /// starts from and each version of one the batch creates, on the table
     /// it is created on.
@@ -309,6 +366,9 @@ pub(crate) struct PrewalkCatalogs {
 }
 
 /// A trigger on a table or a view.
+///
+/// The lists kept across a batch share each trigger, so comparing two of them
+/// reads a trigger's fields only where they hold different ones.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TableTrigger {
     /// The trigger's name as written.
@@ -427,6 +487,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     schema_is_complete: bool,
     subqueries_allowed: bool,
     literal_casts_normalized: Option<bool>,
+    /// The columns of the table being created that some acting role may not
+    /// read, whose checks bind the others.
+    withheld: Option<&'a Withheld>,
     /// The schema as the statement being translated was written, which names
     /// a wildcard's columns before a later column change.
     written_schema: Option<&'a DB>,
@@ -443,7 +506,13 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The table of the row trigger being translated and the rows its events
     /// give it, which `NEW` and `OLD` read whole.
     trigger_rows: Option<TriggerRows<'a, DB>>,
-    trigger_catalog: Option<&'a [TableTrigger]>,
+    trigger_catalog: Option<&'a [Rc<TableTrigger>]>,
+    /// The roles the trigger being translated fires for, where some other
+    /// never fires it or has it left to the server.
+    firing_roles: Option<&'a RoleSet>,
+    /// Whether the trigger being translated tests that it runs for
+    /// [`Self::firing_roles`].
+    tests_firing_roles: bool,
     /// The addresses of the `FROM` items of the query being translated that
     /// a row-locking clause covers, which PostgreSQL filters by the `UPDATE`
     /// policies as well. Only a node of that query matches one, so a context
@@ -454,15 +523,20 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     locks_whole_query: bool,
     /// The declaration whose expressions a warning names, `None` for a query.
     declaration: Option<Declaration<'a, DB>>,
-    /// The key of the table the `INSERT` whose source is being translated
-    /// writes.
-    inserting_into: Option<&'a str>,
+    /// The relations the enclosing `INSERT` writes or the enclosing guard
+    /// judges a row of.
+    inserting_into: InsertingInto<'a>,
     /// What answers the sets of helper calls against the schemas the
     /// translation holds alive.
     helper_sets: Option<&'a dyn HelperSets<DB>>,
+    /// The triggers of the schema the batch starts from.
+    stored_triggers: Option<&'a StoredTriggers<'a, DB>>,
     /// Where the statement being reversed collects the type each placeholder
     /// position fixes, by the placeholder's source location.
     parameter_sink: Option<&'a ParameterSink>,
+    /// Whether the translation answers for the role in force alone, where a
+    /// runtime role function serves several.
+    settled: bool,
 }
 
 /// The types placeholder positions fix, each by the placeholder's source
@@ -522,6 +596,16 @@ impl<DB: sql_traits::traits::DatabaseLike> InlinedBody<'_, DB> {
     }
 }
 
+/// The relations a statement writes while its helpers run, which a helper
+/// function would read with the rows written so far.
+#[derive(Clone, Copy, Default)]
+struct InsertingInto<'a> {
+    /// Their keys. A helper reading one is written in the statement.
+    relations: &'a [String],
+    /// Where a guard keeps the sets of such helpers.
+    shared: Option<&'a SharedSets>,
+}
+
 /// The fields a derived [`TranslationContext`] copies from an existing one,
 /// the options and catalogs borrowed rather than cloned.
 struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
@@ -533,19 +617,26 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     schema_is_complete: bool,
     subqueries_allowed: bool,
     literal_casts_normalized: Option<bool>,
+    /// The columns of the table being created that some acting role may not
+    /// read, whose checks bind the others.
+    withheld: Option<&'a Withheld>,
     written_schema: Option<&'a DB>,
     body_key_schema: Option<&'a DB>,
     running_as: Option<crate::impls::translator_impls::definer::ActionOwner<'a, DB>>,
     dispatcher_owner: Option<crate::impls::translator_impls::definer::DispatcherOwner<'a, DB>>,
     inlined_body: Option<&'a InlinedBody<'a, DB>>,
     trigger_rows: Option<TriggerRows<'a, DB>>,
-    trigger_catalog: Option<&'a [TableTrigger]>,
+    trigger_catalog: Option<&'a [Rc<TableTrigger>]>,
+    firing_roles: Option<&'a RoleSet>,
+    tests_firing_roles: bool,
     locked: &'a [usize],
     locks_whole_query: bool,
     declaration: Option<Declaration<'a, DB>>,
-    inserting_into: Option<&'a str>,
+    inserting_into: InsertingInto<'a>,
     helper_sets: Option<&'a dyn HelperSets<DB>>,
+    stored_triggers: Option<&'a StoredTriggers<'a, DB>>,
     parameter_sink: Option<&'a ParameterSink>,
+    settled: bool,
 }
 
 impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
@@ -559,6 +650,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             schema_is_complete: context.schema_is_complete,
             subqueries_allowed: context.subqueries_allowed,
             literal_casts_normalized: context.literal_casts_normalized,
+            withheld: context.withheld,
             written_schema: context.written_schema,
             body_key_schema: context.body_key_schema,
             running_as: context.running_as,
@@ -566,12 +658,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             inlined_body: context.inlined_body,
             trigger_rows: context.trigger_rows,
             trigger_catalog: context.trigger_catalog,
+            firing_roles: context.firing_roles,
+            tests_firing_roles: context.tests_firing_roles,
             locked: context.locked,
             locks_whole_query: context.locks_whole_query,
             declaration: context.declaration,
             inserting_into: context.inserting_into,
             helper_sets: context.helper_sets,
+            stored_triggers: context.stored_triggers,
             parameter_sink: context.parameter_sink,
+            settled: context.settled,
         }
     }
 
@@ -593,6 +689,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             schema_is_complete: self.schema_is_complete,
             subqueries_allowed: self.subqueries_allowed,
             literal_casts_normalized: self.literal_casts_normalized,
+            withheld: self.withheld,
             written_schema: self.written_schema,
             body_key_schema: self.body_key_schema,
             running_as: self.running_as,
@@ -600,12 +697,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             inlined_body: self.inlined_body,
             trigger_rows: self.trigger_rows,
             trigger_catalog: self.trigger_catalog,
+            firing_roles: self.firing_roles,
+            tests_firing_roles: self.tests_firing_roles,
             locked: self.locked,
             locks_whole_query: self.locks_whole_query,
             declaration: self.declaration,
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
+            stored_triggers: self.stored_triggers,
             parameter_sink: self.parameter_sink,
+            settled: self.settled,
         }
     }
 }
@@ -626,6 +727,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             schema_is_complete: false,
             subqueries_allowed: true,
             literal_casts_normalized: None,
+            withheld: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,
@@ -633,12 +735,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             inlined_body: None,
             trigger_rows: None,
             trigger_catalog: None,
+            firing_roles: None,
+            tests_firing_roles: false,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
-            inserting_into: None,
+            inserting_into: InsertingInto::default(),
             helper_sets: None,
+            stored_triggers: None,
             parameter_sink: None,
+            settled: false,
         }
     }
     pub(crate) fn with_complete_schema(options: &'a Pg2SqliteOptions) -> Self {
@@ -672,6 +778,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// The same context answering the sets of helper calls with `sets`.
     pub(crate) fn with_helper_sets(mut self, sets: Option<&'a dyn HelperSets<DB>>) -> Self {
         self.helper_sets = sets;
+        self
+    }
+
+    /// The same context translating a batch that starts from the schema holding
+    /// `triggers`.
+    pub(crate) fn with_stored_triggers(
+        mut self,
+        triggers: Option<&'a StoredTriggers<'a, DB>>,
+    ) -> Self {
+        self.stored_triggers = triggers;
         self
     }
 
@@ -809,10 +925,47 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.into_context(self.scope, self.outer)
     }
 
+    /// Whether the expression being translated is stored with its names already
+    /// found, as a policy, a default, a check, an index and a view are, and is
+    /// no part of a trigger's body.
+    pub(crate) fn is_stored_expression(&self) -> bool {
+        use sqlparser::ast::Statement;
+        match self.declaration {
+            _ if self.trigger_rows.is_some() || !self.variables.is_empty() => false,
+            Some(Declaration::Policy(_)) => true,
+            Some(Declaration::Statement { statement, .. }) => {
+                matches!(
+                    statement,
+                    Statement::CreateTable(_)
+                        | Statement::AlterTable(_)
+                        | Statement::CreateView(_)
+                        | Statement::CreateIndex(_)
+                )
+            }
+            None => false,
+        }
+    }
+
     /// The object whose expressions are being translated or the table or
     /// view written, `None` for a query.
     pub(crate) fn declared_object(&self) -> Option<DeclaredObject> {
         self.declaration.and_then(Declaration::object)
+    }
+
+    /// The same context translating a table, or a column added to one, whose
+    /// checks over the columns `withheld` lists bind the roles reading them.
+    pub(crate) fn with_withheld<'s>(
+        &'s self,
+        withheld: &'s Withheld,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.withheld = Some(withheld);
+        fields.into_context(self.scope, self.outer)
+    }
+
+    /// The columns [`Self::with_withheld`] set.
+    pub(crate) const fn withheld(&self) -> Option<&Withheld> {
+        self.withheld
     }
 
     /// The same context noting the PL/pgSQL variables in scope.
@@ -888,11 +1041,38 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.running_as = None;
         fields.inlined_body = None;
         fields.trigger_rows = None;
+        fields.firing_roles = None;
+        fields.tests_firing_roles = false;
         fields.locked = &[];
         fields.locks_whole_query = false;
         fields.declaration = None;
-        fields.inserting_into = None;
+        fields.inserting_into = InsertingInto::default();
+        fields.settled = false;
         fields.into_context(None, None)
+    }
+
+    /// The same context settling role-dependent answers for `role`, or for the
+    /// role in force when it is `None`.
+    pub(crate) fn settled_for(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
+        let mut context = self.with_role_in_force(role);
+        context.settled |= role.is_some();
+        context
+    }
+
+    /// The same context with `role` in force, or the role in force already
+    /// when it is `None`, still answering for every role served.
+    pub(crate) fn with_role_in_force(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        if let Some(role) = role.filter(|role| self.role_in_force() != Some(*role)) {
+            fields.options = Cow::Owned(self.options.as_ref().clone().settled_as(role));
+        }
+        fields.into_context(self.scope, self.outer)
+    }
+
+    /// Whether the translation answers for the role in force alone, as
+    /// [`Self::settled_for`] has it.
+    pub(crate) const fn is_settled(&self) -> bool {
+        self.settled
     }
 
     /// The role the body being translated runs as, when it runs as other than
@@ -977,6 +1157,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             schema_is_complete: self.schema_is_complete,
             subqueries_allowed: self.subqueries_allowed,
             literal_casts_normalized: None,
+            withheld: None,
             written_schema: None,
             body_key_schema: self.body_key_schema,
             running_as: self.running_as,
@@ -984,13 +1165,37 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             inlined_body: self.inlined_body,
             trigger_rows: None,
             trigger_catalog: None,
+            firing_roles: self.firing_roles,
+            tests_firing_roles: self.tests_firing_roles,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
             inserting_into: self.inserting_into,
             helper_sets: self.helper_sets,
+            stored_triggers: self.stored_triggers,
             parameter_sink: None,
+            settled: self.settled,
         })
+    }
+
+    /// Whether no query, body or statement encloses what is translated next,
+    /// so an expression reads the options, the schemas and the flags alone.
+    pub(crate) fn stands_alone(&self) -> bool {
+        self.scope.is_none()
+            && self.outer.is_none()
+            && self.with.is_none()
+            && self.variables.is_empty()
+            && self.parameter_types.is_empty()
+            && self.withheld.is_none()
+            && self.running_as.is_none()
+            && self.dispatcher_owner.is_none()
+            && self.inlined_body.is_none()
+            && self.trigger_rows.is_none()
+            && self.firing_roles.is_none()
+            && self.locked.is_empty()
+            && !self.locks_whole_query
+            && self.inserting_into.relations.is_empty()
+            && self.parameter_sink.is_none()
     }
 
     /// What the batch's translation worked out so far, kept for the schemas
@@ -1032,17 +1237,103 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     }
 
     /// The same context translating the source of an `INSERT` writing the
-    /// table whose key is `table`.
-    pub(crate) fn with_inserting_into<'s>(&'s self, table: &'s str) -> TranslationContext<'s, DB> {
+    /// relations whose keys are `relations`.
+    pub(crate) fn with_inserting_into<'s>(
+        &'s self,
+        relations: &'s [String],
+    ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
-        fields.inserting_into = Some(table);
+        fields.inserting_into = InsertingInto { relations, shared: None };
         fields.into_context(self.scope, self.outer)
     }
 
-    /// The key of the table the `INSERT` whose source is being translated
-    /// writes.
-    pub(crate) const fn inserting_into(&self) -> Option<&str> {
-        self.inserting_into
+    /// The same context translating a guard judging a row the relations whose
+    /// keys are `relations` already hold, whose `WITH` holds `shared`.
+    pub(crate) fn with_judging<'s>(
+        &'s self,
+        relations: &'s [String],
+        shared: &'s SharedSets,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.inserting_into = InsertingInto { relations, shared: Some(shared) };
+        fields.into_context(self.scope, self.outer)
+    }
+
+    /// Whether `query`, the body of a helper, reads a relation the enclosing
+    /// `INSERT` writes or the enclosing guard judges a row of, directly or
+    /// through a helper it calls.
+    pub(crate) fn reads_written(&self, query: &sqlparser::ast::Query) -> bool {
+        let InsertingInto { relations, shared } = self.inserting_into;
+        crate::impls::helper_functions::reads(&self.helper_functions(), query, relations)
+            || shared.is_some_and(|shared| shared.is_read_by(query))
+    }
+
+    /// What the expansion of a call reading no row reads of this context,
+    /// `None` for one whose expansions are not kept.
+    pub(crate) fn expansion_context(&self) -> Option<crate::impls::batch_cache::ExpansionContext> {
+        use crate::impls::{batch_cache::address, translator_impls::definer::ActionOwner};
+
+        // Every field is named, so that a new one is kept or left out here.
+        let Self {
+            // The role in force is all that differs within a batch.
+            options: _,
+            // An expansion reads nothing of them that changes within a batch.
+            catalogs: _,
+            // A call reading no row names no relation, `WITH` item or trigger
+            // row.
+            scope: _,
+            outer: _,
+            with: _,
+            locked: _,
+            locks_whole_query: _,
+            withheld: _,
+            // Read by `is_stored_expression`.
+            variables: _,
+            trigger_rows: _,
+            declaration: _,
+            parameter_types,
+            schema_is_complete,
+            subqueries_allowed,
+            literal_casts_normalized,
+            written_schema,
+            // Bodies expand to no key check.
+            body_key_schema: _,
+            running_as,
+            // Rewrites the statements an expansion is written in.
+            dispatcher_owner: _,
+            inlined_body,
+            trigger_catalog: _,
+            firing_roles,
+            tests_firing_roles,
+            // Only a body reading relations reaches these.
+            inserting_into: _,
+            helper_sets: _,
+            stored_triggers: _,
+            parameter_sink,
+            settled,
+        } = self;
+        (parameter_types.is_empty() && parameter_sink.is_none()).then(|| {
+            crate::impls::batch_cache::ExpansionContext {
+                role_in_force: self.role_in_force().map(str::to_owned),
+                settled: *settled,
+                running_as: running_as.map(ActionOwner::kept),
+                firing_roles: firing_roles.cloned(),
+                tests_firing_roles: *tests_firing_roles,
+                stored_expression: self.is_stored_expression(),
+                translating: inlined_body
+                    .map_or_else(Vec::new, |body| body.chain().map(address).collect()),
+                written_schema: written_schema.map(address),
+                schema_is_complete: *schema_is_complete,
+                subqueries_allowed: *subqueries_allowed,
+                literal_casts_normalized: *literal_casts_normalized,
+            }
+        })
+    }
+
+    /// The helper sets the `WITH` of the enclosing guard holds, `None` outside
+    /// a guard judging the stored row.
+    pub(crate) const fn shared_sets(&self) -> Option<&'a SharedSets> {
+        self.inserting_into.shared
     }
 
     /// The same context translating the part of a row trigger that fires for
@@ -1262,24 +1553,108 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.catalogs.spatial_indexes.iter().any(|(t, c)| *t == table && *c == column)
     }
 
-    /// Records `(table, column)` as having a translated FTS5 index. Same
-    /// case-folded, idempotent shape as [`Self::add_spatial_index`].
-    pub(crate) fn add_fts_index(&mut self, table: impl Into<String>, column: impl Into<String>) {
-        let entry = (table.into().to_ascii_lowercase(), column.into().to_ascii_lowercase());
-        if !self.catalogs.fts_indexes.contains(&entry) {
-            self.catalogs.to_mut().fts_indexes.push(entry);
+    /// Records the full-text index `name` over `columns` of `table`, a
+    /// `temporary` one or not, `created` telling whether an earlier batch
+    /// created it.
+    pub(crate) fn add_fts_index(
+        &mut self,
+        (table, temporary): (&str, bool),
+        name: &str,
+        (configuration, columns): (Configuration, Vec<String>),
+        created: bool,
+    ) {
+        self.catalogs.to_mut().fts_indexes.push(FtsIndex {
+            table: table.to_ascii_lowercase(),
+            temporary,
+            name: name.to_owned(),
+            configuration,
+            columns,
+            created,
+        });
+    }
+
+    /// Forgets the full-text indexes `names` drop from `written`, the schema
+    /// still holding them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors reading an index's keys meets.
+    pub(crate) fn forget_fts_indexes(
+        &mut self,
+        names: &[sqlparser::ast::ObjectName],
+        written: &DB,
+    ) -> Result<(), crate::errors::Error> {
+        use sql_traits::traits::{IndexLike, TableIndexLike, TableLike};
+
+        for name in names {
+            let index =
+                crate::impls::translator_impls::create_index::full_text_index_named(name, written)?;
+            let Some((index, dropped)) = index.and_then(|index| Some((index, index.name()?)))
+            else {
+                continue;
+            };
+            let temporary = index.table(written).is_temporary();
+            self.catalogs.to_mut().fts_indexes.retain(|index| {
+                !(index.created && index.temporary == temporary && index.name == dropped)
+            });
+        }
+        Ok(())
+    }
+
+    /// Follows the full-text index `statement` creates, which replaces an
+    /// earlier one of its name. `written` is the schema it was written against.
+    pub(crate) fn follow_fts_indexes(
+        &mut self,
+        statement: &sqlparser::ast::Statement,
+        written: &DB,
+    ) {
+        let sqlparser::ast::Statement::CreateIndex(create) = statement else { return };
+        let last_ident_value_or_display = crate::impls::object_name::last_ident_value_or_display;
+        let Some(name) = create.name.as_ref().map(last_ident_value_or_display) else { return };
+        let table = last_ident_value_or_display(&create.table_name);
+        let temporary = names_temporary_table(&create.table_name, written);
+        let is_named = |index: &FtsIndex| {
+            index.name == name
+                && index.temporary == temporary
+                && index.table.eq_ignore_ascii_case(&table)
+        };
+        if !self.catalogs.fts_indexes.iter().any(|index| is_named(index) && !index.created) {
+            return;
+        }
+        let indexes = &mut self.catalogs.to_mut().fts_indexes;
+        indexes.retain(|index| !(is_named(index) && index.created));
+        if let Some(index) = indexes.iter_mut().find(|index| is_named(index)) {
+            index.created = true;
         }
     }
 
-    /// Returns whether the given `(table, column)` pair was registered as an
-    /// FTS5 index in the same translation unit. Case-insensitive on both
-    /// inputs. Drives the `to_tsvector(...) @@ to_tsquery(...)` rewrite gate
-    /// in `translate_fts_expression`.
-    #[must_use]
-    pub(crate) fn has_fts_index(&self, table: &str, column: &str) -> bool {
-        let table = table.to_ascii_lowercase();
-        let column = column.to_ascii_lowercase();
-        self.catalogs.fts_indexes.iter().any(|(t, c)| *t == table && *c == column)
+    /// The full-text indexes on `table`, in the order declared.
+    pub(crate) fn fts_indexes<'c>(
+        &'c self,
+        table: &'c DB::Table,
+    ) -> impl Iterator<Item = &'c FtsIndex> {
+        use sql_traits::traits::TableLike;
+
+        self.catalogs.fts_indexes.iter().filter(move |index| {
+            index.temporary == table.is_temporary()
+                && index.table.eq_ignore_ascii_case(table.table_name())
+        })
+    }
+
+    /// The full-text index a search of `columns` of `table` in `configuration`
+    /// reads, `None` when no single one holds them all. An index created by now
+    /// goes first, then the one with the fewest columns, then the first
+    /// declared.
+    pub(crate) fn fts_index_over<'c>(
+        &'c self,
+        table: &'c DB::Table,
+        columns: &[String],
+        configuration: Configuration,
+    ) -> Option<&'c FtsIndex> {
+        self.fts_indexes(table)
+            .filter(|index| index.configuration == configuration)
+            .filter(|index| columns.iter().all(|column| index.holds(column)))
+            .min_by_key(|index| (!index.created, index.columns.len()))
     }
 
     /// Records `name` as a declared SQLite object name, lowercased and
@@ -1335,9 +1710,76 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.catalogs.shared_slot_triggers.contains(key)
     }
 
-    /// Registers `name` as a trigger the replica leaves to the server.
-    pub(crate) fn add_left_out_trigger_name(&mut self, name: &str) {
-        self.catalogs.to_mut().left_out_trigger_names.push(name.to_owned());
+    /// Registers `name` as a trigger the replica leaves to the server for
+    /// `roles`.
+    pub(crate) fn add_left_out_trigger(&mut self, name: String, roles: RoleSet) {
+        self.catalogs.to_mut().left_out_triggers.push((name, roles));
+    }
+
+    /// Whether the replica leaves a trigger named `name` to the server for
+    /// roles `asked` accepts.
+    fn leaves_for(&self, name: &str, asked: impl Fn(&RoleSet) -> bool) -> bool {
+        self.catalogs.left_out_triggers.iter().any(|(left, roles)| left == name && asked(roles))
+            || self.stored_triggers.is_some_and(|stored| stored.left(name).iter().any(&asked))
+    }
+
+    /// Whether the replica leaves the trigger `name` to the server for every
+    /// role.
+    fn leaves_to_server(&self, name: &str) -> bool {
+        self.leaves_for(name, RoleSet::is_every)
+    }
+
+    /// Whether the replica leaves the trigger `name` to the server for the
+    /// role in force, or for every role where none is, as where no trigger of
+    /// its table [splits](Self::splits_trigger_of) them.
+    pub(crate) fn leaves_to_server_in_force(&self, name: &str) -> bool {
+        let position = self.position_in_force();
+        self.leaves_for(name, |roles| {
+            position.map_or_else(|| roles.is_every(), |position| roles.holds(position))
+        })
+    }
+
+    /// Whether the replica leaves a trigger on the table `key` names to the
+    /// server for some of the roles served and runs it for the others.
+    pub(crate) fn splits_trigger_of(&self, key: &TableKey) -> bool {
+        self.batch_triggers()
+            .iter()
+            .any(|trigger| trigger.table == *key && self.splits_trigger(&trigger.name))
+    }
+
+    /// Whether the replica leaves the trigger `name` to the server for some of
+    /// the roles served and runs it for the others.
+    pub(crate) fn splits_trigger(&self, name: &str) -> bool {
+        !self.leaves_to_server(name) && self.leaves_for(name, |_| true)
+    }
+
+    /// The position of the role in force among the ones the translation
+    /// serves, `None` where none is.
+    pub(crate) fn position_in_force(&self) -> Option<usize> {
+        let role = self.role_in_force()?;
+        self.get_deployment()?.acting_roles().position(|acting| acting == role)
+    }
+
+    /// The same context translating a trigger that fires for `roles` alone,
+    /// which it tests for when `tested`.
+    pub(crate) fn firing_for<'s>(
+        &'s self,
+        roles: &'s RoleSet,
+        tested: bool,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.firing_roles = Some(roles);
+        fields.tests_firing_roles = tested;
+        fields.into_context(self.scope, self.outer)
+    }
+
+    pub(crate) const fn firing_roles(&self) -> Option<&'a RoleSet> {
+        self.firing_roles
+    }
+
+    /// The roles the trigger being translated tests that it runs for.
+    pub(crate) fn tested_firing_roles(&self) -> Option<&'a RoleSet> {
+        self.firing_roles.filter(|_| self.tests_firing_roles)
     }
 
     /// Registers the triggers the acting role never fires, `always` those it
@@ -1371,8 +1813,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
 
     /// Why the replica leaves the trigger `name` on `table` off, as
     /// [`Self::is_left_out_trigger`] reads its arguments, to the server where
-    /// it does so for any schema of the batch, and since the acting role
-    /// never fires it where it fires it in no schema holding it.
+    /// it does so for every role in any schema of the batch, and since the
+    /// acting role never fires it where it fires it in no schema holding it.
     #[must_use]
     pub(crate) fn left_out_trigger(
         &self,
@@ -1381,7 +1823,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         folded: &str,
     ) -> Option<LeftOut> {
         let catalogs = &self.catalogs;
-        if catalogs.left_out_trigger_names.iter().any(|left| left == name) {
+        if self.leaves_to_server(name) {
             Some(LeftOut::ToServer)
         } else if catalogs.unfired_triggers.iter().any(|(on, held)| on == table && held == folded) {
             Some(LeftOut::Unfired)
@@ -1401,7 +1843,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     ) -> bool {
         let as_written = crate::impls::object_name::last_ident_value_or_display(name);
         let folded = crate::impls::translator_impls::trigger_slots::folded(name);
-        self.catalogs.left_out_trigger_names.contains(&as_written)
+        self.leaves_to_server(&as_written)
             || self
                 .catalogs
                 .ever_unfired_triggers
@@ -1433,7 +1875,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         follow_table_triggers(&mut self.catalogs.to_mut().table_triggers, statement);
     }
 
-    pub(crate) fn seed_table_triggers(&mut self, schema: Option<&DB>) -> Vec<TableTrigger> {
+    pub(crate) fn seed_table_triggers(&mut self, schema: Option<&DB>) -> Vec<Rc<TableTrigger>> {
         if let Some(schema) = schema {
             for trigger in schema.triggers() {
                 register_table_trigger(
@@ -1450,7 +1892,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn settle_batch_triggers(
         &mut self,
         statements: &[sqlparser::ast::Statement],
-        seeded: &[TableTrigger],
+        seeded: &[Rc<TableTrigger>],
     ) {
         let mut triggers = seeded.to_vec();
         for statement in statements {
@@ -1487,21 +1929,46 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         &self.catalogs.every_trigger
     }
 
+    pub(crate) fn set_insert_stamps(
+        &mut self,
+        stamps: Vec<crate::impls::translator_impls::insert_stamp::InsertStamp>,
+    ) {
+        self.catalogs.to_mut().insert_stamps = stamps;
+    }
+
+    /// The stamps of `table`.
+    pub(crate) fn insert_stamps_on<T: sql_traits::traits::TableLike>(
+        &self,
+        table: &T,
+    ) -> impl Iterator<Item = &crate::impls::translator_impls::insert_stamp::InsertStamp> {
+        let key = TableKey::from(table);
+        self.catalogs.insert_stamps.iter().filter(move |stamp| stamp.is_on(&key))
+    }
+
+    /// The stamp `trigger`, one firing on `INSERT` alone, is computed as.
+    pub(crate) fn insert_stamp(
+        &self,
+        trigger: &impl TriggerLike,
+    ) -> Option<&crate::impls::translator_impls::insert_stamp::InsertStamp> {
+        let (table, folded) = crate::impls::translator_impls::trigger_slots::trigger_key(trigger);
+        self.catalogs.insert_stamps.iter().find(|stamp| stamp.is(&table, &folded))
+    }
+
     /// The triggers each table carries once the batch has run.
-    pub(crate) fn batch_triggers(&self) -> &[TableTrigger] {
+    pub(crate) fn batch_triggers(&self) -> &[Rc<TableTrigger>] {
         &self.catalogs.batch_triggers
     }
 
     pub(crate) fn with_table_triggers<'s>(
         &'s self,
-        triggers: &'s [TableTrigger],
+        triggers: &'s [Rc<TableTrigger>],
     ) -> TranslationContext<'s, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.trigger_catalog = Some(triggers);
         fields.into_context(self.scope, self.outer)
     }
 
-    pub(crate) fn live_table_triggers(&self) -> &[TableTrigger] {
+    pub(crate) fn live_table_triggers(&self) -> &[Rc<TableTrigger>] {
         self.trigger_catalog.unwrap_or(&self.catalogs.table_triggers)
     }
 
@@ -1510,7 +1977,10 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         table: &T,
     ) -> impl Iterator<Item = &'s TableTrigger> {
         let key = TableKey::from(table);
-        self.live_table_triggers().iter().filter(move |trigger| trigger.table == key)
+        self.live_table_triggers()
+            .iter()
+            .map(|trigger| &**trigger)
+            .filter(move |trigger| trigger.table == key)
     }
 
     /// The triggers `table` carries that fire on an event `fires` accepts,
@@ -1522,7 +1992,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         table: TableKey,
         fires: impl Fn(&sqlparser::ast::TriggerEvent) -> bool,
     ) -> impl Iterator<Item = &TableTrigger> {
-        self.catalogs.table_triggers.iter().filter(move |trigger| {
+        self.catalogs.table_triggers.iter().map(|trigger| &**trigger).filter(move |trigger| {
             trigger.table == table
                 && trigger.events.iter().any(&fires)
                 && self.left_out_trigger(&trigger.name, &trigger.table, &trigger.folded_name)
@@ -1537,7 +2007,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         view: &str,
         fires: impl Fn(&sqlparser::ast::TriggerEvent) -> bool,
     ) -> bool {
-        self.catalogs.table_triggers.iter().any(|trigger| {
+        self.live_table_triggers().iter().any(|trigger| {
             trigger.period == Some(sqlparser::ast::TriggerPeriod::InsteadOf)
                 && trigger.table.name == view
                 && trigger.events.iter().any(&fires)
@@ -1664,6 +2134,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             schema_is_complete: false,
             subqueries_allowed: true,
             literal_casts_normalized: None,
+            withheld: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,
@@ -1671,12 +2142,16 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             inlined_body: None,
             trigger_rows: None,
             trigger_catalog: None,
+            firing_roles: None,
+            tests_firing_roles: false,
             locked: &[],
             locks_whole_query: false,
             declaration: None,
-            inserting_into: None,
+            inserting_into: InsertingInto::default(),
             helper_sets: None,
+            stored_triggers: None,
             parameter_sink: None,
+            settled: false,
         }
     }
 }
@@ -1691,7 +2166,7 @@ impl<DB: sql_traits::traits::DatabaseLike> core::ops::Deref for TranslationConte
 
 /// Follows in `triggers` the triggers `statement` creates or drops.
 pub(crate) fn follow_table_triggers(
-    triggers: &mut Vec<TableTrigger>,
+    triggers: &mut Vec<Rc<TableTrigger>>,
     statement: &sqlparser::ast::Statement,
 ) {
     use sqlparser::ast::Statement;
@@ -1715,11 +2190,11 @@ pub(crate) fn follow_table_triggers(
 }
 
 /// Records `trigger` in `triggers`, in place of one of its name on its table.
-fn register_table_trigger(triggers: &mut Vec<TableTrigger>, registered: TableTrigger) {
+fn register_table_trigger(triggers: &mut Vec<Rc<TableTrigger>>, registered: TableTrigger) {
     triggers.retain(|kept| {
         kept.table != registered.table || !kept.name.eq_ignore_ascii_case(&registered.name)
     });
-    triggers.push(registered);
+    triggers.push(Rc::new(registered));
 }
 
 /// What `trigger` keeps of the trigger it creates.
@@ -1847,31 +2322,6 @@ impl Pg2SqliteOptions {
     }
 
     #[must_use]
-    /// Sets the functions that read a zone whose UTC offset changes.
-    ///
-    /// PostgreSQL turns an instant into a wall clock and back, and adds the
-    /// months and days of an interval to a `timestamptz`, in the request's
-    /// `TimeZone`, which the deployment passed with
-    /// [`with_deployment`](Self::with_deployment) resolves, for the acting
-    /// role named with [`with_acting_role`](Self::with_acting_role) or,
-    /// without one, as the connection has it before any `SET ROLE`. In UTC
-    /// and in a zone of one fixed offset the translation computes all of it
-    /// with SQLite's own date functions. A zone whose offset changes, such as
-    /// `Europe/Rome`, needs these two functions, and what reads that zone is
-    /// refused without them. [`TimeZoneFunctions`] states what each one
-    /// answers.
-    pub fn with_time_zone_functions(mut self, functions: TimeZoneFunctions) -> Self {
-        self.time_zone_functions = Some(functions);
-        self
-    }
-
-    #[must_use]
-    /// Returns the configured zone functions.
-    pub fn get_time_zone_functions(&self) -> Option<&TimeZoneFunctions> {
-        self.time_zone_functions.as_ref()
-    }
-
-    #[must_use]
     /// Names the SQLite functions the replica registers to fold case as the
     /// server does.
     ///
@@ -1982,27 +2432,75 @@ impl Pg2SqliteOptions {
     }
 
     #[must_use]
-    /// Names the deployment acting role this translation runs as, whose grants
-    /// decide which tables, columns and writes reach the replica, which
-    /// policies apply, and which `current_user`, `current_role`, `user` and
-    /// `current_setting('role')` answer.
+    /// Names the SQLite function every connection registers to answer the
+    /// role it acts as, so that one translation serves every acting role of
+    /// the deployment passed with [`with_deployment`](Self::with_deployment).
     ///
-    /// `current_setting('role')` answers the role a request selected with
-    /// `SET ROLE`, so it is refused when the acting role is the login role,
-    /// which a request may act as without one.
+    /// `current_user`, `current_role`, `user` and `current_setting('role')`
+    /// read the function. A statement reading one of them fails when the
+    /// function answers `NULL` or a role the deployment does not declare. In
+    /// a body running as its owner, such as a `SECURITY DEFINER` function,
+    /// the first three stay the owner's name. `current_setting('role')` is
+    /// refused when the login role is an acting role, since a request may act
+    /// as it without `SET ROLE`.
     ///
-    /// The role has to be one of the acting roles of the deployment passed
-    /// with [`with_deployment`](Self::with_deployment), declared in the
-    /// schema.
-    pub fn with_acting_role(mut self, role: impl Into<String>) -> Self {
-        self.acting_role = Some(role.into());
+    /// The function takes no argument and answers text, the same on every
+    /// call of a connection. SQLite refuses it in a view or a trigger under
+    /// `PRAGMA trusted_schema = OFF` unless it is registered as innocuous.
+    ///
+    /// The acting roles share one time zone, so roles whose settings give
+    /// them different ones are refused, whether or not a statement reads it.
+    /// So is an index or a generated column calling the function, which
+    /// SQLite computes alike for every connection.
+    ///
+    /// Where the policies binding the acting roles or their write privileges
+    /// on a table differ, the policy or the refusal asks the function which
+    /// role it holds. A table some acting role may not read in full takes one
+    /// layout holding every column. A constraint over a column binds the
+    /// roles reading it, and the record of refused statements the authorizer
+    /// reads names the columns each role may not read, which without the
+    /// authorizer read as stored, `NULL` in a delivered row.
+    ///
+    /// A call to a function the schema declares reads for each acting role what
+    /// PostgreSQL answers it, and fails the statement for a role lacking a
+    /// privilege the call takes. A function clients call is registered once
+    /// for all of them. Two functions the roles call by one bare name are
+    /// refused where their parameters or columns differ.
+    ///
+    /// The translation is refused where the acting roles need different SQL,
+    /// as when a view reads with its owner's rights a table only some of them
+    /// may read, and where a role reads a generated column without the columns
+    /// it is computed from.
+    pub fn with_runtime_role_function(mut self, name: impl Into<String>) -> Self {
+        self.runtime_role_function = Some(name.into());
         self
     }
 
     #[must_use]
-    /// Returns the acting role this translation runs as.
-    pub fn get_acting_role(&self) -> Option<&str> {
-        self.acting_role.as_deref()
+    /// Returns the function answering the role a connection acts as.
+    pub fn get_runtime_role_function(&self) -> Option<&str> {
+        self.runtime_role_function.as_deref()
+    }
+
+    /// These options translating for the schema's owner, whom no grant or
+    /// policy of an acting role binds.
+    #[cfg(feature = "parity")]
+    pub(crate) fn without_runtime_role_function(mut self) -> Self {
+        self.runtime_role_function = None;
+        self
+    }
+
+    /// These options settling, in a translation serving every acting role,
+    /// for `role`.
+    pub(crate) fn settled_as(mut self, role: &str) -> Self {
+        self.settled_role = Some(role.to_owned());
+        self
+    }
+
+    /// The role the translation settles role-dependent answers for, `None` in
+    /// the parts serving every role.
+    pub(crate) fn role_in_force(&self) -> Option<&str> {
+        self.settled_role.as_deref()
     }
 
     #[must_use]
@@ -2048,9 +2546,10 @@ impl Pg2SqliteOptions {
     /// Sets the deployment whose requests the translation serves.
     ///
     /// The deployment declares the login role `session_user` answers, the
-    /// acting roles [`with_acting_role`](Self::with_acting_role) chooses
-    /// from, and every session setting a statement reads: its type, how a set
-    /// is packed, the fields of a JSON document and whether a request may
+    /// acting roles
+    /// [`with_runtime_role_function`](Self::with_runtime_role_function)
+    /// answers, and every session setting a statement reads: its type, how a
+    /// set is packed, the fields of a JSON document and whether a request may
     /// leave it unset. A statement reading a setting or a role is refused
     /// without one. Its server zone, from
     /// [`Deployment::with_default_time_zone`], is the zone the session running
@@ -2195,6 +2694,14 @@ impl Pg2SqliteOptions {
 
     #[must_use]
     /// Declares function names that the destination provides.
+    ///
+    /// A name covers the functions the schema holds under it in every schema,
+    /// so a call written `public.f(..)` translates to `f(..)`.
+    ///
+    /// A declared function PostgreSQL holds in a language other than SQL and
+    /// PL/pgSQL, such as `LANGUAGE c`, must neither read nor write a table nor
+    /// run code of the schema, since the translation cannot read its body and
+    /// keeps the triggers calling it on that ground.
     pub fn with_user_defined_functions<S: Into<String>>(
         mut self,
         names: impl IntoIterator<Item = S>,
@@ -2491,5 +2998,8 @@ impl Pg2SqliteOptions {
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn acting_as(role: &str) -> Pg2SqliteOptions {
     let deployment = Deployment::new(role, [role], []).expect("one acting role");
-    Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role(role)
+    Pg2SqliteOptions::default()
+        .with_deployment(deployment)
+        .with_runtime_role_function("acting_role")
+        .settled_as(role)
 }

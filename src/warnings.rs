@@ -87,18 +87,6 @@ pub enum TranslationWarning {
         /// What the emitted form no longer does.
         reason: String,
     },
-    /// The acting role cannot read `column`, part of the key by which the
-    /// replica's view finds the row an `UPDATE` or `DELETE` names, so the
-    /// replica refuses every update and delete on `table` that PostgreSQL
-    /// would let the role make. Reads and inserts are unaffected, and no
-    /// row-level security monitor is emitted for the table, since the monitor
-    /// finds a written row by the same key.
-    UnreadableRowKey {
-        /// The table whose updates and deletes are refused.
-        table: String,
-        /// The first key column the role cannot read.
-        column: String,
-    },
     /// A foreign key into a table whose rows a `SELECT` policy may hide from
     /// the acting role, which the replica checks only from the referenced
     /// side.
@@ -131,8 +119,8 @@ pub enum TranslationWarning {
     /// referencing check of one `ALTER TABLE` adds with actions writing rows,
     /// and, under an acting role, a foreign key referencing a column that role
     /// cannot read, which the replica holds as NULL, and a trigger running a
-    /// `SECURITY DEFINER` body that decides on a table the replica leaves off,
-    /// or reads one whose policies may hide rows from that role. The owner
+    /// `SECURITY DEFINER` body that reads a table the replica leaves off, or
+    /// decides on one whose policies may hide rows from that role. The owner
     /// reads every row on the server, and the replica holds only those the
     /// acting role reads.
     ///
@@ -355,13 +343,6 @@ impl core::fmt::Display for TranslationWarning {
             }
             Self::LossyDowngrade { construct, from, to, location, reason } => {
                 write!(f, "downgraded {construct} at {location} from {from} to {to}: {reason}")
-            }
-            Self::UnreadableRowKey { table, column } => {
-                write!(
-                    f,
-                    "the acting role cannot read key column {column} of {table}, so the replica \
-                     refuses its updates and deletes"
-                )
             }
             Self::HiddenReferencedRows { name, table, referenced, policies } => {
                 write!(

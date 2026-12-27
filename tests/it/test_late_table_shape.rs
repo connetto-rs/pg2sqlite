@@ -8,8 +8,13 @@ use std::sync::Arc;
 
 use diesel::{Connection, ExpressionMethods, QueryDsl, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::{Pg2SqliteOptions, Script};
+use sqlparser::ast::Statement;
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment};
+use crate::helpers::{
+    acting::ActingAs,
+    catalogs::{BothCatalogs, translate_on_server},
+    deployment::deployment,
+};
 
 diesel::table! {
     sqlite_master (name) {
@@ -78,7 +83,7 @@ CREATE POLICY notes_mine ON notes TO app USING (owner = 'app');
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("write_is_exempt")
         .with_delivery_function("write_is_exempt")
@@ -96,9 +101,12 @@ fn connection() -> (SqliteConnection, Arc<AtomicBool>) {
     (connection, exempt)
 }
 
-/// Runs `script` on `connection`.
-fn apply(connection: &mut SqliteConnection, script: &Script) {
-    for statement in script.iter() {
+/// Runs `statements` on `connection`.
+fn apply<'s>(
+    connection: &mut SqliteConnection,
+    statements: impl IntoIterator<Item = &'s Statement>,
+) {
+    for statement in statements {
         // The emitted script is the artifact under test, which no typed DSL
         // can stand in for.
         diesel::sql_query(statement.to_string())
@@ -117,8 +125,9 @@ fn translated(sql: &str) -> Script {
 
 /// `sql` translated and loaded under the exemption.
 fn loaded(sql: &str) -> (SqliteConnection, Arc<AtomicBool>) {
+    let script = translated(sql);
     let (mut connection, exempt) = connection();
-    apply(&mut connection, &translated(sql));
+    apply(&mut connection, script.iter());
     (connection, exempt)
 }
 
@@ -234,8 +243,8 @@ CREATE TRIGGER notes_stamp AFTER INSERT ON notes FOR EACH ROW EXECUTE FUNCTION s
     }
 }
 
-/// A table the batch revokes every privilege on is off the replica, without
-/// the vector companion its granted form holds.
+/// A table the batch revokes every privilege on holds no row on the replica,
+/// and goes without the vector companion its granted form holds.
 #[test]
 fn a_table_revoked_in_its_batch_has_no_vector_companion() {
     let embeddings = "
@@ -244,13 +253,17 @@ CREATE ROLE app NOLOGIN;
 CREATE TABLE embeddings (id SERIAL PRIMARY KEY, embedding vector(3));
 GRANT SELECT, INSERT ON embeddings TO app;
 ";
-    let script =
-        |sql: &str| -> Vec<String> { translated(sql).iter().map(ToString::to_string).collect() };
-    let companion = |statement: &String| statement.contains("embeddings_embedding_vec");
+    let script = |sql: &str| -> Vec<String> {
+        let script = translate_on_server(sql, &options()).expect("translates");
+        script.iter().map(ToString::to_string).collect()
+    };
+    let companion = |statement: &str| {
+        statement.starts_with("CREATE") && statement.contains("embeddings_embedding_vec")
+    };
     let granted = script(embeddings);
-    assert!(granted.iter().any(companion), "{granted:#?}");
+    assert!(granted.iter().map(String::as_str).any(companion), "{granted:#?}");
     let revoked = script(&format!("{embeddings}REVOKE ALL ON embeddings FROM app;"));
-    assert!(!revoked.iter().any(companion), "{revoked:#?}");
+    assert!(!revoked.iter().map(String::as_str).any(companion), "{revoked:#?}");
 }
 
 diesel::table! {
@@ -308,6 +321,26 @@ fn a_write_before_row_security_and_a_later_column_lands() {
             vec![row(1, "app"), row(2, "other"), row(3, "app"), row(4, "app")]
         ]
     );
+}
+
+/// PostgreSQL raises `42P01` from a trigger body naming a table no statement
+/// has created yet, so a write reaching it there is refused.
+#[test]
+fn a_trigger_refuses_a_write_before_the_table_it_writes_exists() {
+    let script = translated(&LATE_SLOT.replace(
+        "CREATE TABLE kinds",
+        "INSERT INTO accounts VALUES ('early');\nCREATE TABLE kinds",
+    ));
+    let (mut connection, exempt) = connection();
+    let before_kinds =
+        |statement: &&Statement| !statement.to_string().starts_with("CREATE TABLE kinds");
+    apply(&mut connection, script.iter().take_while(before_kinds));
+    exempt.store(false, Ordering::Relaxed);
+    let refusal = diesel::update(accounts::table.filter(accounts::id.eq("early")))
+        .set(accounts::id.eq("late"))
+        .execute(&mut connection)
+        .expect_err("the trigger writes a table that does not exist");
+    assert!(refusal.to_string().contains("42P01"), "{refusal}");
 }
 
 #[test]

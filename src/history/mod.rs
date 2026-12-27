@@ -65,7 +65,9 @@ pub(crate) fn connection_program<DB: sql_traits::traits::DatabaseLike>(
         .enumerate()
         .map(|(index, unit)| {
             match outline.outcome(StatementId(index)) {
-                Outcome::Committed => catalog.apply(unit.emitted),
+                Outcome::Committed => {
+                    catalog.apply(unit.emitted, |statement| placed.is_connection_local(statement))
+                }
                 Outcome::Undone | Outcome::Control => Effects::default(),
             }
         })
@@ -220,7 +222,9 @@ fn replays(replay_homes: Files, statement: &Statement, homes: &Homes) -> bool {
         Statement::CreateTrigger(trigger) => recreated(&trigger.table_name),
         Statement::DropTrigger(drop) => drop.table_name.as_ref().is_some_and(recreated),
         Statement::Drop { object_type: ObjectType::Index, names, .. } => {
-            names.first().is_some_and(recreated)
+            names.first().is_some_and(|name| {
+                replay_homes.contains_placement(placement::index_home(homes, name))
+            })
         }
         _ => false,
     }

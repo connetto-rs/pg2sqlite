@@ -46,11 +46,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-deny-
 
-      # The lockfile is not tracked, since committing it freezes the git
-      # dependency at one commit. cargo-deny needs one, so resolve it here.
-      - name: Generate a lockfile
-        run: cargo generate-lockfile
-
       - name: Install cargo-deny
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:

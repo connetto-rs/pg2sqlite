@@ -3,7 +3,8 @@
 
 use dioxus::prelude::*;
 use pg2sqlite::manifest::{
-    ColumnStorage, HelperKind, Placement, TableManifestEntry, VectorElement, WrapperKind,
+    ColumnStorage, HelperKind, Placement, RolePermissions, TableManifestEntry, VectorElement,
+    ViewManifestEntry, WrapperKind,
 };
 
 use crate::{
@@ -28,6 +29,9 @@ pub fn ManifestPanel() -> Element {
             }
             for entry in manifest.tables.iter() {
                 {manifest_table(entry)}
+            }
+            for view in manifest.views.iter() {
+                {manifest_view(view)}
             }
             if !manifest.helpers.is_empty() {
                 section { class: "manifest-table",
@@ -75,9 +79,58 @@ fn manifest_table(entry: &TableManifestEntry) -> Element {
                             td { "{storage_label(column.storage)}" }
                         }
                     }
+                    for marker in entry.markers.iter() {
+                        tr { key: "{marker}",
+                            td { code { "{marker}" } }
+                            td { "marks the rows a unique key leaves unbound" }
+                        }
+                    }
                 }
             }
+            {role_permissions(&entry.permissions)}
         }
+    }
+}
+
+fn manifest_view(entry: &ViewManifestEntry) -> Element {
+    rsx! {
+        section { key: "{entry.name}", class: "manifest-table",
+            h3 {
+                code { "{entry.name}" }
+                "{placement_label(entry.placement)}"
+                span { class: "manifest-wrapper", "view" }
+            }
+            {role_permissions(&entry.permissions)}
+        }
+    }
+}
+
+/// What each acting role holds on a table or a view, nothing without one.
+fn role_permissions(permissions: &[RolePermissions]) -> Element {
+    rsx! {
+        for held in permissions {
+            p { key: "{held.role}", class: "field-help",
+                code { "{held.role}" }
+                " {permissions_label(held)}"
+            }
+        }
+    }
+}
+
+fn permissions_label(held: &RolePermissions) -> String {
+    let on_columns = [("SELECT", &held.select), ("INSERT", &held.insert), ("UPDATE", &held.update)]
+        .into_iter()
+        .filter(|(_, columns)| !columns.is_empty())
+        .map(|(privilege, columns)| format!("{privilege} ({})", columns.join(", ")));
+    let on_all = [("DELETE", held.delete), ("TRUNCATE", held.truncate)]
+        .into_iter()
+        .filter(|(_, holds)| *holds)
+        .map(|(privilege, _)| privilege.to_owned());
+    let held: Vec<String> = on_columns.chain(on_all).collect();
+    if held.is_empty() {
+        "holds no privilege".to_owned()
+    } else {
+        format!("holds {}", held.join(", "))
     }
 }
 
@@ -129,7 +182,6 @@ const fn helper_label(kind: HelperKind) -> &'static str {
         HelperKind::ReentryMarker => "trigger reentry marker",
         HelperKind::ForwardingMarker => "row-level security insert forwarding marker",
         HelperKind::TriggerRecords => "rows an AFTER UPDATE trigger reads",
-        HelperKind::DeferredFirings => "deferred constraint trigger firings",
         HelperKind::DeferredChecks => "deferred checks run before commit",
         HelperKind::DeferredBarriers => "barrier failing a commit with firings queued",
         HelperKind::DefinerFrames => "SECURITY DEFINER owners running",
@@ -139,7 +191,7 @@ const fn helper_label(kind: HelperKind) -> &'static str {
         HelperKind::FullTextIndex => "FTS5 full-text index",
         HelperKind::VectorIndex => "sqlite-vec vector index",
         HelperKind::ReferencedKeyRecords => "keys awaiting a body's foreign key checks",
-        HelperKind::StatementRefusals => "writes the acting role may not run",
+        HelperKind::StatementRefusals => "writes and reads each acting role may not run",
         HelperKind::RowSecurityAudit => "row-level security audit log",
     }
 }

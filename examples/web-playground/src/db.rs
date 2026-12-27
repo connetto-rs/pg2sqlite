@@ -8,7 +8,7 @@ use std::{cell::RefCell, sync::Once};
 use diesel::{
     connection::SimpleConnection,
     prelude::*,
-    sql_types::BigInt,
+    sql_types::{BigInt, Text},
     sqlite::{SqliteConnection, SqliteFunctionBehavior},
 };
 use pg2sqlite::prelude::HelperFunction;
@@ -56,6 +56,12 @@ fn ensure_auto_extensions() {
 pub enum OpenError {
     #[error(transparent)]
     Connect(#[from] diesel::ConnectionError),
+    #[error("could not register the role function '{name}': {source}")]
+    RoleFunction {
+        name: String,
+        #[source]
+        source: diesel::result::Error,
+    },
     #[error("could not register session-variable UDF '{name}': {source}")]
     SessionFunction {
         name: String,
@@ -72,19 +78,29 @@ pub enum OpenError {
     },
 }
 
-/// Opens a fresh in-memory connection. `session_var_funcs` lists the UDF names
-/// pg2sqlite emits for `current_setting`/`current_user` references. Each gets a
-/// no-arg stub returning `SESSION_VAR_VALUE`. With `replica_functions` it
-/// registers the `jsonb`, case folding and regex functions of
-/// [`request::with_replica_functions`], and then every SQL function in
-/// `helpers`.
+/// Opens a fresh in-memory connection. `role_function` names the function
+/// answering [`request::PLAYGROUND_ROLE`] as the acting role, and
+/// `session_var_funcs` the ones pg2sqlite emits for `current_setting`
+/// references, each a no-arg stub returning `SESSION_VAR_VALUE`. With
+/// `replica_functions` it registers the `jsonb`, case folding and regex
+/// functions of [`request::with_replica_functions`], and then every SQL
+/// function in `helpers`.
 pub fn open(
+    role_function: Option<&str>,
     session_var_funcs: &[String],
     replica_functions: bool,
     helpers: &[HelperFunction],
 ) -> Result<SqliteConnection, OpenError> {
     ensure_auto_extensions();
     let mut conn = SqliteConnection::establish(":memory:")?;
+    if let Some(name) = role_function {
+        conn.register_noarg_sql_function::<Text, _, _>(
+            name,
+            SqliteFunctionBehavior::DETERMINISTIC,
+            || request::PLAYGROUND_ROLE,
+        )
+        .map_err(|source| OpenError::RoleFunction { name: name.to_owned(), source })?;
+    }
     for name in session_var_funcs {
         conn.register_noarg_sql_function::<BigInt, _, _>(
             name,
@@ -110,11 +126,13 @@ pub fn open(
 
 /// Replaces the page's connection with one [`open`] returns.
 pub fn reopen(
+    role_function: Option<&str>,
     session_var_funcs: &[String],
     replica_functions: bool,
     helpers: &[HelperFunction],
 ) -> Result<(), String> {
-    let conn = open(session_var_funcs, replica_functions, helpers).map_err(|e| e.to_string())?;
+    let conn = open(role_function, session_var_funcs, replica_functions, helpers)
+        .map_err(|e| e.to_string())?;
     CONN.with(|cell| *cell.borrow_mut() = Some(conn));
     Ok(())
 }

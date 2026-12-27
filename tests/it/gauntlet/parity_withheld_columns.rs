@@ -13,7 +13,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, TranslationWarning, postgre
 use sqlstate::pg;
 
 use crate::helpers::{
-    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
     postgres as postgres_harness,
 };
 
@@ -70,9 +70,39 @@ mod schema {
             code -> Nullable<Text>,
         }
     }
+    diesel::table! {
+        coded (id) {
+            id -> Integer,
+            slug -> Nullable<Text>,
+            code -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        /// The table behind the `coded` view on the SQLite side.
+        coded_rls (id) {
+            id -> Integer,
+            slug -> Nullable<Text>,
+            code -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        asked (id) {
+            id -> Integer,
+        }
+    }
+    diesel::table! {
+        /// The table behind the `priced` view on the SQLite side.
+        priced_rls (id) {
+            id -> Integer,
+            price -> Nullable<Integer>,
+            note -> Nullable<Text>,
+        }
+    }
 }
 
-use schema::{codes, codes_rls, docs, docs_rls, notes, notes_rls, uses};
+use schema::{
+    asked, coded, coded_rls, codes, codes_rls, docs, docs_rls, notes, notes_rls, priced_rls, uses,
+};
 
 const TABLES: &str = "
 CREATE TABLE docs (
@@ -102,6 +132,27 @@ CREATE TABLE uses (id INTEGER PRIMARY KEY, code TEXT REFERENCES codes (code));
 GRANT SELECT (id, label) ON codes TO alice;
 GRANT SELECT ON uses TO alice;
 ";
+
+const CODED: &str = "
+CREATE TABLE coded (id INTEGER PRIMARY KEY, slug TEXT, code TEXT);
+GRANT SELECT (id, slug), INSERT (id, slug) ON coded TO alice;
+";
+
+/// The table `priced`, whose `net` alice cannot read, with `constraint` on the
+/// column, `key` in the table and `index` after it.
+fn priced_tables(net: &str, constraint: &str, key: &str, index: &str, readable: &str) -> String {
+    format!(
+        "CREATE TABLE priced (
+             id INTEGER PRIMARY KEY,
+             price INTEGER,
+             note TEXT,
+             net INTEGER GENERATED ALWAYS AS ({net}) STORED {constraint}
+             {key}
+         );
+         GRANT SELECT ({readable}), INSERT (id, note) ON priced TO alice;
+         {index}"
+    )
+}
 
 #[declare_sql_function]
 extern "SQL" {
@@ -194,7 +245,7 @@ fn postgres() -> postgres_harness::ServerDatabase {
 fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<TranslationWarning>) {
     let options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice")
+        .acting_as("alice")
         .with_rls_exemption_function("write_exempt")
         .with_delivery_function("write_exempt");
     let report = BothCatalogs::default()
@@ -217,6 +268,24 @@ fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<Translati
             .unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
     (connection, exempt, report.warnings)
+}
+
+/// Asserts that no replica serves alice from `tables`, which keys rows by a
+/// column computed from the `price` she may not read.
+fn assert_unread_input_refused(tables: &str) {
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(deployment(["alice"], []))
+        .acting_as("alice")
+        .with_rls_exemption_function("write_exempt")
+        .with_delivery_function("write_exempt");
+    let refused = BothCatalogs::default()
+        .sql(&format!("CREATE ROLE alice;{tables}"))
+        .expect("parse")
+        .translate(&options)
+        .expect_err(tables)
+        .to_string();
+    assert!(refused.contains("generated column net of priced from price"), "{tables} {refused}");
+    assert!(refused.contains("GRANT SELECT (price) ON priced TO alice"), "{tables} {refused}");
 }
 
 /// The replica for alice, holding the rows the server sends her, with every
@@ -351,4 +420,161 @@ fn a_replica_stores_rows_referencing_a_withheld_column() {
         expected
     );
     assert_eq!(uses.load::<(i32, Option<String>)>(&mut replica).expect("read uses"), expected);
+}
+
+#[test]
+fn a_replica_stores_rows_a_unique_index_over_a_withheld_column_would_refuse() {
+    for index in [
+        "ON coded (coalesce(code, ''))",
+        "ON coded (slug) WHERE code IS NULL",
+        "ON coded (id, (code IS NULL)) WHERE slug = 's'",
+        "ON coded ((slug || 'x'), coalesce(code, ''))",
+        "ON coded (coalesce(code, '')) NULLS NOT DISTINCT",
+        "ON coded (slug) NULLS NOT DISTINCT WHERE code IS NULL",
+    ] {
+        let tables = format!("{CODED} CREATE UNIQUE INDEX judged {index};");
+        let mut postgres = postgres_harness::fresh_database();
+        postgres_harness::apply(postgres.connection(), &tables)
+            .unwrap_or_else(|error| panic!("PostgreSQL refused {index}: {error}"));
+        diesel::insert_into(coded::table)
+            .values(&vec![
+                (coded::id.eq(1), coded::slug.eq("s"), coded::code.eq("x")),
+                (coded::id.eq(2), coded::slug.eq("s"), coded::code.eq("y")),
+            ])
+            .execute(postgres.connection())
+            .expect("store the rows");
+        // A role switch has no typed DSL form.
+        diesel::sql_query("SET ROLE alice").execute(postgres.connection()).expect("act as alice");
+
+        let (mut replica, exempt, _) = translated(&tables);
+        exempt.store(true, Ordering::Relaxed);
+        for id in [1, 2] {
+            diesel::insert_into(coded_rls::table)
+                .values((coded_rls::id.eq(id), coded_rls::slug.eq("s")))
+                .execute(&mut replica)
+                .unwrap_or_else(|error| panic!("{index} refused row {id}: {error}"));
+        }
+        exempt.store(false, Ordering::Relaxed);
+
+        let readable = coded::table.select((coded::id, coded::slug)).order(coded::id);
+        let expected = vec![(1, Some("s".to_owned())), (2, Some("s".to_owned()))];
+        assert_eq!(
+            readable.load::<(i32, Option<String>)>(postgres.connection()).expect("read"),
+            expected
+        );
+        assert_eq!(readable.load::<(i32, Option<String>)>(&mut replica).expect("read"), expected);
+    }
+}
+
+#[test]
+fn a_replica_keeps_a_unique_index_over_readable_columns() {
+    let (mut replica, exempt, _) = translated(&format!(
+        "{CODED} CREATE UNIQUE INDEX judged ON coded (coalesce(slug, '')) WHERE id > 0;"
+    ));
+    exempt.store(true, Ordering::Relaxed);
+    let mut store = |id: i32| {
+        diesel::insert_into(coded_rls::table)
+            .values((coded_rls::id.eq(id), coded_rls::slug.eq("s")))
+            .execute(&mut replica)
+    };
+    store(1).expect("the first slug");
+    let error = store(2).expect_err("the slug is taken").to_string();
+    exempt.store(false, Ordering::Relaxed);
+    assert!(error.contains("UNIQUE constraint failed"), "{error}");
+}
+
+#[test]
+fn a_unique_key_over_a_generated_column_with_an_unread_input_is_refused() {
+    for (constraint, key, index) in [
+        ("UNIQUE", "", ""),
+        ("CONSTRAINT judged UNIQUE", "", ""),
+        ("UNIQUE NULLS NOT DISTINCT", "", ""),
+        ("", ", UNIQUE (note, net)", ""),
+        ("", ", UNIQUE NULLS NOT DISTINCT (net, note)", ""),
+        ("UNIQUE", ", UNIQUE (net, note)", ""),
+        ("", "", "CREATE UNIQUE INDEX judged ON priced (net);"),
+        ("", "", "CREATE UNIQUE INDEX judged ON priced (net) NULLS NOT DISTINCT;"),
+        ("", "", "CREATE UNIQUE INDEX judged ON priced (net) WHERE id > 0;"),
+    ] {
+        assert_unread_input_refused(&priced_tables(
+            "coalesce(price, 0) * 2",
+            constraint,
+            key,
+            index,
+            "id, note",
+        ));
+    }
+}
+
+#[test]
+fn a_replica_keeps_a_unique_key_over_a_generated_column_it_computes() {
+    for (net, readable) in [("coalesce(price, 0) * 2", "id, price, note"), ("id / 10", "id, note")]
+    {
+        let (mut replica, exempt, _) = translated(&priced_tables(net, "UNIQUE", "", "", readable));
+        exempt.store(true, Ordering::Relaxed);
+        let mut store = |id: i32| {
+            diesel::insert_into(priced_rls::table)
+                .values((priced_rls::id.eq(id), priced_rls::price.eq(5)))
+                .execute(&mut replica)
+        };
+        store(1).expect("the first value");
+        let error = store(2).expect_err("the value is taken").to_string();
+        exempt.store(false, Ordering::Relaxed);
+        assert!(error.contains("UNIQUE constraint failed"), "{net}: {error}");
+    }
+}
+
+#[test]
+fn an_owners_upsert_on_a_generated_key_with_an_unread_input_is_refused() {
+    for (constraint, index, target) in [
+        ("UNIQUE", "", "(net)"),
+        ("UNIQUE", "", "ON CONSTRAINT priced_net_key"),
+        ("", "CREATE UNIQUE INDEX judged ON priced (net);", "(net)"),
+        ("", "CREATE UNIQUE INDEX judged ON priced (net) WHERE id > 0;", "(net) WHERE id > 0"),
+    ] {
+        for action in ["DO NOTHING", "DO UPDATE SET note = 'z'"] {
+            let tables = priced_tables("coalesce(price, 0) * 2", constraint, "", index, "id, note");
+            assert_unread_input_refused(&format!(
+                "{tables}
+                 CREATE TABLE asked (id INTEGER PRIMARY KEY);
+                 GRANT SELECT, INSERT ON asked TO alice;
+                 CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+                 BEGIN
+                     INSERT INTO priced (id, note) VALUES (NEW.id, 'n')
+                         ON CONFLICT {target} {action};
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER keep AFTER INSERT ON asked FOR EACH ROW EXECUTE FUNCTION keep();"
+            ));
+        }
+    }
+}
+
+#[test]
+fn an_owners_upsert_names_a_unique_index_over_a_withheld_column() {
+    for action in ["DO NOTHING", "DO UPDATE SET slug = 'z'"] {
+        let (mut replica, ..) = translated(&format!(
+            "{CODED}
+             CREATE UNIQUE INDEX judged ON coded (slug) WHERE code IS NULL;
+             CREATE TABLE asked (id INTEGER PRIMARY KEY);
+             GRANT SELECT, INSERT ON asked TO alice;
+             CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+             BEGIN
+                 INSERT INTO coded (id, slug) VALUES (NEW.id, 's')
+                     ON CONFLICT (slug) WHERE code IS NULL {action};
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER keep AFTER INSERT ON asked FOR EACH ROW EXECUTE FUNCTION keep();"
+        ));
+        diesel::insert_into(asked::table)
+            .values(asked::id.eq(1))
+            .execute(&mut replica)
+            .unwrap_or_else(|error| panic!("{action}: {error}"));
+        let kept = coded_rls::table.select((coded_rls::id, coded_rls::slug));
+        assert_eq!(
+            kept.load::<(i32, Option<String>)>(&mut replica).expect("read"),
+            [(1, Some("s".to_owned()))],
+            "{action}"
+        );
+    }
 }

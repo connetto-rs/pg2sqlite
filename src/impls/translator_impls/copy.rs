@@ -16,6 +16,7 @@ use sqlparser::ast::{
 
 use super::{
     insert::backing_table_name,
+    insert_stamp,
     off_replica::{OffReplica, Write},
     rls,
 };
@@ -104,6 +105,11 @@ pub(super) fn translate_copy<DB: sql_traits::traits::DatabaseLike>(
     // A `pg_dump` restore runs as the table owner, which PostgreSQL lets past
     // the policies and the acting role's grants, so the rows go to the backing
     // table.
+    // The backing table refuses a row that does not hold what its triggers
+    // assign.
+    if let Some(table) = resolve_translation_table(schema, table_name)? {
+        insert_stamp::stamp_rows(&mut translated, table, schema, options, emit)?;
+    }
     if let Some(last) = table_name.0.last().and_then(ObjectNamePart::as_ident)
         && rls::table_has_backing(&last.value, schema, options)?
         && let TableObject::TableName(name) = &translated.table

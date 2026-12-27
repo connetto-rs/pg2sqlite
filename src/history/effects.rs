@@ -63,8 +63,9 @@ pub(crate) struct Effects {
     pub(crate) touches: Vec<ObjectId>,
     /// Objects that must exist when the unit runs.
     pub(crate) reads: Vec<ObjectId>,
-    /// Whether the unit, directly or through a trigger, writes a table stored
-    /// in the database file.
+    /// Whether a statement of the unit that a replay runs, or whose rows it
+    /// needs, writes a table stored in the database file, directly or through
+    /// a trigger.
     pub(crate) persistent_write: bool,
 }
 
@@ -111,11 +112,21 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    /// Records the effects of one unit and applies its definitions.
-    pub(crate) fn apply(&mut self, unit: &[Statement]) -> Effects {
+    /// Records the effects of one unit, `replayed` telling the statements a
+    /// replay of it runs, and applies its definitions.
+    pub(crate) fn apply(
+        &mut self,
+        unit: &[Statement],
+        replayed: impl Fn(&Statement) -> bool,
+    ) -> Effects {
         let mut effects = Effects::default();
         for statement in unit {
-            self.statement(statement, &mut effects);
+            let mut own = Effects::default();
+            self.statement(statement, &mut own);
+            effects.persistent_write |=
+                own.persistent_write && (!own.touches.is_empty() || replayed(statement));
+            own.touches.into_iter().for_each(|id| effects.touch(id));
+            own.reads.into_iter().for_each(|id| effects.read(id));
         }
         effects
     }
@@ -141,11 +152,7 @@ impl Catalog {
     }
 
     fn relation(&self, name: &ObjectName) -> Option<ObjectId> {
-        let (schema, key) = split(name)?;
-        if schema.as_deref().is_some_and(|schema| !schema.eq_ignore_ascii_case("temp")) {
-            return None;
-        }
-        self.relations.get(&key).copied()
+        self.relations.get(&connection_key(name)?).copied()
     }
 
     fn statement(&mut self, statement: &Statement, effects: &mut Effects) {
@@ -186,7 +193,7 @@ impl Catalog {
             }
             Statement::Drop { object_type, names, .. } => self.drop(*object_type, names, effects),
             Statement::DropTrigger(drop) => {
-                let Some((_, key)) = split(&drop.trigger_name) else { return };
+                let Some(key) = connection_key(&drop.trigger_name) else { return };
                 if let Some(id) = self.triggers.remove(&key) {
                     self.retire(id, effects);
                 }
@@ -228,10 +235,7 @@ impl Catalog {
 
     fn drop(&mut self, object_type: ObjectType, names: &[ObjectName], effects: &mut Effects) {
         for name in names {
-            let Some((schema, key)) = split(name) else { continue };
-            if schema.as_deref().is_some_and(|schema| !schema.eq_ignore_ascii_case("temp")) {
-                continue;
-            }
+            let Some(key) = connection_key(name) else { continue };
             let map = match object_type {
                 ObjectType::Table | ObjectType::View => &mut self.relations,
                 ObjectType::Index => &mut self.indexes,
@@ -452,6 +456,13 @@ fn is_temporary(flagged: bool, name: &ObjectName) -> bool {
         || split(name)
             .and_then(|(schema, _)| schema)
             .is_some_and(|schema| schema.eq_ignore_ascii_case("temp"))
+}
+
+/// The SQLite-folded name of the connection-local object `name` may reach,
+/// `None` when it is qualified with another database.
+fn connection_key(name: &ObjectName) -> Option<String> {
+    let (schema, key) = split(name)?;
+    schema.is_none_or(|schema| schema.eq_ignore_ascii_case("temp")).then_some(key)
 }
 
 /// The schema qualifier and the SQLite-folded object name.

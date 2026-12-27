@@ -5,11 +5,9 @@
 //! `CAST(x AS TEXT)` over it gives `'1'`. Every comparison against `'true'`
 //! then silently missed, and `'x' || TRUE` answered `x1`.
 //!
-//! The rendering is `CASE WHEN x THEN 'true' WHEN NOT x THEN 'false' END`, with
-//! no ELSE so a NULL stays NULL. The operand form `CASE x WHEN 1 ... WHEN 0
-//! ...` was measured and rejected: a translated boolean column is a bare
-//! `INTEGER` with no CHECK, so it can hold 5, and the operand form answers NULL
-//! there where PostgreSQL truthiness says true.
+//! The rendering is `CASE NOT x WHEN 0 THEN 'true' WHEN 1 THEN 'false' END`,
+//! with no ELSE so a NULL stays NULL. `NOT` reads the truthiness of a
+//! translated boolean column, a bare `INTEGER` with no CHECK that can hold 5.
 //!
 //! Every expectation was read off PostgreSQL 17. The emitted statements are
 //! executed as text because that text is the artifact under test.

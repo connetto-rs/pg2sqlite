@@ -106,6 +106,9 @@ mod parity_numeric;
 #[path = "gauntlet/parity_query.rs"]
 mod parity_query;
 
+#[path = "gauntlet/parity_shadowed_tables.rs"]
+mod parity_shadowed_tables;
+
 #[path = "gauntlet/parity_index_names.rs"]
 mod parity_index_names;
 
@@ -140,8 +143,26 @@ mod parity_withheld_columns;
 #[path = "gauntlet/parity_uuid_text.rs"]
 mod parity_uuid_text;
 
+#[path = "gauntlet/parity_fts_columns.rs"]
+mod parity_fts_columns;
+
+#[path = "gauntlet/parity_fts_configurations.rs"]
+mod parity_fts_configurations;
+
+#[path = "gauntlet/parity_fts_indexes.rs"]
+mod parity_fts_indexes;
+
 #[path = "gauntlet/parity_fts_keys.rs"]
 mod parity_fts_keys;
+
+#[path = "gauntlet/parity_fts_nulls.rs"]
+mod parity_fts_nulls;
+
+#[path = "gauntlet/parity_fts_queries.rs"]
+mod parity_fts_queries;
+
+#[path = "gauntlet/parity_fts_joins.rs"]
+mod parity_fts_joins;
 
 #[path = "gauntlet/parity_trigger_order.rs"]
 mod parity_trigger_order;
@@ -188,6 +209,17 @@ mod parity_trigger_unassigned_variables;
 #[path = "gauntlet/parity_filled_constraints.rs"]
 mod parity_filled_constraints;
 
+#[path = "gauntlet/parity_filled_policies.rs"]
+mod parity_filled_policies;
+#[path = "gauntlet/parity_insert_stamps.rs"]
+mod parity_insert_stamps;
+
+#[path = "gauntlet/parity_assigned_keys.rs"]
+mod parity_assigned_keys;
+
+#[path = "gauntlet/parity_returned_assignments.rs"]
+mod parity_returned_assignments;
+
 #[path = "gauntlet/parity_owner_run_calls.rs"]
 mod parity_owner_run_calls;
 
@@ -196,3 +228,9 @@ mod parity_self_referencing_keys;
 
 #[path = "gauntlet/parity_statement_audit_triggers.rs"]
 mod parity_statement_audit_triggers;
+
+#[path = "gauntlet/parity_runtime_refusals.rs"]
+mod parity_runtime_refusals;
+
+#[path = "gauntlet/parity_nested_view_columns.rs"]
+mod parity_nested_view_columns;

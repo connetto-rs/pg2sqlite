@@ -4,9 +4,7 @@
 //! Covers: table-level PK constraint, missing PK error, vector without
 //! dimensions, multiple vector columns, and vector with RLS.
 
-use helpers::translate_default_or_err as translate_err;
-
-use crate::{helpers, support};
+use crate::{helpers::translate::translate_default_on_server, support};
 
 #[test]
 fn vector_without_dimensions() {
@@ -17,7 +15,7 @@ fn vector_without_dimensions() {
             embedding VECTOR
         );
     ";
-    let statements = helpers::translate_default_statements(sql).unwrap();
+    let statements = translate_default_on_server(sql).unwrap();
     let output = statements.join("\n");
     // VECTOR without dimensions should still translate
     assert!(output.contains("BLOB") || output.contains("vec0"), "Expected BLOB or vec0: {output}");
@@ -33,7 +31,9 @@ fn vector_without_pk_produces_error() {
             embedding VECTOR(384)
         );
     ";
-    let output = translate_err(sql);
+    let output = translate_default_on_server(sql)
+        .expect_err("a vector table without a primary key has no sync triggers")
+        .to_string();
     // Should produce an error about missing primary key
     assert!(
         output.contains("primary key")

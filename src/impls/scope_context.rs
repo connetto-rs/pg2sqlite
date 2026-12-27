@@ -19,8 +19,8 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, DataType, Expr, Function, InTarget, Interval, Query, Select,
-        SetExpr, Value, ValueWithSpan,
+        BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, Function, InTarget, Interval,
+        Query, Select, SetExpr, UnaryOperator, Value, ValueWithSpan,
     },
     dialect::PostgreSqlDialect,
 };
@@ -29,7 +29,7 @@ use sqlparser_expr_eval::{
     CoercionStep, Context, Evaluation, Guarantees, NullInput, NullResult, OperatorCoercions,
     Planning, QueryEvaluation, Raises, Resolved, Rows, TextRules, Type, Volatility, builtin_type,
     evaluate, function_volatility,
-    sql_values::postgres::{BuiltinType, PgValue},
+    sql_values::postgres::{BuiltinType, PgValue, parse_bool},
     syntax::{and_or_terms, is_reference, unnest},
 };
 
@@ -38,21 +38,30 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        expr_helpers::{is_comparison, map_expr_children},
         expression_type::{
-            UNKNOWN, argument_type_names, call_type_name, parse_type_name, type_name,
+            UNKNOWN, argument_type_names, call_type_name, parse_type_name, query_output_type_name,
+            type_name,
         },
-        function_helpers::{query_projection, string_literal_text},
+        function_helpers::{
+            number_literal, plain_catalog_function_args, query_projection, string_literal,
+            string_literal_text,
+        },
         query_builder::make_query,
         server_settings::readable_by_every_role,
         session_variable::{self, SessionRead},
         shared_helpers::{
-            declared_in_scope, referenced_column_name, scalar_query_declared,
-            scope_declines_column, variable_declaration,
+            declared_in_scope, function_arg_expr, is_bound_parameter, minor_unit_scale,
+            numeric_literal_value, numeric_scale, query_output, referenced_column_name,
+            scalar_query_declared, scale_of, scope_declines_column, variable_declaration,
         },
+        temporal_literals::TemporalLiteralKind,
         translator_impls::{
             array::WholeRow,
+            data_type::MAX_NUMERIC_PRECISION,
             sql_helper::{declared_helper, never_raises},
             trigger_slots::folded_ident,
+            uuid::is_blob_uuid_representation,
         },
     },
     options::TranslationContext,
@@ -332,6 +341,613 @@ pub(crate) fn typed_literal_operands<DB: sql_traits::traits::DatabaseLike>(
     )))
 }
 
+/// The operands PostgreSQL reads as the type of the operands beside them, where
+/// the replica stores that type as something other than the text at hand: a
+/// literal, a bound parameter, a date or timestamp beside a wider one, and a
+/// number beside one held in minor units.
+struct OperandTypes<'e, 's, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
+    schema: &'s DB,
+    options: &'o TranslationContext<'c, DB>,
+    /// Each such operand with a type PostgreSQL converts it to, in the order
+    /// it does.
+    typed: Vec<(&'e Expr, DataType)>,
+}
+
+impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> {
+    /// Whether `operand` is a string literal, or a parameter of no declared
+    /// type, parenthesized or not.
+    fn is_untyped(&self, operand: &Expr) -> bool {
+        matches!(unnest(operand), Expr::Value(value)
+            if string_literal_text(&value.value).is_some()
+                || (matches!(value.value, Value::Placeholder(_))
+                    && self.options.parameter_type(&value.value).is_none()))
+    }
+
+    /// The built-in type of `operand`, read under its domain and without its
+    /// modifier, `None` where the scope does not settle it.
+    fn type_of(&self, operand: &Expr) -> Option<BuiltinType> {
+        let Self { schema, options, .. } = *self;
+        let context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
+        let read = |operand: &Expr| {
+            let ty = expression_type(operand, schema, options).ok().flatten()?;
+            let builtin = ty.base(&context).builtin()?.pg_type();
+            (builtin != BuiltinType::Unknown).then_some(builtin)
+        };
+        // An untyped parameter leaves the construct holding it without a type.
+        read(operand).or_else(|| read(&typed_beside_operands(operand, schema, options)?))
+    }
+
+    /// Types each untyped operand of `operands` as `ty`, a parameter only
+    /// where it converts what the caller binds.
+    fn settle(&mut self, operands: impl Iterator<Item = &'e Expr>, ty: BuiltinType) {
+        if !matches!(
+            ty,
+            BuiltinType::Uuid
+                | BuiltinType::Boolean
+                | BuiltinType::Bytea
+                | BuiltinType::Date
+                | BuiltinType::Time(_)
+                | BuiltinType::TimeTz(_)
+                | BuiltinType::Timestamp(_)
+                | BuiltinType::TimestampTz(_)
+                | BuiltinType::Numeric(_)
+        ) {
+            return;
+        }
+        let Some(data_type) = parse_type_name(&ty.to_string()) else { return };
+        let converts_parameters =
+            ty == BuiltinType::Uuid && is_blob_uuid_representation(self.options);
+        for operand in operands {
+            if self.is_untyped(operand)
+                && (converts_parameters || !is_bound_parameter(unnest(operand)))
+            {
+                self.typed.push((operand, data_type.clone()));
+            }
+        }
+    }
+
+    /// The type `operand` is read as once the types settled so far are written
+    /// on it.
+    fn settled_type(&self, operand: &Expr) -> Option<BuiltinType> {
+        match self.typed.iter().rev().find(|(typed, _)| core::ptr::eq(*typed, operand)) {
+            Some((_, data_type)) => builtin_type(data_type),
+            None if self.is_untyped(operand) => None,
+            None => self.type_of(operand),
+        }
+    }
+
+    /// Types each date and timestamp of `operands` as the widest of them.
+    ///
+    /// The request's zone has one fixed offset, so the conversion keeps both
+    /// the equality and the order of the values it is applied to.
+    fn widened(&mut self, operands: impl Iterator<Item = &'e Expr>) {
+        let mut temporal: Vec<(&Expr, TemporalLiteralKind)> = Vec::new();
+        let mut widest: Option<(TemporalLiteralKind, BuiltinType)> = None;
+        for operand in operands {
+            let Some(ty) = self.settled_type(operand) else { continue };
+            let Some(kind) = TemporalLiteralKind::of_builtin(ty) else { return };
+            temporal.push((operand, kind));
+            if widest.is_none_or(|(widest, _)| widest.widens_to(kind)) {
+                widest = Some((kind, ty));
+            }
+        }
+        let Some((widest, ty)) = widest else { return };
+        temporal.retain(|(_, kind)| kind.widens_to(widest));
+        if temporal.is_empty() {
+            return;
+        }
+        let Some(data_type) = parse_type_name(&ty.pg_type().to_string()) else { return };
+        self.typed.extend(temporal.into_iter().map(|(operand, _)| (operand, data_type.clone())));
+    }
+
+    /// Types each number of `operands` at the finest scale among them, where
+    /// one of them is held in minor units.
+    fn scaled(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
+        let mut numeric = false;
+        for operand in operands.clone() {
+            if is_null_literal(operand) || is_bound_parameter(unnest(operand)) {
+                continue;
+            }
+            let Some(ty) = self.settled_type(operand).filter(|ty| is_number(*ty)) else { return };
+            numeric |= matches!(ty, BuiltinType::Numeric(_));
+        }
+        if !numeric {
+            return;
+        }
+        let numbers: Vec<(&Expr, Option<NumberForm>)> = operands
+            .filter(|operand| !is_null_literal(operand))
+            .map(|operand| (operand, NumberForm::of(operand, self.schema, self.options)))
+            .collect();
+        let forms = || numbers.iter().filter_map(|(_, form)| *form);
+        if !forms().any(NumberForm::is_minor_units) {
+            return;
+        }
+        let scale = forms().map(|form| form.places).max().unwrap_or(0);
+        self.typed.extend(
+            numbers
+                .iter()
+                .filter(|(_, form)| form.and_then(|form| form.held) != Some(scale))
+                .map(|(operand, _)| (*operand, numeric_of_scale(scale))),
+        );
+    }
+
+    /// The form of `field`, that of the rows of `query` at `position` it is
+    /// compared with, and the scale both are compared at. `None` where neither
+    /// is held in minor units.
+    ///
+    /// # Errors
+    ///
+    /// Refuses rows of no single form beside a field held in minor units.
+    fn scale_beside_rows(
+        &self,
+        field: &Expr,
+        query: &Query,
+        position: usize,
+    ) -> Result<Option<(Option<NumberForm>, NumberForm, u32)>, Error> {
+        let Self { schema, options, .. } = *self;
+        let field_type = if self.is_untyped(field) {
+            None
+        } else {
+            let Some(ty) = self.type_of(field).filter(|ty| is_number(*ty)) else {
+                return Ok(None);
+            };
+            Some(ty)
+        };
+        let Some(rows_type) =
+            query_output_type(query, position, schema, options).filter(|ty| is_number(*ty))
+        else {
+            return Ok(None);
+        };
+        if ![field_type, Some(rows_type)]
+            .into_iter()
+            .flatten()
+            .any(|ty| matches!(ty, BuiltinType::Numeric(_)))
+        {
+            return Ok(None);
+        }
+        let form = NumberForm::of(field, schema, options);
+        let rows = query_output(
+            query,
+            position,
+            schema,
+            options,
+            |column| {
+                let scale = minor_unit_scale(column.data_type(), schema).unwrap_or(0);
+                Some(NumberForm { held: Some(scale), places: scale })
+            },
+            |expression, schema, options| Ok(NumberForm::of(expression, schema, options)),
+            &|_, arms: Vec<Option<NumberForm>>| {
+                let mut arms = arms.into_iter();
+                let first = arms.next()??;
+                arms.try_fold(first, |form, arm| form.beside(arm?))
+            },
+        )?;
+        let Some(rows) = rows else {
+            if form.is_some_and(NumberForm::is_minor_units) {
+                return Err(Error::forward_refusal(format!(
+                    "`{field}` is held as an INTEGER of minor units, and the scale of the rows of \
+                     ({query}) it is compared with is not settled. Cast the column the subquery \
+                     answers to a declared NUMERIC."
+                )));
+            }
+            return Ok(None);
+        };
+        Ok((rows.is_minor_units() || form.is_some_and(NumberForm::is_minor_units))
+            .then(|| (form, rows, form.map_or(0, |form| form.places).max(rows.places))))
+    }
+
+    /// Reads `subject` compared with each of `others` on its own, a row field
+    /// by field.
+    fn compared(&mut self, subject: &'e Expr, others: &[&'e Expr]) {
+        if let Expr::Tuple(fields) = unnest(subject) {
+            if let [other] = others
+                && let Expr::Subquery(query) = unnest(other)
+            {
+                return self.beside_rows(subject, query);
+            }
+            for (position, field) in fields.iter().enumerate() {
+                let beside: Vec<&Expr> = others
+                    .iter()
+                    .filter_map(|other| {
+                        let Expr::Tuple(others) = unnest(other) else { return None };
+                        (others.len() == fields.len()).then(|| &others[position])
+                    })
+                    .collect();
+                self.compared(field, &beside);
+            }
+            return;
+        }
+        self.settled(subject, others);
+        let operands = core::iter::once(subject).chain(others.iter().copied());
+        self.widened(operands.clone());
+        self.scaled(operands);
+    }
+
+    /// Types each untyped operand among `subject` and `others` as the operand
+    /// it is compared with.
+    fn settled(&mut self, subject: &'e Expr, others: &[&'e Expr]) {
+        if !self.is_untyped(subject) {
+            if others.iter().any(|other| self.is_untyped(other))
+                && let Some(ty) = self.type_of(subject)
+            {
+                self.settle(others.iter().copied(), ty);
+            }
+            return;
+        }
+        let mut types = others
+            .iter()
+            .filter(|other| !self.is_untyped(other))
+            .filter_map(|other| self.type_of(other));
+        if let Some(ty) = types.next()
+            && types.all(|other| other == ty)
+        {
+            self.settle(core::iter::once(subject).chain(others.iter().copied()), ty);
+        }
+    }
+
+    /// Reads `subject` compared with the rows of `query`, a row field by
+    /// field.
+    fn beside_rows(&mut self, subject: &'e Expr, query: &Query) {
+        let fields = match unnest(subject) {
+            Expr::Tuple(fields) => fields.as_slice(),
+            _ => core::slice::from_ref(subject),
+        };
+        for (position, field) in fields.iter().enumerate() {
+            if self.is_untyped(field) {
+                if let Some(ty) = query_output_type(query, position, self.schema, self.options) {
+                    self.settle(core::iter::once(field), ty);
+                }
+            } else if let Some(kind) = self.type_of(field).and_then(TemporalLiteralKind::of_builtin)
+                && let Some(ty) = query_output_type(query, position, self.schema, self.options)
+                && TemporalLiteralKind::of_builtin(ty).is_some_and(|rows| kind.widens_to(rows))
+                && let Some(data_type) = parse_type_name(&ty.to_string())
+            {
+                self.typed.push((field, data_type));
+            }
+            // The rows' own conversion raises the refusal.
+            if let Ok(Some((form, _, scale))) = self.scale_beside_rows(field, query, position)
+                && form.and_then(|form| form.held) != Some(scale)
+            {
+                self.typed.push((field, numeric_of_scale(scale)));
+            }
+        }
+    }
+
+    /// Reads `operands` brought to the one type PostgreSQL joins them into.
+    fn joined(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
+        self.settled_together(operands.clone());
+        self.widened(operands);
+    }
+
+    /// Types each untyped operand of `operands` as the one type the others
+    /// have in common.
+    fn settled_together(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
+        if !operands.clone().any(|operand| self.is_untyped(operand)) {
+            return;
+        }
+        let names: Vec<String> = operands
+            .clone()
+            .filter(|operand| !self.is_untyped(operand))
+            .filter_map(|operand| Some(self.type_of(operand)?.to_string()))
+            .collect();
+        let names: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+        let common = self.schema.common_type_name(&names);
+        let common = common.and_then(|name| builtin_type(&parse_type_name(&name)?));
+        let Some(ty) = common else { return };
+        self.settle(operands, ty.pg_type());
+    }
+
+    /// Reads the operands `node` compares or joins.
+    fn read(&mut self, node: &'e Expr) {
+        match node {
+            Expr::BinaryOp { left, op, right } if is_comparison(op) => {
+                if matches!(unnest(left), Expr::Tuple(_)) {
+                    self.compared(left, &[&**right]);
+                } else {
+                    // The operator's own translation widens a date and
+                    // scales a number.
+                    self.settled(left, &[&**right]);
+                }
+            }
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                self.compared(left, &[&**right]);
+            }
+            Expr::Between { expr, low, high, .. } => self.compared(expr, &[&**low, &**high]),
+            Expr::In { expr, target: InTarget::List(list), .. } => {
+                self.compared(expr, &list.iter().collect::<Vec<_>>());
+            }
+            Expr::AnyOp { left, compare_op, right, .. }
+            | Expr::AllOp { left, compare_op, right }
+                if is_comparison(compare_op) =>
+            {
+                if let Expr::Array(array) = unnest(right) {
+                    self.joined(array.elem.iter());
+                    self.compared(left, &array.elem.iter().collect::<Vec<_>>());
+                }
+            }
+            Expr::Case { operand, conditions, else_result, .. } => {
+                if let Some(operand) = operand {
+                    let compared: Vec<&Expr> =
+                        conditions.iter().map(|arm| &arm.condition).collect();
+                    self.compared(operand, &compared);
+                }
+                self.joined(conditions.iter().map(|arm| &arm.result).chain(else_result.as_deref()));
+            }
+            Expr::Function(call) => {
+                if let Some(arguments) = plain_catalog_function_args(call, "nullif") {
+                    if let [left, right] = arguments.args.as_slice()
+                        && let Some((left, right)) =
+                            function_arg_expr(left).zip(function_arg_expr(right))
+                    {
+                        // The call answers its first operand unconverted.
+                        self.settled(left, &[right]);
+                    }
+                } else if let Some(arguments) = ["coalesce", "greatest", "least"]
+                    .into_iter()
+                    .find_map(|name| plain_catalog_function_args(call, name))
+                {
+                    self.joined(arguments.args.iter().filter_map(function_arg_expr));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `operand` with the types read written on the operands in it.
+    fn written(&self, operand: &Expr) -> Expr {
+        let typed = self.typed.iter().filter(|(typed, _)| core::ptr::eq(*typed, operand)).fold(
+            None,
+            |typed: Option<Expr>, (_, data_type)| {
+                Some(typed_operand(typed.as_ref().unwrap_or(operand), data_type))
+            },
+        );
+        match typed {
+            Some(typed) => typed,
+            None if matches!(operand, Expr::Tuple(_) | Expr::Nested(_) | Expr::Array(_)) => {
+                map_expr_children(operand, &|child| self.written(child))
+            }
+            None => operand.clone(),
+        }
+    }
+}
+
+/// The built-in type of the column `query` answers at `position`, without its
+/// modifier.
+fn query_output_type<DB: sql_traits::traits::DatabaseLike>(
+    query: &Query,
+    position: usize,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<BuiltinType> {
+    let name = query_output_type_name(query, position, schema, options).ok().flatten()?;
+    Some(builtin_type(&parse_type_name(&name)?)?.pg_type())
+}
+
+/// How the replica holds a number.
+#[derive(Clone, Copy)]
+struct NumberForm {
+    /// The scale of the integer it is held as, `None` for a plain decimal.
+    held: Option<u32>,
+    /// The most decimal places it has.
+    places: u32,
+}
+
+impl NumberForm {
+    /// The form of `expr`, `None` where the statement does not settle it.
+    fn of<DB: sql_traits::traits::DatabaseLike>(
+        expr: &Expr,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Option<Self> {
+        if let Some(number) = numeric_literal_value(expr) {
+            let places = number.to_string().split_once('.').map_or(0, |(_, places)| places.len());
+            return Some(Self { held: None, places: u32::try_from(places).ok()? });
+        }
+        let held = scale_of(expr, schema, options);
+        let places = match held {
+            Some(scale) => scale,
+            None => numeric_scale(expr, schema, options).ok().flatten()?,
+        };
+        Some(Self { held, places })
+    }
+
+    /// Whether the replica holds other digits than PostgreSQL shows.
+    fn is_minor_units(self) -> bool {
+        self.held.is_some_and(|scale| scale > 0)
+    }
+
+    /// The one form of a column answering both `self` and `other`.
+    fn beside(self, other: Self) -> Option<Self> {
+        let held = if self.held == other.held {
+            self.held
+        } else if self.is_minor_units() || other.is_minor_units() {
+            return None;
+        } else {
+            None
+        };
+        Some(Self { held, places: self.places.max(other.places) })
+    }
+}
+
+/// Whether a value of `ty` compares with a `numeric` as one.
+fn is_number(ty: BuiltinType) -> bool {
+    matches!(
+        ty,
+        BuiltinType::Smallint
+            | BuiltinType::Integer
+            | BuiltinType::Bigint
+            | BuiltinType::Numeric(_)
+    )
+}
+
+/// Whether `operand` is `NULL`, or `NULL::numeric` as PostgreSQL's catalog
+/// writes it, parenthesized or not.
+pub(crate) fn is_null_literal(operand: &Expr) -> bool {
+    match unnest(operand) {
+        Expr::Value(value) => value.value == Value::Null,
+        Expr::Cast { data_type: DataType::Numeric(ExactNumberInfo::None), expr, .. } => {
+            is_null_literal(expr)
+        }
+        _ => false,
+    }
+}
+
+/// The widest `numeric` of `scale` the replica holds.
+fn numeric_of_scale(scale: u32) -> DataType {
+    DataType::Numeric(ExactNumberInfo::PrecisionAndScale(MAX_NUMERIC_PRECISION, i64::from(scale)))
+}
+
+/// What brings a column of a subquery to the type of the field it is compared
+/// with.
+pub(crate) enum RowConversion {
+    /// A date or timestamp to the wider kind of the field.
+    Temporal { held: TemporalLiteralKind, wider: TemporalLiteralKind },
+    /// A number to minor units of `scale`, from those of `held` or from a plain
+    /// decimal.
+    MinorUnits { held: Option<u32>, scale: u32 },
+}
+
+/// For each field of `subject`, compared with the rows of `query`, the
+/// conversion PostgreSQL's comparison applies to the rows. `None` when it
+/// converts none.
+///
+/// # Errors
+///
+/// Refuses rows of no settled scale beside a number held in minor units.
+pub(crate) fn converted_rows<DB: sql_traits::traits::DatabaseLike>(
+    subject: &Expr,
+    query: &Query,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<Vec<Option<RowConversion>>>, Error> {
+    let operands = OperandTypes { schema, options, typed: Vec::new() };
+    let fields = match unnest(subject) {
+        Expr::Tuple(fields) => fields.as_slice(),
+        _ => core::slice::from_ref(subject),
+    };
+    let temporal = |position: usize, field: &Expr| {
+        let wider = TemporalLiteralKind::of_builtin(operands.type_of(field)?)?;
+        let held = query_output_type(query, position, schema, options)?;
+        let held = TemporalLiteralKind::of_builtin(held)?;
+        held.widens_to(wider).then_some(RowConversion::Temporal { held, wider })
+    };
+    let conversions = fields
+        .iter()
+        .enumerate()
+        .map(|(position, field)| {
+            if let Some(conversion) = temporal(position, field) {
+                return Ok(Some(conversion));
+            }
+            Ok(operands.scale_beside_rows(field, query, position)?.and_then(|(_, rows, scale)| {
+                (rows.held != Some(scale))
+                    .then_some(RowConversion::MinorUnits { held: rows.held, scale })
+            }))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(conversions.iter().any(Option::is_some).then_some(conversions))
+}
+
+/// `operand` typed as `data_type`.
+pub(crate) fn typed_operand(operand: &Expr, data_type: &DataType) -> Expr {
+    // PostgreSQL stores a boolean literal as the constant it reads.
+    if matches!(data_type, DataType::Boolean)
+        && let Expr::Value(value) = unnest(operand)
+        && let Some(boolean) = string_literal_text(&value.value).and_then(parse_bool)
+    {
+        return Expr::Value(Value::Boolean(boolean).with_empty_span());
+    }
+    if matches!(data_type, DataType::Numeric(ExactNumberInfo::None))
+        && let Some(number) = numeric_literal_value(operand)
+        && !number.is_nan()
+        && !number.is_infinite()
+    {
+        let digits = number_literal(&number.clone().abs().to_string());
+        return if number.is_negative() {
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(digits) }
+        } else {
+            digits
+        };
+    }
+    Expr::Cast {
+        kind: CastKind::DoubleColon,
+        expr: Box::new(unnest(operand).clone()),
+        data_type: data_type.clone(),
+        format: None,
+    }
+}
+
+/// `node` with each operand PostgreSQL reads as the type of the operands beside
+/// it typed as that type, see [`OperandTypes`]. `None` when `node` holds none.
+#[cfg_attr(feature = "std", recursive::recursive)]
+pub(crate) fn typed_beside_operands<DB: sql_traits::traits::DatabaseLike>(
+    node: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<Expr> {
+    let mut operands = OperandTypes { schema, options, typed: Vec::new() };
+    operands.read(node);
+    (!operands.typed.is_empty())
+        .then(|| map_expr_children(node, &|operand| operands.written(operand)))
+}
+
+/// `expression` with each call and `CASE` its arithmetic is over typed as
+/// [`typed_beside_operands`] types it. `None` when it holds none.
+#[cfg_attr(feature = "std", recursive::recursive)]
+pub(crate) fn typed_in_arithmetic<DB: sql_traits::traits::DatabaseLike>(
+    expression: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<Expr> {
+    match unnest(expression) {
+        call @ (Expr::Case { .. } | Expr::Function(_)) => {
+            typed_beside_operands(call, schema, options)
+        }
+        Expr::UnaryOp { op: op @ (UnaryOperator::Minus | UnaryOperator::Plus), expr } => {
+            let expr = Box::new(typed_in_arithmetic(expr, schema, options)?);
+            Some(Expr::UnaryOp { op: *op, expr })
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                op @ (BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo),
+            right,
+        } => {
+            let typed = [left, right].map(|operand| typed_in_arithmetic(operand, schema, options));
+            if typed.iter().all(Option::is_none) {
+                return None;
+            }
+            let [typed_left, typed_right] = typed;
+            Some(Expr::BinaryOp {
+                left: typed_left.map_or_else(|| left.clone(), Box::new),
+                op: op.clone(),
+                right: typed_right.map_or_else(|| right.clone(), Box::new),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `subject`, compared with the rows of `query`, with each operand in it typed
+/// as [`typed_beside_operands`] types one.
+/// `None` when `subject` holds none.
+///
+/// The scope of `query` is found by the node itself, so the comparison is not
+/// rebuilt around a copy of it.
+pub(crate) fn typed_beside_rows<DB: sql_traits::traits::DatabaseLike>(
+    subject: &Expr,
+    query: &Query,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<Expr> {
+    let mut operands = OperandTypes { schema, options, typed: Vec::new() };
+    operands.beside_rows(subject, query);
+    (!operands.typed.is_empty()).then(|| operands.written(subject))
+}
+
 /// Normalizes literal casts in the expression's own scope.
 pub(crate) fn bare_literals<DB: sql_traits::traits::DatabaseLike>(
     expression: Expr,
@@ -454,10 +1070,28 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
         let read = session_variable::session_read(node)?;
         // A read the replica cannot answer stays, and its translation refuses
         // it.
-        let Ok(Expr::Value(answer)) =
-            session_variable::translate_session_read(&read, self.scope.schema, self.scope.options)
-        else {
+        let answer =
+            session_variable::translate_session_read(&read, self.scope.schema, self.scope.options);
+        // What is translated for one role is run by that role alone.
+        let settled = self.scope.options.role_in_force().filter(|_| {
+            self.scope.options.is_settled()
+                && matches!(read, SessionRead::ActingRole(_) | SessionRead::SelectedRole)
+        });
+        let answer = match (answer, settled) {
+            (Ok(Expr::Case { .. }), Some(role)) => Ok(string_literal(role)),
+            (answer, _) => answer,
+        };
+        let Ok(Expr::Value(answer)) = answer else {
             return match read {
+                // A runtime role function answers one role a connection.
+                SessionRead::ActingRole(_) if answer.is_ok() => {
+                    Some(
+                        Evaluation::unknown(Type::Builtin(BuiltinType::Name))
+                            .with_null(false)
+                            .with_raises(Raises::Never)
+                            .with_collation(TextRules::C),
+                    )
+                }
                 SessionRead::ServerSetting(name) if readable_by_every_role(&name) => {
                     Some(
                         Evaluation::unknown(Type::Builtin(BuiltinType::Text))

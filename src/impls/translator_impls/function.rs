@@ -13,6 +13,7 @@ use super::{
     helpers::{Forward, translate_window_type},
     json_value::{json_argument, json_key, json_value},
     postgis,
+    sql_helper::calls_destination,
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -27,7 +28,7 @@ use crate::{
             extract_exactly, integer_literal, integer_literal_value, number_literal,
             positional_arity, simple_function_expr, single_quoted_literal, string_literal,
         },
-        object_name::last_ident,
+        object_name::{last_ident, sqlite_unqualified_object_name},
         replay::{is_replayable, reject_duplicated_operand},
         session_variable,
         shared_helpers::{
@@ -465,8 +466,8 @@ fn round_to_multiple_of_ten(value: Expr, scale: u32, digits: u32) -> Expr {
 }
 
 /// One argument of `concat` or `concat_ws`, with a value held as minor units
-/// rendered as the decimal PostgreSQL renders, and a uuid stored as its 16
-/// bytes as its text.
+/// rendered as the decimal PostgreSQL renders, a uuid stored as its 16 bytes
+/// as its text, and a float as PostgreSQL prints it.
 ///
 /// `concat(100.00, 'x')` answers `100.00x` on the server, where the stored
 /// count concatenated as `10000x`.
@@ -479,6 +480,9 @@ fn concatenated_operand<DB: sql_traits::traits::DatabaseLike>(
     if let Some(text) =
         crate::impls::translator_impls::uuid::uuid_as_text(expr, schema, options, emit)?
     {
+        return Ok(text);
+    }
+    if let Some(text) = crate::impls::float_text::float_as_text(expr, schema, options, emit)? {
         return Ok(text);
     }
     let translated = expr.translate_with_warnings(schema, options, emit)?;
@@ -627,32 +631,39 @@ fn classify_written_name(name: &ObjectName) -> WrittenName {
 /// Refuses a schema-qualified call, which SQLite has no syntax for.
 ///
 /// Not a missing function but missing syntax: even `main.abs(-1)`, naming a
-/// real attached database, is a syntax error, so there is nothing to emit and
-/// nothing a declaration could license. Dropping the prefix instead would
-/// point the call at whatever the destination happens to have under the bare
-/// name.
+/// real attached database, is a syntax error. Dropping the prefix of a call
+/// [`calls_destination`] does not recognise would point it at whatever the
+/// destination happens to have under the bare name.
 fn qualified_call_message(name: &ObjectName) -> String {
+    let bare = last_ident(name).map_or("...", |ident| &ident.value);
     format!(
         "{name}() is a schema-qualified call and SQLite has no syntax for one, not even over a \
-         real attached database. Write the call unqualified, and declare the bare name with \
-         with_user_defined_functions([\"...\"]) if the destination registers it."
+         real attached database. If the destination registers the function, declare it in the \
+         schema and its name with with_user_defined_functions([\"{bare}\"])."
     )
 }
 
 /// Translates a call, deciding first whether this crate may claim the written
 /// name as the catalogue's.
 fn translate_function<DB: sql_traits::traits::DatabaseLike>(
-    name: &ObjectName,
-    args: &FunctionArguments,
+    call: &Function,
+    schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> FunctionTranslation {
-    match classify_written_name(name) {
-        WrittenName::Catalog(catalog) => translate_catalog_function(&catalog, args, options),
+    match classify_written_name(&call.name) {
+        WrittenName::Catalog(catalog) => translate_catalog_function(&catalog, &call.args, options),
         // SQLite folds a delimited name onto the built-in, so the only honest
         // answers are a refusal or a passthrough the caller has asked for by
         // declaring the name.
-        WrittenName::OwnName(written) => classify_unrecognised_function(&written, args, options),
-        WrittenName::Prefixed => FunctionTranslation::Unsupported(qualified_call_message(name)),
+        WrittenName::OwnName(written) => {
+            classify_unrecognised_function(&written, &call.args, options)
+        }
+        WrittenName::Prefixed if calls_destination(call, schema, options) => {
+            FunctionTranslation::PassThrough
+        }
+        WrittenName::Prefixed => {
+            FunctionTranslation::Unsupported(qualified_call_message(&call.name))
+        }
     }
 }
 
@@ -663,7 +674,7 @@ pub(crate) fn uses_minor_units<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
     let arguments = function_argument_exprs(&function.args);
-    match translate_function(&function.name, &function.args, options) {
+    match translate_function(function, schema, options) {
         FunctionTranslation::NumericRound | FunctionTranslation::ToTrunc => {
             arguments.first().is_some_and(|operand| scale_of(operand, schema, options).is_some())
         }
@@ -729,7 +740,7 @@ fn translate_catalog_function<DB: sql_traits::traits::DatabaseLike>(
         "ts_rank/ts_rank_cd are not directly translatable to SQLite. \
          FTS5 provides bm25() for ranking, but it requires a different query structure. \
          Consider querying the FTS5 table directly: \
-         SELECT *, bm25(table_fts) AS rank FROM table_fts WHERE table_fts MATCH 'query' ORDER BY rank"
+         SELECT *, bm25(index_fts) AS rank FROM index_fts WHERE index_fts MATCH 'query' ORDER BY rank"
             .to_string(),
     ),
     "concat" => FunctionTranslation::ToConcatenation,
@@ -1338,10 +1349,8 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
     options.get_uuid_function_name().is_some_and(matches)
         || options.get_uuid_v7_function_name().is_some_and(matches)
         || options.get_uuid_text_to_blob_function_name().is_some_and(matches)
-        || options
-            .get_time_zone_functions()
-            .is_some_and(|functions| matches(&functions.local_clock) || matches(&functions.instant))
         || options.get_session_variables().iter().any(|m| matches(&m.sqlite_function))
+        || options.get_runtime_role_function().is_some_and(matches)
         || options
             .get_case_fold_functions()
             .is_some_and(|functions| matches(&functions.lower) || matches(&functions.upper))
@@ -1926,7 +1935,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             return Err(crate::errors::Error::forward_refusal(msg));
         }
 
-        match translate_function(&func.name, &func.args, options) {
+        match translate_function(&func, schema, options) {
             FunctionTranslation::Rename(new_name) => {
                 let args = translate_function_arguments_with::<Forward, DB>(
                     &func.args,
@@ -2022,11 +2031,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     |translated_ts| {
                         let wall_clock = match zoned {
                             Some(zoned) => {
-                                let reads_twice =
-                                    matches!(field_str.as_str(), "quarter" | "quarters")
-                                        || zoned.local_reads_twice()
-                                        || zoned.instant_reads_twice();
-                                if reads_twice && !is_replayable(ts_expr, options) {
+                                if !is_replayable(ts_expr, options) {
                                     return Err(reject_duplicated_operand(&operation, ts_expr));
                                 }
                                 zoned.local(translated_ts)
@@ -2524,6 +2529,29 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             FunctionTranslation::NumericNullIf => {
                 reject_over_on_scalar(&func)?;
                 let arguments = extract_exactly(&func.args, 2, "nullif")?;
+                // Two temporal types are compared in the wider one, and the
+                // answer stays in the first operand's own.
+                if let [Some(first), Some(second)] =
+                    [arguments[0], arguments[1]].map(|side| temporal_kind_of(side, schema, options))
+                    && first != second
+                {
+                    if !is_replayable(arguments[0], options) {
+                        return Err(reject_duplicated_operand("nullif", arguments[0]));
+                    }
+                    let equal = super::expr::translate_binary_op(
+                        arguments[0],
+                        &BinaryOperator::Eq,
+                        arguments[1],
+                        schema,
+                        options,
+                        emit,
+                    )?;
+                    return Ok(case_when(
+                        equal,
+                        Expr::Value(Value::Null.with_empty_span()),
+                        Some(arguments[0].translate_with_warnings(schema, options, emit)?),
+                    ));
+                }
                 let storage = arguments
                     .iter()
                     .filter_map(|argument| scale_of(argument, schema, options))
@@ -3003,7 +3031,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 let mut func = func;
                 let filter = core::mem::take(&mut func.filter);
                 rebuilt_function(
-                    func.name.clone(),
+                    sqlite_unqualified_object_name(&func.name),
                     func,
                     translated_args,
                     filter,

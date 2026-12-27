@@ -23,8 +23,8 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test and coverage (stable)
+  build-tests:
+    name: Build tests (stable)
     runs-on: ubuntu-26.04
     # Four jobs without debug info peak at about 9 GiB of the runner's 16 GB,
     # of which the instrumented `tests/it` crate takes about 7.5 GiB.
@@ -39,13 +39,58 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      # The test binaries outgrow the runner's free disk otherwise.
-      - name: Free disk space
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov and nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov,nextest
+
+      # `shared-key` names the instrumentation and features, which the action's own key does not see.
+      # Only `main` saves, since an entry per pull request would evict the others.
+      - name: Cache instrumented dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: llvm-cov-release-all-features
+          workspaces: ". -> target/llvm-cov-target"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the instrumented tests
+        run: cargo llvm-cov nextest-archive --release --all-features --workspace --archive-file tests.tar.zst
+
+      - name: Upload the test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests
+          path: tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+      # The doctests link the libraries the coverage build made, under its
+      # environment and target directory. Instrumenting the doctests themselves needs nightly.
+      - name: Run doc tests
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/local/share/powershell \
-            /usr/local/lib/node_modules "${AGENT_TOOLSDIRECTORY}"
-          df -h /
+          source <(cargo llvm-cov show-env --sh)
+          CARGO_TARGET_DIR=target/llvm-cov-target cargo test --doc --release --all-features --workspace
+
+  # codecov.yml waits for as many uploads as there are shards.
+  test:
+    name: Test and coverage (${{ matrix.shard }}/4)
+    needs: build-tests
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -53,20 +98,10 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
 
-      - name: Cache Cargo downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-stable-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-stable-
-
-      - name: Install cargo-llvm-cov
+      - name: Install cargo-llvm-cov and nextest
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,nextest
 
       # The tests lease native PostgreSQL 18 clusters from `pg_diesel`'s pool.
       - name: Install PostgreSQL 18 for the native cluster pool
@@ -81,26 +116,31 @@ jobs:
             postgresql-18-postgis-3-scripts=3.7.0+dfsg-3.pgdg26.04+1 \
             postgresql-18-pgvector=1.0.0-1.pgdg26.04+1
 
+      - name: Download the test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests
+
+      # `%4m` pools the profiles, since nextest's process per test would write one file each.
+      # Reporting in the same command would clean the workspace and fetch every dependency.
       - name: Run tests under coverage
         env:
           PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
-        run: cargo llvm-cov --release --all-features --workspace --lcov --output-path lcov.info
+          LLVM_PROFILE_FILE_NAME: pg2sqlite-%4m.profraw
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p target/llvm-cov-target
+          cargo llvm-cov nextest --no-report --archive-file tests.tar.zst --workspace-remap . \
+            --partition "slice:${SHARD}/4" --no-fail-fast
+          cargo llvm-cov report --workspace --nextest-archive-file tests.tar.zst --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
+          name: shard-${{ matrix.shard }}
           fail_ci_if_error: true
-
-      # The doctests link the libraries the coverage run built, under its
-      # environment and target directory. Instrumenting the doctests themselves needs nightly.
-      - name: Run doc tests
-        env:
-          PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          source <(cargo llvm-cov show-env --sh)
-          CARGO_TARGET_DIR=target/llvm-cov-target cargo test --doc --release --all-features --workspace
 
   fmt:
     name: Formatting

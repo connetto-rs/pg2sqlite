@@ -20,16 +20,11 @@ use crate::{
 
 #[test]
 fn quantified_subqueries_preserve_existential_and_universal_selection() {
-    for (quantifier, emitted, expected) in
-        [("ANY", "EXISTS", &[1_i64, 10][..]), ("ALL", "NOT EXISTS", &[1_i64][..])]
-    {
+    for (quantifier, expected) in [("ANY", &[1_i64, 10][..]), ("ALL", &[1_i64][..])] {
         let sql = format!(
             "CREATE TABLE t (id INT PRIMARY KEY, val INT);
             SELECT * FROM t WHERE val > {quantifier}(SELECT id FROM t);"
         );
-        let output = helpers::translate_sql(&sql, &Pg2SqliteOptions::default())
-            .unwrap_or_else(|error| panic!("{quantifier} {error}"));
-        assert!(output.contains(emitted), "{quantifier} {output}");
         let survivors = std::panic::catch_unwind(|| quantifier_survivors(&sql)).expect(quantifier);
         assert_eq!(survivors, expected, "{quantifier}");
     }

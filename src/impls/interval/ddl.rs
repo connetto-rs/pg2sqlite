@@ -8,9 +8,8 @@ use sql_traits::{
     utils::walk::walk,
 };
 use sqlparser::ast::{
-    BinaryOperator, ColumnOption, CreateTable, Expr, ForeignKeyConstraint, Ident, InTarget,
-    IndexColumn, ObjectName, ObjectNamePart, OrderByExpr, OrderByOptions, Statement,
-    TableConstraint, Visitor,
+    ColumnOption, CreateTable, Expr, ForeignKeyConstraint, Ident, InTarget, IndexColumn,
+    ObjectName, ObjectNamePart, OrderByExpr, OrderByOptions, Statement, TableConstraint, Visitor,
 };
 
 use super::{is_interval_data_type, keys};
@@ -19,6 +18,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        expr_helpers::is_comparison,
         object_name::{COLUMN_LOOKUP_CASE, last_ident, quoted_ident, resolve_key_parent},
         translator_impls::{insert::postgres_constraint_name, off_replica::OffReplica},
     },
@@ -440,19 +440,6 @@ fn is_keyed_position(expr: &Expr, refs: &IntervalRefs) -> bool {
         }
         _ => false,
     }
-}
-
-/// Whether `op` settles the value of an interval.
-fn is_comparison(op: &BinaryOperator) -> bool {
-    matches!(
-        op,
-        BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq
-    )
 }
 
 /// Refuses the reference to an interval the keyed positions do not settle.

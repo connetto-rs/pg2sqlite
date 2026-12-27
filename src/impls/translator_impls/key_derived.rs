@@ -212,6 +212,31 @@ pub(crate) struct ServerFilled {
 }
 
 impl ServerFilled {
+    /// What [`Self::of`] answers for each role served, by its position, or
+    /// once where every role gets the same.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::of`] does.
+    pub(crate) fn of_roles<'db, DB: sql_traits::traits::DatabaseLike>(
+        table: &'db DB::Table,
+        event: &TriggerEvent,
+        schema: &'db DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Vec<Self>, Error> {
+        match options.get_deployment() {
+            Some(deployment) if options.splits_trigger_of(&TableKey::from(table)) => {
+                deployment
+                    .acting_roles()
+                    .map(|role| {
+                        Self::of(table, event, schema, &options.with_role_in_force(Some(role)))
+                    })
+                    .collect()
+            }
+            _ => Ok(vec![Self::of(table, event, schema, options)?]),
+        }
+    }
+
     /// The columns of `table` the triggers the replica leaves to the server
     /// fill, as the conditions judging `event`, an `INSERT` or an `UPDATE`,
     /// read them. A column no key fixes counts only where such a trigger

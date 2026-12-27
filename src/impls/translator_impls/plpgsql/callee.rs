@@ -38,7 +38,9 @@ use crate::{
         object_name::target_object_name,
         translator_impls::{
             definer,
-            sql_helper::{self, Arguments, check_call_privileges, declared_helper, refusal},
+            sql_helper::{
+                self, Arguments, Lookup, check_call_privileges, declared_helper, refusal,
+            },
         },
         unlabelled_body::{signature, unlabelled_body},
     },
@@ -386,7 +388,7 @@ impl PlPgSqlTranslator {
             return Err(refusal(name, "calls itself, directly or through other functions"));
         }
         refuse_uninlinable(call, helper)?;
-        check_call_privileges(name, helper, schema, options)?;
+        check_call_privileges(name, helper, Lookup::AsRun, schema, options)?;
         let owner = match helper.security_mode() {
             FunctionSecurity::Definer => Some(sql_helper::owner(name, helper, schema)?),
             FunctionSecurity::Invoker => None,

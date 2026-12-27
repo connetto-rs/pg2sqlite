@@ -17,14 +17,20 @@ use crate::impls::{
         COLUMN_LOOKUP_CASE, declared_column_ident, last_ident, last_ident_value_or_display,
         normalize_schema_qualified_object_name_for_sqlite, quoted_ident, resolve_translation_table,
     },
-    privileges::RoleTable,
+    privileges::{RoleTable, columns_read},
+    role_set::{Refusals, RoleSet, refusing_limit},
     shared_helpers::{
         ColumnReferences, ColumnRewrites, carries_default_keyword, declares_always_identity,
         extract_columns_from_expr, is_default_keyword, is_generated_expression_column,
         reject_generated_key_assignment, substituted_assignment_default,
         translate_conflict_predicate, translate_on_conflict_do_update, without_generated_defaults,
     },
-    translator_impls::rls,
+    translator_impls::{
+        create_trigger::maintained_value,
+        rls,
+        unbound_rows::{Marker, markers},
+        withheld::Withheld,
+    },
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -88,6 +94,38 @@ fn insert_target_scope_query<DB: sql_traits::traits::DatabaseLike>(
     Ok(None)
 }
 
+/// Refuses the `INSERT` clauses the parser reads that belong to neither
+/// PostgreSQL nor SQLite.
+fn refuse_foreign_spellings(insert: &Insert) -> Result<(), crate::errors::Error> {
+    // Databricks SQL the parser reads in every dialect. Translating it would
+    // silently turn name-matched columns into positional ones.
+    if insert.by_name {
+        return Err(crate::errors::Error::forward_refusal(
+            "BY NAME is Databricks SQL, and neither PostgreSQL nor SQLite parses the clause. \
+             List the target columns and match the source to them by position.",
+        ));
+    }
+
+    // Hive and Databricks. PostgreSQL answers a syntax error at `OVERWRITE`,
+    // and carrying the flag would emit it into SQLite too.
+    if insert.overwrite {
+        return Err(crate::errors::Error::forward_refusal(
+            "INSERT OVERWRITE is Hive and Databricks SQL, and neither PostgreSQL nor SQLite \
+             parses it. Truncate the table and insert, or stage into a new table and swap.",
+        ));
+    }
+
+    // MySQL and Hive spelling. PostgreSQL answers a syntax error at the
+    // keyword, so refusing here beats emitting SQL neither engine runs.
+    if insert.has_table_keyword {
+        return Err(crate::errors::Error::forward_refusal(
+            "INSERT INTO TABLE is MySQL and Hive SQL; PostgreSQL and SQLite both write \
+             INSERT INTO <table> without the keyword.",
+        ));
+    }
+    Ok(())
+}
+
 impl crate::traits::translator::TranslatorWithContext for Insert {
     type SQLiteEntry = Insert;
 
@@ -97,33 +135,7 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
-        // Databricks SQL, parseable in every dialect since upstream #2403;
-        // translation would silently turn name-matched columns into
-        // positional ones.
-        if self.by_name {
-            return Err(crate::errors::Error::forward_refusal(
-                "BY NAME is Databricks SQL, and neither PostgreSQL nor SQLite parses the clause. \
-                 List the target columns and match the source to them by position.",
-            ));
-        }
-
-        // Hive and Databricks; PostgreSQL answers a syntax error at
-        // OVERWRITE, and carrying the flag would emit it into SQLite too.
-        if self.overwrite {
-            return Err(crate::errors::Error::forward_refusal(
-                "INSERT OVERWRITE is Hive and Databricks SQL, and neither PostgreSQL nor SQLite \
-                 parses it. Truncate the table and insert, or stage into a new table and swap.",
-            ));
-        }
-
-        // MySQL and Hive spelling; PostgreSQL answers a syntax error at the
-        // keyword, so refusing here beats emitting SQL neither engine runs.
-        if self.has_table_keyword {
-            return Err(crate::errors::Error::forward_refusal(
-                "INSERT INTO TABLE is MySQL and Hive SQL; PostgreSQL and SQLite both write \
-                 INSERT INTO <table> without the keyword.",
-            ));
-        }
+        refuse_foreign_spellings(self)?;
 
         // A write to an automatically updatable view is PostgreSQL's write to
         // the relation the view reads.
@@ -153,6 +165,7 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
         let mut prepared = self.clone();
         name_implied_columns(&mut prepared, schema, options)?;
         drop_generated_defaults(&mut prepared, schema)?;
+        draw_owner_defaults(&mut prepared, schema, options)?;
         substitute_default_values(&mut prepared, schema, options, emit)?;
         assign_insert_values(&mut prepared, schema, options)?;
 
@@ -166,8 +179,8 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             }
             TableObject::TableFunction(_) | TableObject::TableQuery(_) => None,
         };
-        let writing = written.as_deref().map(|table| options.with_inserting_into(table));
-        let source_options = writing.as_ref().unwrap_or(options);
+        let writing = options.with_inserting_into(written.as_slice());
+        let source_options = &writing;
         let source = prepared
             .source
             .as_ref()
@@ -175,7 +188,11 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             .transpose()?
             .map(Box::new);
         let mut insert = Insert { source, ..prepared };
-        let mut target = rewrite_rls_view_insert(&mut insert, schema, options, emit)?;
+        let (mut target, refused) =
+            rewrite_rls_view_insert(self, &mut insert, schema, options, emit)?;
+        if let (Some(items), Some(table)) = (&self.returning, target.optional()) {
+            refuse_returned_supplied_key(items, (self, &insert), table, schema, options)?;
+        }
         let returning_target = match (&insert.table, &insert.table_alias) {
             (TableObject::TableName(name), Some(alias)) => Some((&alias.alias, name)),
             _ => None,
@@ -202,6 +219,9 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             options.schema_is_complete(),
             "INSERT",
         )?;
+        if let Some(table) = target.optional() {
+            return_assigned_values(self, &mut insert, table, schema, options, emit)?;
+        }
 
         let rewrites = target.optional().map_or_else(ColumnRewrites::default, |table| {
             ColumnRewrites::of_table(table, schema, options)
@@ -224,6 +244,7 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
         if matches!(insert.on, Some(sqlparser::ast::OnInsert::OnConflict(_))) {
             disambiguate_upsert_source(&mut insert);
         }
+        refuse_roles(&mut insert, &refused, options)?;
 
         // SQLite has no schemas, and a qualified name on a write inside a
         // trigger body is a parse error at CREATE TRIGGER, so the emitted
@@ -240,7 +261,8 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
 }
 
 /// Lists the columns an `INSERT` without a column list fills when its rows
-/// hold fewer values than the table has columns. PostgreSQL fills the first
+/// hold fewer values than the table has columns, on the server or with the
+/// markers ([`markers`]) of its backing table. PostgreSQL fills the first
 /// ones in declared order and gives the rest their defaults, where SQLite
 /// refuses the statement. Both widths are read in the schema the statement was
 /// written against. A source whose width rests on a wildcard over a relation
@@ -272,7 +294,11 @@ fn name_implied_columns<DB: sql_traits::traits::DatabaseLike>(
             }
         }
     };
-    if width < table.columns(written)?.count() {
+    let marked = match ResolvedInsertTarget::new(&insert.table, schema).optional() {
+        Some(table) => !markers(table, schema, options)?.is_empty(),
+        None => false,
+    };
+    if marked || width < table.columns(written)?.count() {
         insert.columns = table
             .columns(written)?
             .take(width)
@@ -514,7 +540,8 @@ fn disambiguate_upsert_source(insert: &mut Insert) {
 }
 
 /// Resolves a conflict target to the form SQLite spells it, routing the
-/// named form and the predicate form to their own lookups.
+/// named form and the predicate form to their own lookups. The target ends in
+/// its key's [`Marker`] when the key has one.
 fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
     conflict_target: Option<&sqlparser::ast::ConflictTarget>,
     table: &TableObject,
@@ -522,15 +549,26 @@ fn resolve_conflict_target<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<sqlparser::ast::ConflictTarget>, crate::errors::Error> {
-    match conflict_target {
+    let mut resolved = match conflict_target {
         Some(sqlparser::ast::ConflictTarget::OnConstraint(constraint)) => {
-            resolve_on_constraint(constraint, table, target, schema)
+            resolve_on_constraint(constraint, table, target, schema)?
         }
         Some(sqlparser::ast::ConflictTarget::Columns { columns, predicate: Some(predicate) }) => {
-            resolve_arbiter_predicate(columns, predicate, table, target, schema, options)
+            resolve_arbiter_predicate(columns, predicate, table, target, schema, options)?
         }
-        other => Ok(other.cloned()),
+        other => other.cloned(),
+    };
+    if let Some(sqlparser::ast::ConflictTarget::Columns { columns, predicate }) = &mut resolved
+        && let Some(table) = target.optional()
+    {
+        let withheld = Withheld::of_table(table, schema, options)?;
+        if !withheld.is_empty() {
+            let keys: Vec<Expr> = columns.iter().cloned().map(Expr::Identifier).collect();
+            let end = Marker::of_key(keys.iter(), predicate.as_ref(), false, &withheld, options);
+            columns.extend(end.map(|end| end.ident()));
+        }
     }
+    Ok(resolved)
 }
 
 /// Resolves `ON CONFLICT ON CONSTRAINT <name>` to the column list SQLite
@@ -867,6 +905,96 @@ fn reject_generated_always_source(
     )))
 }
 
+/// Writes into `insert`, of a body running as another role than the acting
+/// ones, each default it leaves to the table that its owner reads differently.
+/// PostgreSQL evaluates a default as the role inserting the row, and the
+/// table's own `DEFAULT` reads the acting role.
+///
+/// # Errors
+///
+/// Propagates a failed lookup, and refuses a source of unknown shape.
+fn draw_owner_defaults<DB: sql_traits::traits::DatabaseLike>(
+    insert: &mut Insert,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    if options.running_as().is_none() || (insert.source.is_some() && insert.columns.is_empty()) {
+        return Ok(());
+    }
+    let Some(table) = ResolvedInsertTarget::new(&insert.table, schema).optional() else {
+        return Ok(());
+    };
+    let rewrites = ColumnRewrites::of_table(table, schema, options);
+    let declaring = options.declaring();
+    let listed = insert.columns.len();
+    let mut defaults = Vec::new();
+    for column in table.columns(schema)? {
+        let name = column.column_name();
+        if column.is_serial(schema)
+            || insert.columns[..listed]
+                .iter()
+                .filter_map(last_ident)
+                .any(|written| written.value.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let Some(default) = super::column::bare_default(column, schema, options)? else { continue };
+        if matches!(default, Expr::Value(_)) {
+            continue;
+        }
+        let default = sqlparser_expr_eval::minimal_parentheses(default);
+        let read = |options: &crate::options::TranslationContext<'_, DB>| {
+            maintained_value(&rewrites, name, &default, schema, options, &mut |_| {})
+        };
+        if matches!((read(options), read(&declaring)), (Ok(owned), Ok(acting)) if owned == acting) {
+            continue;
+        }
+        insert.columns.push(ObjectName::from(vec![declared_column_ident(column)]));
+        defaults.push(default);
+    }
+    if defaults.is_empty() {
+        return Ok(());
+    }
+    if let Some(source) = insert.source.as_deref_mut() {
+        return extend_rows(&mut source.body, &defaults);
+    }
+    insert.source = Some(Box::new(crate::impls::ast_builder::values(vec![defaults])));
+    Ok(())
+}
+
+/// Ends each row `body` answers with `values`.
+///
+/// # Errors
+///
+/// Refuses a body that is neither rows, a `SELECT` nor made of them.
+#[cfg_attr(feature = "std", recursive::recursive)]
+fn extend_rows(body: &mut SetExpr, values: &[Expr]) -> Result<(), crate::errors::Error> {
+    match body {
+        SetExpr::Values(rows) => {
+            for row in &mut rows.rows {
+                row.content.extend_from_slice(values);
+            }
+            Ok(())
+        }
+        SetExpr::Select(select) => {
+            select.projection.extend(values.iter().cloned().map(SelectItem::UnnamedExpr));
+            Ok(())
+        }
+        SetExpr::Query(query) => extend_rows(&mut query.body, values),
+        SetExpr::SetOperation { left, right, .. } => {
+            extend_rows(left, values)?;
+            extend_rows(right, values)
+        }
+        _ => {
+            Err(crate::errors::Error::forward_refusal(format!(
+                "A SECURITY DEFINER body inserts the rows of {body} and leaves out a column whose \
+                 default reads the role, which PostgreSQL evaluates as the function's owner. \
+                 Insert them with a SELECT."
+            )))
+        }
+    }
+}
+
 /// Replaces every `DEFAULT` in a `VALUES` row with the column's declared
 /// default, since SQLite accepts the keyword only in `INSERT INTO t DEFAULT
 /// VALUES` and rejects it inside a row with `near "DEFAULT": syntax error`.
@@ -1180,13 +1308,16 @@ pub(crate) fn for_each_insert_position<Column>(
 /// with `RETURNING` or `ON CONFLICT`, to the backing table, or a targetless
 /// `ON CONFLICT DO NOTHING` to the view skipping conflicts, under strict
 /// validation, whose backing guards keep the policies, and refuses it
-/// otherwise.
+/// otherwise. Returns the refusals the insert sent to the backing table has to
+/// make for some of the roles the translation serves. `source` is the insert
+/// as written.
 fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
+    source: &Insert,
     insert: &mut Insert,
     schema: &'schema DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<ResolvedInsertTarget<'schema, DB>, crate::errors::Error> {
+) -> Result<(ResolvedInsertTarget<'schema, DB>, Refusals), crate::errors::Error> {
     let target = ResolvedInsertTarget::new(&insert.table, schema);
     // INSERT OR IGNORE / OR REPLACE use insert.or, not insert.on; they are
     // accepted by SQLite on a view and must not be redirected here.
@@ -1194,31 +1325,30 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
     let returning = insert.returning.clone();
 
     if returning.is_none() && !has_on_conflict {
-        return Ok(target);
+        return Ok((target, Vec::new()));
     }
 
-    let TableObject::TableName(table_name) = insert.table.clone() else { return Ok(target) };
-    let table_name = &table_name;
-    let Some(table) = target.optional() else {
-        return Ok(target);
+    let (TableObject::TableName(table_name), Some(table)) =
+        (&insert.table.clone(), target.optional())
+    else {
+        return Ok((target, Vec::new()));
     };
-    let Some(last) = last_ident(table_name) else { return Ok(target) };
-    let Ok(true) = rls::table_has_backing(&last.value, schema, options) else {
-        return Ok(target);
-    };
+    let Some(last) = last_ident(table_name) else { return Ok((target, Vec::new())) };
     // A definer body writes the backing table of a table exempting its owner,
     // and SQLite takes `RETURNING` and `ON CONFLICT` there.
-    if options.running_as().is_some_and(|owner| {
+    let past_the_view = options.running_as().is_some_and(|owner| {
         owner.declared().is_none_or(|role| super::definer::exempts(table, role, schema))
-    }) {
-        return Ok(target);
+    });
+    if past_the_view || !matches!(rls::table_has_backing(&last.value, schema, options), Ok(true)) {
+        return Ok((target, Vec::new()));
     }
 
     if !options.is_strict_rls_validation() {
         // RETURNING: refuse when a database-filled column would come back NULL
         // from the view row.
         if let Some(items) = &returning
-            && let Some(column) = database_filled_column(items, table, schema, options, emit)?
+            && let Some(column) =
+                database_filled_column(items, (source, insert), table, schema, options, emit)?
         {
             return Err(crate::errors::Error::forward_refusal(format!(
                 "RETURNING reads {column} back from a view over {}, and a view row holds only what \
@@ -1238,7 +1368,7 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
                 last.value
             )));
         }
-        return Ok(target);
+        return Ok((target, Vec::new()));
     }
 
     // PostgreSQL holds no SELECT policy to a targetless DO NOTHING, which the
@@ -1253,64 +1383,126 @@ fn rewrite_rls_view_insert<'schema, DB: sql_traits::traits::DatabaseLike>(
         insert.table = TableObject::TableName(ObjectName::from(vec![quoted_ident(
             &rls::conflict_skipping_view(table.table_name()),
         )]));
-        return Ok(target);
+        return Ok((target, Vec::new()));
     }
 
     // The backing guards keep the policies, and the view's grant checks run
     // here.
     let backing = backing_table_name(table_name, options);
-    gate_backing_redirect(insert, table, schema, options)?;
+    let mut refused = gate_backing_redirect(insert, table, schema, options)?;
+    if options.get_runtime_role_function().is_some() {
+        refused.extend(unread_columns(source, table, schema, options)?);
+    }
     insert.table = TableObject::TableName(backing);
-    Ok(target)
+    Ok((target, refused))
+}
+
+/// The refusal of the roles that may not read a column of `table` that
+/// `insert` reads, which the authorizer meets on the view alone.
+///
+/// # Errors
+///
+/// Refuses an insert no role may run, with PostgreSQL's message, and
+/// propagates a lookup failure.
+fn unread_columns<DB: sql_traits::traits::DatabaseLike>(
+    insert: &Insert,
+    table: &ParserTable<DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<(RoleSet, String)>, crate::errors::Error> {
+    let grants = RoleTable::acting(table, schema, options)?;
+    let refused = columns_read(insert, table, schema)?
+        .iter()
+        .map(|column| grants.select_refused_on(column))
+        .reduce(|refused, column| refused.union(&column));
+    let Some(refused) = refused.filter(|refused| !refused.is_none()) else { return Ok(None) };
+    let message = permission_denied(table.table_name());
+    if refused.is_every() {
+        return Err(crate::errors::Error::forward_refusal(message));
+    }
+    Ok(Some((refused, message)))
+}
+
+/// Has `insert`, a translated one, fail for the roles `refused` names, before
+/// its source gives a row.
+///
+/// # Errors
+///
+/// Refuses an insert of `DEFAULT VALUES`, whose source takes no `LIMIT`.
+fn refuse_roles(
+    insert: &mut Insert,
+    refused: &Refusals,
+    options: &crate::options::Pg2SqliteOptions,
+) -> Result<(), crate::errors::Error> {
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let Some(source) = insert.source.as_deref_mut() else {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "INSERT INTO {} DEFAULT VALUES goes straight to the backing table under strict \
+             validation, and the acting roles hold different privileges there, which SQLite \
+             cannot check in a statement without a source. Name the columns and write DEFAULT \
+             for each.",
+            insert.table
+        )));
+    };
+    if matches!(*source.body, SetExpr::Values(_)) {
+        let rows = core::mem::replace(source, crate::impls::ast_builder::values(Vec::new()));
+        *source.body = crate::impls::shared_helpers::select_over(Box::new(rows));
+    }
+    source.limit_clause = refusing_limit(refused, source.limit_clause.take(), options);
+    Ok(())
 }
 
 /// Holds an insert redirected past the view to what the view allows, the
-/// columns it shows written as the acting role may insert and upsert them,
+/// table's columns written as the acting role may insert and upsert them,
 /// with a `RETURNING *` narrowed to them.
 ///
 /// # Errors
 ///
-/// Refuses a column the view does not show, with SQLite's message, and a
-/// column or command the role holds no privilege for, with PostgreSQL's.
+/// Refuses a column the table does not declare, with SQLite's message, and a
+/// column or command no role holds the privilege for, with PostgreSQL's. The
+/// refusals holding for some roles alone are returned.
 fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
     insert: &mut Insert,
     table: &ParserTable<DB>,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<(), crate::errors::Error> {
+) -> Result<Refusals, crate::errors::Error> {
     let grants = RoleTable::acting(table, schema, options)?;
     let table_name = table.table_name();
     let denied = || crate::errors::Error::forward_refusal(permission_denied(table_name));
-    let hidden = |column: &str| {
+    let undeclared = |column: &str| {
         crate::errors::Error::forward_refusal(format!(
             "table {table_name} has no column named {column}"
         ))
     };
-    if !grants.inserts_any() {
+    let mut refused = grants.insert_refused();
+    if refused.is_every() {
         return Err(denied());
     }
-    let readable: Vec<String> = grants.readable().map(str::to_owned).collect();
-    let narrowed = readable.len() < table.columns(schema)?.count();
-    let shown = |names: &[String]| -> Vec<SelectItem> {
+    let declared: Vec<String> = grants.column_names().map(str::to_owned).collect();
+    let narrowed = !markers(table, schema, options)?.is_empty();
+    let items_of = |names: &[String]| -> Vec<SelectItem> {
         names
             .iter()
             .map(|name| SelectItem::UnnamedExpr(Expr::Identifier(quoted_ident(name))))
             .collect()
     };
 
-    // The view lists only the readable columns, so a bare insert fills them in
-    // order, as many as its rows hold.
+    // A bare insert fills the columns in order, as many as its rows hold.
     let targets: Vec<String> = if insert.columns.is_empty() {
         let width = insert.source.as_deref().map_or(Some(0), |source| row_width(&source.body));
-        readable.iter().take(width.unwrap_or(readable.len())).cloned().collect()
+        declared.iter().take(width.unwrap_or(declared.len())).cloned().collect()
     } else {
         insert.columns.iter().map(last_ident_value_or_display).collect()
     };
     for name in &targets {
-        if !grants.reads(name) {
-            return Err(hidden(name));
+        if !grants.declares(name) {
+            return Err(undeclared(name));
         }
-        if !grants.inserts(name) {
+        refused = refused.union(&grants.insert_refused_on(name));
+        if refused.is_every() {
             return Err(denied());
         }
     }
@@ -1329,30 +1521,34 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
             };
             for target in targets {
                 let name = last_ident_value_or_display(target);
-                if !grants.reads(&name) {
-                    return Err(hidden(&name));
+                if !grants.declares(&name) {
+                    return Err(undeclared(&name));
                 }
-                if !grants.updates(&name) {
+                refused = refused.union(&grants.update_refused_on(&name));
+                if refused.is_every() {
                     return Err(denied());
                 }
             }
         }
     }
 
-    refuse_undrawn_defaults(insert, &targets, &grants)?;
+    let mut refusals = undrawn_defaults(insert, &targets, &grants)?;
+    if !refused.is_none() {
+        refusals.insert(0, (refused, permission_denied(table_name)));
+    }
 
     if let Some(items) = &mut insert.returning {
         let mut narrowed_items = Vec::with_capacity(items.len());
         for item in items.drain(..) {
             match &item {
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if narrowed => {
-                    narrowed_items.extend(shown(&readable));
+                    narrowed_items.extend(items_of(&declared));
                 }
                 SelectItem::UnnamedExpr(expr)
                 | SelectItem::ExprWithAlias { expr, .. }
                 | SelectItem::ExprWithAliases { expr, .. } => {
                     if let ColumnReferences::Complete(columns) = extract_columns_from_expr(expr)
-                        && let Some(column) = columns.iter().find(|column| !grants.reads(column))
+                        && let Some(column) = columns.iter().find(|column| !grants.declares(column))
                     {
                         return Err(crate::errors::Error::forward_refusal(format!(
                             "no such column: {column}"
@@ -1367,26 +1563,28 @@ fn gate_backing_redirect<DB: sql_traits::traits::DatabaseLike>(
         }
         *items = narrowed_items;
     }
-    Ok(())
+    Ok(refusals)
 }
 
 /// Refuses an insert drawing a default from a sequence the acting role may
-/// not advance, by leaving its column out of `targets` or writing `DEFAULT` or
+/// not advance, or returns that refusal for the roles it holds for. It draws
+/// one by leaving its column out of `targets` or writing `DEFAULT` or
 /// `NULL` into it, which the rowid alias the key becomes fills in alike.
 ///
 /// PostgreSQL draws a default as it builds each row, past every privilege
 /// check. An `INSERT ... SELECT` leaving the column out is refused whatever it
 /// selects, where PostgreSQL draws nothing for a query returning no row.
-fn refuse_undrawn_defaults(
+fn undrawn_defaults(
     insert: &Insert,
     targets: &[String],
     grants: &RoleTable,
-) -> Result<(), crate::errors::Error> {
+) -> Result<Refusals, crate::errors::Error> {
+    let mut refusals = Vec::new();
     let values = match insert.source.as_deref().map(|source| source.body.as_ref()) {
         Some(SetExpr::Values(values)) => Some(values),
         _ => None,
     };
-    for (column, sequence) in grants.undrawn_defaults() {
+    for (column, sequence, refused) in grants.undrawn_defaults() {
         let written = targets
             .iter()
             .position(|name| name.eq_ignore_ascii_case(column))
@@ -1398,13 +1596,16 @@ fn refuse_undrawn_defaults(
                         .any(|row| row.content.get(index).is_some_and(is_drawn_value))
                 })
             });
-        if !written {
-            return Err(crate::errors::Error::forward_refusal(sequence_permission_denied(
-                sequence,
-            )));
+        if written {
+            continue;
         }
+        let message = sequence_permission_denied(sequence);
+        if refused.is_every() {
+            return Err(crate::errors::Error::forward_refusal(message));
+        }
+        refusals.push((refused.clone(), message));
     }
-    Ok(())
+    Ok(refusals)
 }
 
 /// Whether `value` leaves a rowid alias to fill itself in, the `DEFAULT`
@@ -1451,20 +1652,168 @@ pub(crate) fn backing_table_name<DB: sql_traits::traits::DatabaseLike>(
     sqlparser::ast::ObjectName(parts)
 }
 
+/// Whether `written`, an insert as written, gives `column` a value in every
+/// row. `named` is the same insert with the columns an omitted list fills
+/// named. A `NULL` literal counts as none, since the view's trigger puts the
+/// column's default in its place.
+///
+/// # Errors
+///
+/// Propagates a schema lookup failure.
+fn writes_every_row<DB: sql_traits::traits::DatabaseLike>(
+    (written, named): (&Insert, &Insert),
+    column: &str,
+    table: &ParserTable<DB>,
+    schema: &DB,
+) -> Result<bool, crate::errors::Error> {
+    let position = |insert: &Insert| -> Result<Option<usize>, crate::errors::Error> {
+        Ok(insert_column_names(insert, table, schema)?
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(column)))
+    };
+    let Some(source) = written.source.as_deref() else { return Ok(false) };
+    let SetExpr::Values(values) = source.body.as_ref() else {
+        return Ok(position(named)?.is_some());
+    };
+    Ok(position(written)?.is_some_and(|index| {
+        values
+            .rows
+            .iter()
+            .all(|row| row.content.get(index).is_some_and(|value| !is_drawn_value(value)))
+    }))
+}
+
 /// The first returned column whose value the database supplies rather than the
-/// caller: a declared default, a generated column, or the integer primary key
-/// SQLite assigns. Those are exactly the columns a view cannot answer for.
+/// caller: a generated column, or one with a declared default or the integer
+/// primary key SQLite assigns, unless the insert writes it in every row
+/// ([`writes_every_row`]). Those are exactly the columns a view cannot answer
+/// for.
 ///
 /// # Errors
 ///
 /// Propagates a schema lookup failure.
 fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
     returning: &[SelectItem],
+    inserts: (&Insert, &Insert),
     table: &<DB as sql_traits::traits::DatabaseLike>::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<String>, crate::errors::Error> {
+    for name in returned_columns(returning, table, schema)? {
+        let Some(column) = table.column(&name, schema, COLUMN_LOOKUP_CASE)? else {
+            continue;
+        };
+        let filled = column.generation_expression().is_some()
+            || ((column.default_expression().is_some()
+                || is_generated_primary_key(table, &name, schema, options, emit)?)
+                && !writes_every_row(inserts, &name, table, schema)?);
+        if filled {
+            return Ok(Some(name));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Has `insert`, the translated insert of `source` into `table`, return each
+/// column a trigger assigns as the value it assigns.
+///
+/// # Errors
+///
+/// Fails as [`answer_insert`](super::returned_fills::answer_insert) does.
+fn return_assigned_values<DB: sql_traits::traits::DatabaseLike>(
+    source: &Insert,
+    insert: &mut Insert,
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<(), crate::errors::Error> {
+    let Some(items) = insert.returning.take() else { return Ok(()) };
+    let updates = matches!(&source.on, Some(sqlparser::ast::OnInsert::OnConflict(conflict))
+        if matches!(conflict.action, sqlparser::ast::OnConflictAction::DoUpdate(_)));
+    let mut left_out = |read: &[SelectItem]| {
+        Ok(returns_view_row(table, schema, options)?
+            && database_filled_column(read, (source, insert), table, schema, options, emit)?
+                .is_some())
+    };
+    let items = super::returned_fills::answer_insert(
+        items,
+        table,
+        updates,
+        &mut left_out,
+        schema,
+        options,
+    )?;
+    insert.returning = Some(items);
+    Ok(())
+}
+
+/// Whether an insert into `table` returns the row of a view, which holds only
+/// what the insert wrote.
+///
+/// # Errors
+///
+/// Fails as [`has_backing_table`](crate::impls::privileges::has_backing_table)
+/// does.
+fn returns_view_row<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<bool, crate::errors::Error> {
+    Ok(super::overlay::is_overlaid(table, options)
+        || !options.is_strict_rls_validation()
+            && options.running_as().is_none()
+            && crate::impls::privileges::has_backing_table(table, schema, options)?)
+}
+
+/// Refuses an insert returning a key a `BEFORE` trigger supplies, since SQLite
+/// answers `RETURNING` before the trigger's write of the row.
+///
+/// # Errors
+///
+/// Returns that refusal, and propagates a schema lookup failure.
+fn refuse_returned_supplied_key<DB: sql_traits::traits::DatabaseLike>(
+    returning: &[SelectItem],
+    inserts: (&Insert, &Insert),
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    let supplied = super::supplied_key::supplied_keys(table, schema, options)?;
+    if supplied.is_empty() {
+        return Ok(());
+    }
+    let returned = returned_columns(returning, table, schema)?;
+    for key in supplied {
+        if returned.iter().any(|name| name.eq_ignore_ascii_case(&key.column))
+            && !writes_every_row(inserts, &key.column, table, schema)?
+        {
+            return Err(crate::errors::Error::forward_refusal(format!(
+                "RETURNING reads {}, which a BEFORE trigger of {} supplies where the insert leaves \
+                 it out. The replica runs the trigger once the row is written, and SQLite answers \
+                 RETURNING before that. Write the key in the insert, or read the row back with a \
+                 query.",
+                key.column,
+                table.table_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The columns of `table` the items of `returning` read, by the names they are
+/// written under.
+///
+/// # Errors
+///
+/// Propagates a schema lookup failure.
+fn returned_columns<DB: sql_traits::traits::DatabaseLike>(
+    returning: &[SelectItem],
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+) -> Result<Vec<String>, crate::errors::Error> {
     let every_column = || -> Result<Vec<String>, crate::errors::Error> {
         Ok(table.columns(schema)?.map(|column| column.column_name().to_owned()).collect())
     };
@@ -1485,20 +1834,7 @@ fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
             }
         }
     }
-
-    for name in named {
-        let Some(column) = table.column(&name, schema, COLUMN_LOOKUP_CASE)? else {
-            continue;
-        };
-        let filled = column.default_expression().is_some()
-            || column.generation_expression().is_some()
-            || is_generated_primary_key(table, &name, schema, options, emit)?;
-        if filled {
-            return Ok(Some(name));
-        }
-    }
-
-    Ok(None)
+    Ok(named)
 }
 
 #[cfg(all(test, feature = "std"))]

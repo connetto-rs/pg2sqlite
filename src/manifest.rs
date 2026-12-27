@@ -49,7 +49,10 @@ pub enum WrapperKind {
     /// writes PostgreSQL refuses through the view. A table whose key draws
     /// from a sequence the role may not advance is `WITHOUT ROWID`, so the
     /// client's insert leaving the key out is refused rather than assigned
-    /// one.
+    /// one. Where another acting role computes the view on the replica, the
+    /// physical table carries the configured suffix, and a SQLite view with
+    /// `INSTEAD OF` triggers under the logical name reads and writes it for
+    /// the roles the entry's permissions name alone.
     ViewTable,
 }
 
@@ -105,6 +108,49 @@ pub struct TableManifestEntry {
     /// How each column is physically represented, one entry per column in
     /// declaration order.
     pub columns: Vec<ColumnManifestEntry>,
+    /// The columns of [`physical`](Self::physical) the source does not
+    /// declare, empty unless a
+    /// [runtime role
+    /// function](crate::options::Pg2SqliteOptions::with_runtime_role_function)
+    /// serves roles a unique key of the table does not bind alike. SQLite
+    /// fills them, so an embedder writes none of them and leaves them out of
+    /// what it compares or uploads.
+    pub markers: Vec<String>,
+    /// What each acting role the translation serves holds on the table, empty
+    /// when it names none.
+    pub permissions: Vec<RolePermissions>,
+}
+
+/// The privileges one acting role holds on a table or a view, as PostgreSQL's
+/// grants give them. Row-level security and the rules a view is written
+/// through may refuse more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolePermissions {
+    /// The acting role.
+    pub role: String,
+    /// The columns it may `SELECT`, in declaration order.
+    pub select: Vec<String>,
+    /// The columns it may `INSERT` into, in declaration order.
+    pub insert: Vec<String>,
+    /// The columns it may `UPDATE`, in declaration order.
+    pub update: Vec<String>,
+    /// Whether it holds `DELETE`.
+    pub delete: bool,
+    /// Whether it holds `TRUNCATE`.
+    pub truncate: bool,
+}
+
+/// One view the replica holds as a view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewManifestEntry {
+    /// The view name in the source (PostgreSQL) schema.
+    pub name: String,
+    /// Where the view lives.
+    pub placement: Placement,
+    /// What each acting role the translation serves holds on the view, empty
+    /// when it names none. A role whose rows a [`WrapperKind::ViewTable`]
+    /// table under the same logical name holds is listed there instead.
+    pub permissions: Vec<RolePermissions>,
 }
 
 /// How one column is physically represented.
@@ -171,8 +217,14 @@ pub enum VectorElement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationManifest {
     /// One entry per source table the acting role may read, then one per
-    /// view held as a table.
+    /// view held as a table. A
+    /// [runtime role
+    /// function](crate::options::Pg2SqliteOptions::with_runtime_role_function)
+    /// lists every source table, the ones no acting role may read staying
+    /// empty.
     pub tables: Vec<TableManifestEntry>,
+    /// One entry per source view the replica holds as a view.
+    pub views: Vec<ViewManifestEntry>,
     /// The tables the script leaves in the replica for its own bookkeeping,
     /// in the order the script creates them.
     pub helpers: Vec<HelperTable>,
@@ -211,12 +263,9 @@ pub enum HelperKind {
     ForwardingMarker,
     /// The per-row records a framed `AFTER UPDATE` trigger reads.
     TriggerRecords,
-    /// The firings one `DEFERRABLE INITIALLY DEFERRED` constraint trigger
-    /// queued, with the `OLD` and `NEW` values its body reads.
-    DeferredFirings,
-    /// The queue of deferred constraint trigger firings not yet checked,
-    /// which [`Script::before_commit`](crate::script::Script::before_commit)
-    /// drains.
+    /// The queue of deferred constraint trigger firings not yet checked, each
+    /// with the `OLD` and `NEW` values its body reads, which
+    /// [`Script::before_commit`](crate::script::Script::before_commit) drains.
     DeferredChecks,
     /// The always empty table a queued firing's deferred foreign key names,
     /// so a commit fails while a firing is still queued.
@@ -238,7 +287,7 @@ pub enum HelperKind {
     /// The keys one translated body statement writes, held until the foreign
     /// key checks that statement owns run.
     ReferencedKeyRecords,
-    /// The writes the acting role may not run, which the runtime's
+    /// The writes and reads each acting role may not run, which the runtime's
     /// authorizer refuses.
     StatementRefusals,
     /// The row-security audit table named with
@@ -366,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn non_selectable_table_is_omitted_from_manifest() {
+    fn a_table_no_role_reads_is_listed_without_a_readable_column() {
         let sql = r#"
             CREATE ROLE app_user;
             CREATE TABLE hidden (id INTEGER PRIMARY KEY);
@@ -376,10 +425,11 @@ mod tests {
         let options = crate::options::acting_as("app_user");
         let manifest = manifest(sql, &options);
 
-        assert_eq!(
-            manifest.iter().map(|e| e.logical.as_str()).collect::<Vec<_>>(),
-            vec!["visible"]
-        );
+        let readable: Vec<_> = manifest
+            .iter()
+            .map(|entry| (entry.logical.as_str(), entry.permissions[0].select.as_slice()))
+            .collect();
+        assert_eq!(readable, [("hidden", &[][..]), ("visible", &["id".to_owned()][..])]);
     }
 
     #[test]

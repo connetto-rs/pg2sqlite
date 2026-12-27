@@ -12,6 +12,7 @@ use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{caller, deployment},
 };
@@ -168,6 +169,87 @@ fn monitor_mode_refuses_returning_the_assigned_key() {
     );
 }
 
+const TAG_SCHEMA: &str = "\
+CREATE TABLE tags (
+    id INT PRIMARY KEY,
+    label TEXT DEFAULT 'none',
+    twice INT GENERATED ALWAYS AS (id * 2) STORED
+);
+ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+CREATE POLICY every ON tags USING (true);
+";
+
+/// A view row holds each value the insert writes, so `RETURNING` answers the
+/// key and a defaulted column from it, as PostgreSQL does.
+#[test]
+fn monitor_mode_returns_the_columns_the_insert_writes() {
+    let opts = monitor_opts();
+    for (insert, expected) in [
+        ("INSERT INTO tags (id, label) VALUES (1, 'a') RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags (label, id) VALUES ('a', 1) RETURNING id, label", vec![(1, "a")]),
+        (
+            "INSERT INTO tags (id, label) VALUES (1, 'a'), (2, 'b') RETURNING id, label",
+            vec![(1, "a"), (2, "b")],
+        ),
+        ("INSERT INTO tags VALUES (1, 'a') RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags VALUES (1, 'a', DEFAULT) RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags (id, label) SELECT 1, 'a' RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags SELECT 1, 'a' RETURNING id, label", vec![(1, "a")]),
+        ("INSERT INTO tags (id, label) VALUES (1, DEFAULT) RETURNING id, 'x'", vec![(1, "x")]),
+    ] {
+        let mut connection = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
+        connection.batch_execute(&translate(TAG_SCHEMA, &opts)).expect("apply schema");
+        let sql = translate_query_tail(insert, TAG_SCHEMA, &opts);
+        let returned: Vec<(i64, String)> =
+            crate::helpers::raw_query::query(&mut connection, sql.trim_end_matches(';'), [])
+                .unwrap_or_else(|error| panic!("{insert}: {error}"))
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+        let expected: Vec<(i64, String)> =
+            expected.into_iter().map(|(id, label)| (id, label.to_owned())).collect();
+        assert_eq!(returned, expected, "{insert}");
+        let stored: Vec<i64> = crate::helpers::raw_query::query(
+            &mut connection,
+            "SELECT id FROM tags ORDER BY id",
+            [],
+        )
+        .expect("read the stored rows")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+        let ids: Vec<i64> = expected.iter().map(|(id, _)| *id).collect();
+        assert_eq!(stored, ids, "{insert}");
+    }
+}
+
+/// The view fills in no column the insert leaves to the database in some row,
+/// and a `NULL` reaching it takes the column's default.
+#[test]
+fn monitor_mode_refuses_returning_a_column_the_database_fills() {
+    for (insert, column) in [
+        ("INSERT INTO tags (label) VALUES ('a') RETURNING id", "id"),
+        ("INSERT INTO tags (label) SELECT 'a' RETURNING id", "id"),
+        ("INSERT INTO tags (id, label) VALUES (NULL, 'a') RETURNING id", "id"),
+        ("INSERT INTO tags (id) VALUES (1) RETURNING id, label", "label"),
+        ("INSERT INTO tags VALUES (1) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, DEFAULT) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, 'a'), (2, DEFAULT) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, NULL) RETURNING label", "label"),
+        ("INSERT INTO tags (id, label) VALUES (1, 'a') RETURNING *", "twice"),
+        ("INSERT INTO tags VALUES (1, 'a', DEFAULT) RETURNING twice", "twice"),
+        ("INSERT INTO tags DEFAULT VALUES RETURNING label", "label"),
+    ] {
+        let error = Pg2Sqlite::default()
+            .sql(&format!("{TAG_SCHEMA}{insert}"))
+            .expect("parse")
+            .translate(&monitor_opts())
+            .expect_err(insert)
+            .to_string();
+        assert!(error.contains(&format!("RETURNING reads {column} back")), "{insert}: {error}");
+    }
+}
+
 // --- M1: strict-mode backing-table INSERT guard mis-combines policies --------
 
 mod m1_tests {
@@ -265,7 +347,7 @@ fn grant_opts() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_strict_rls_validation()
         .with_deployment(deployment(["app_user"], []))
-        .with_acting_role("app_user")
+        .acting_as("app_user")
 }
 
 fn translate_grant_query(pg_query: &str) -> Result<String, pg2sqlite::errors::Error> {
@@ -284,12 +366,11 @@ fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
     let mut conn = diesel::sqlite::SqliteConnection::establish(":memory:").unwrap();
     conn.batch_execute(&translate_parserdb(GRANT_SCHEMA, &grant_opts())).expect("apply schema");
 
-    let star = translate_grant_query("INSERT INTO items (id, owner) VALUES (1, 'a') RETURNING *")
-        .expect("an insert of insertable columns translates");
-    let row = crate::helpers::raw_query::query_row(&mut conn, &star, [])
+    let insert =
+        translate_grant_query("INSERT INTO items (id, owner) VALUES (1, 'a') RETURNING id, owner")
+            .expect("an insert of insertable columns translates");
+    let row = crate::helpers::raw_query::query_row(&mut conn, &insert, [])
         .expect("the redirected insert runs");
-    let names: Vec<String> = row.column_names().map(str::to_owned).collect();
-    assert_eq!(names, ["id", "owner", "title"], "RETURNING * names the readable columns");
     let row: (i64, String) = (row.get(0), row.get(1));
     assert_eq!(row, (1, "a".to_owned()));
 
@@ -298,9 +379,14 @@ fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
         let row = crate::helpers::raw_query::query_row(&mut conn, &sql, []).expect(query);
         row.column_names().map(str::to_owned).collect()
     };
+    assert_eq!(returned("INSERT INTO items (id, note) VALUES (2, 'n') RETURNING id"), ["id"]);
     assert_eq!(
-        returned("INSERT INTO items VALUES (2, 'b') RETURNING items.*"),
-        ["id", "owner", "title"]
+        returned(
+            "INSERT INTO items (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET note = 'x' \
+             RETURNING id"
+        ),
+        ["id"],
+        "a column the role cannot read is still written"
     );
     assert_eq!(
         returned("INSERT INTO notes (id, body) VALUES (1, 'b') RETURNING *"),
@@ -314,8 +400,12 @@ fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
             .contains("permission denied for table items")
     );
     assert!(
-        refusal("INSERT INTO items (id, note) VALUES (2, 'n') RETURNING id")
-            .contains("may insert into column note of items but not read it")
+        refusal("INSERT INTO items (id, owner) VALUES (3, 'c') RETURNING *")
+            .contains("permission denied for table items")
+    );
+    assert!(
+        refusal("INSERT INTO items VALUES (3, 'c') RETURNING items.*")
+            .contains("permission denied for table items")
     );
     assert!(
         refusal("INSERT INTO items (id) VALUES (2) RETURNING note")
@@ -328,7 +418,7 @@ fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
     assert!(
         refusal("INSERT INTO items VALUES (3, 'c', 't') RETURNING id")
             .contains("permission denied for table items"),
-        "a bare insert fills the readable columns in order"
+        "a bare insert fills the columns in order"
     );
     assert!(
         refusal(
@@ -336,13 +426,6 @@ fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
              ('x', 'y')"
         )
         .contains("permission denied for table items")
-    );
-    assert!(
-        refusal(
-            "INSERT INTO items (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET note = 'x' \
-                 RETURNING id"
-        )
-        .contains("may update column note of items but not read it")
     );
     assert!(
         refusal("INSERT INTO notes (id, flag) VALUES (2, 'f') RETURNING id")
@@ -356,7 +439,7 @@ fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
     assert!(
         refusal("INSERT INTO items SELECT 3, 'c', 't' RETURNING id")
             .contains("permission denied for table items"),
-        "an insert from a query fills as many readable columns as it selects"
+        "an insert from a query fills as many columns as it selects"
     );
     assert_eq!(returned("INSERT INTO items SELECT 4, 'd' RETURNING id"), ["id"]);
     assert_eq!(returned("INSERT INTO notes DEFAULT VALUES RETURNING id"), ["id"]);
@@ -368,6 +451,6 @@ fn insert_returning_through_a_grant_view_keeps_to_the_grants() {
     assert!(
         refusal("INSERT INTO items SELECT * FROM notes RETURNING id")
             .contains("permission denied for table items"),
-        "a wildcard query fills every readable column"
+        "a wildcard query fills as many columns as it reads"
     );
 }

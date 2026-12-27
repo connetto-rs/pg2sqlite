@@ -4,7 +4,7 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 fn translated(schema: &str, body: &str, options: &Pg2SqliteOptions) -> Vec<String> {
     let source = format!(
@@ -181,7 +181,7 @@ fn a_key_into_a_withheld_column_has_no_body_check() {
         .with_deployment(crate::helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("key_write_exempt")
-        .with_acting_role("app");
+        .acting_as("app");
     let statements = translated(
         "CREATE ROLE app;
          CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE);
@@ -343,6 +343,36 @@ fn a_key_added_later_re_emits_no_trigger_on_an_unrelated_table() {
          INSERT INTO q VALUES (5, 2)",
     );
     assert_eq!(refusal(&mut connection), pg::FOREIGN_KEY_VIOLATION);
+}
+
+/// Dropping the only trigger writing a key's tables ends the records of that
+/// key and keeps the checks of the keys another trigger writes.
+#[test]
+fn a_dropped_trigger_leaves_the_checks_of_the_keys_others_write() {
+    let writer = "CREATE TABLE s (id INT PRIMARY KEY);
+         CREATE TABLE r (id INT PRIMARY KEY, parent INT REFERENCES s(id));
+         CREATE FUNCTION write_r() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO r VALUES (NEW.id, NEW.id); RETURN NEW; END $$;
+         CREATE TRIGGER write_r AFTER INSERT ON s FOR EACH ROW EXECUTE FUNCTION write_r()";
+    let replica_after = |migration: &str| {
+        migrated_replica(
+            &schema("", false),
+            "DELETE FROM p WHERE id = NEW.id; DELETE FROM t;",
+            migration,
+        )
+    };
+    let records = |connection: &mut SqliteConnection| {
+        sqlite_master::table
+            .filter(sqlite_master::name.like("%_body_records"))
+            .count()
+            .get_result::<i64>(connection)
+            .expect("count the key records")
+    };
+    let mut written = replica_after(writer);
+    let mut dropped = replica_after(&format!("{writer}; DROP TRIGGER write_r ON s"));
+    assert_eq!((records(&mut written), records(&mut dropped)), (2, 1));
+    dropped.batch_execute("INSERT INTO s VALUES (7)").expect("no trigger writes r");
+    assert_eq!(refusal(&mut dropped), pg::FOREIGN_KEY_VIOLATION);
 }
 
 #[test]

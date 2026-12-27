@@ -49,7 +49,8 @@ pub mod prelude {
         initialization::{InitializationError, InitializationPlan},
         manifest::{
             ColumnManifestEntry, ColumnStorage, HelperKind, HelperTable, Placement,
-            TableManifestEntry, TranslationManifest, VectorElement, WrapperKind,
+            RolePermissions, TableManifestEntry, TranslationManifest, VectorElement,
+            ViewManifestEntry, WrapperKind,
         },
         options::{AttachedTables, Pg2SqliteOptions, TranslationContext},
         pg2sqlite::Pg2Sqlite,
@@ -58,8 +59,8 @@ pub mod prelude {
         sqlstate::{PostgresError, SqlState, postgres_error},
         traits::{
             ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, RegexFunctions,
-            ReverseTranslator, SessionVariableMapping, TimeZoneFunctions, Translator,
-            TranslatorWithContext, UuidRepresentation, UuidVersion,
+            ReverseTranslator, SessionVariableMapping, Translator, TranslatorWithContext,
+            UuidRepresentation, UuidVersion,
         },
         warnings::{TranslationReport, TranslationWarning, WarningSink},
     };

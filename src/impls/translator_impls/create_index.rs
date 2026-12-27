@@ -1,14 +1,14 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `CreateIndex` type.
 
-use sql_traits::traits::{ColumnLike, DatabaseLike, TableLike};
+use sql_traits::traits::{ColumnLike, DatabaseLike, IndexLike, TableIndexLike, TableLike};
 use sqlparser::{
     ast::{
-        BinaryOperator, CreateIndex, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArguments, Ident, InTarget, IndexColumn, IndexType, KeyOrIndexDisplay,
-        NullsDistinctOption, ObjectName, ObjectNamePart, OrderByExpr, OrderByOptions, Query,
-        SetExpr, SqliteTableOption, Statement, TableConstraint, TriggerEvent, TriggerPeriod,
-        UniqueConstraint, Value, VirtualTableModuleArgument,
+        BinaryOperator, CreateIndex, DataType, DropTrigger, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArguments, Ident, InTarget, IndexColumn, IndexType,
+        KeyOrIndexDisplay, NullsDistinctOption, ObjectName, ObjectNamePart, ObjectType,
+        OrderByExpr, OrderByOptions, Query, SetExpr, SqliteTableOption, Statement, TableConstraint,
+        TriggerEvent, TriggerPeriod, UniqueConstraint, Value, VirtualTableModuleArgument,
     },
     tokenizer::Span,
 };
@@ -21,34 +21,30 @@ use crate::{
         ast_builder,
         function_helpers::{plain_catalog_function_args, simple_function_expr, string_literal},
         object_name::{
-            append_suffix, fts_keys_table_name, fts_table_name, last_ident_value_or_display,
+            append_suffix, beside_index, fts_keys_table_name, fts_table_name, index_named,
+            last_ident_value_or_display, normalize_declared_relation_name_for_sqlite,
             normalize_schema_qualified_object_name_for_sqlite, postgres_catalog_function_name,
-            quoted_ident, resolve_translation_table, sqlite_unqualified_object_name,
-            sync_trigger_name, unqualify_own_columns,
+            quoted_ident, resolve_stored_table, resolve_translation_table,
+            sqlite_unqualified_object_name, stored_table_name, sync_trigger_name,
+            unqualify_own_columns,
         },
         privileges::names_table_with_backing,
         query_builder::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
+        session_variable::reject_runtime_role,
         shared_helpers::{ColumnReferences, extract_columns_from_expr},
         translator_impls::{
             data_type::is_string_type,
-            nulls_not_distinct::companion_index,
+            nulls_not_distinct::{companion_index, index_column},
             postgis,
             rls::{generated_key_column, generated_table_column, resolve_trigger_table_name},
+            text_search::{Configuration, literal_configuration},
+            unbound_rows::Marker,
         },
         type_kind::TypeKind,
     },
 };
-
-/// Represents the result of translating a GIN/GiST index - either an FTS5
-/// virtual table or an error if the index pattern isn't supported.
-pub(crate) enum FtsTranslation {
-    /// FTS5 virtual table for full-text search
-    Fts5 { table_name: ObjectName, columns: Vec<String> },
-    /// Index pattern not supported (e.g., JSONB, arrays, spatial data)
-    Unsupported(String),
-}
 
 fn plain_argument_expr(arg: &FunctionArg) -> Option<&Expr> {
     match arg {
@@ -65,11 +61,7 @@ fn tsvector_document(function: &Function) -> Option<&Expr> {
     match arguments.args.as_slice() {
         [document] => plain_argument_expr(document),
         [config, document]
-            if matches!(
-                plain_argument_expr(config),
-                Some(Expr::Value(value))
-                    if matches!(value.value, Value::SingleQuotedString(_))
-            ) =>
+            if plain_argument_expr(config).and_then(literal_configuration).is_some() =>
         {
             plain_argument_expr(document)
         }
@@ -112,12 +104,13 @@ fn is_reproducible_fts_document<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
-/// Returns the columns in a `to_tsvector` document that FTS5 can reproduce.
+/// Returns a `to_tsvector` call FTS5 can reproduce, with the columns in its
+/// document.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
-    expr: &Expr,
+fn analyze_fts_expression<'e, DB: sql_traits::traits::DatabaseLike>(
+    expr: &'e Expr,
     schema: &DB,
-) -> Option<Vec<String>> {
+) -> Option<(&'e Function, Vec<String>)> {
     match expr {
         Expr::Function(function) => {
             if postgres_catalog_function_name(&function.name)
@@ -130,7 +123,9 @@ fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 return None;
             }
             match extract_columns_from_expr(document) {
-                ColumnReferences::Complete(columns) if !columns.is_empty() => Some(columns),
+                ColumnReferences::Complete(columns) if !columns.is_empty() => {
+                    Some((function, columns))
+                }
                 ColumnReferences::Complete(_) | ColumnReferences::Unknown => None,
             }
         }
@@ -139,45 +134,117 @@ fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
-/// Analyze a GIN/GiST index and return how to translate it as FTS5.
-pub(crate) fn analyze_fts_index<DB: sql_traits::traits::DatabaseLike>(
-    create_index: &CreateIndex,
+/// The configuration of the FTS5 index standing for an index over `keys`, and
+/// the columns it holds, each once, in the order written.
+///
+/// # Errors
+///
+/// Returns why FTS5 cannot stand for the index.
+pub(crate) fn fts_index_columns<'k, DB: sql_traits::traits::DatabaseLike>(
+    method: Option<&IndexType>,
+    keys: impl IntoIterator<Item = &'k Expr>,
     schema: &DB,
-) -> FtsTranslation {
-    let table_name = create_index.table_name.clone();
-    let index_type = match create_index.using {
+) -> Result<(Configuration, Vec<String>), String> {
+    let index_type = match method {
         Some(IndexType::GIN) => "GIN",
         Some(IndexType::GiST) => "GiST",
         _ => "Index",
     };
-
-    // Collect all columns from to_tsvector expressions
-    let mut fts_columns: Vec<String> = Vec::new();
-
-    for index_col in &create_index.columns {
-        if let Some(cols) = analyze_fts_expression(&index_col.column.expr, schema) {
-            fts_columns.extend(cols);
-        } else {
-            // If any column is not a to_tsvector expression, we can't translate
-            return FtsTranslation::Unsupported(format!(
-                "{index_type} index on expression '{}' is not supported. Only to_tsvector() \
-                 expressions can be translated to FTS5. For spatial data, consider SpatiaLite.",
-                index_col.column.expr
+    let mut columns: Vec<String> = Vec::new();
+    let mut read_in = None;
+    for key in keys {
+        let Some((vector, document)) = analyze_fts_expression(key, schema) else {
+            return Err(format!(
+                "{index_type} index on expression '{key}' is not supported. Only to_tsvector() \
+                 expressions can be translated to FTS5. For spatial data, consider SpatiaLite."
+            ));
+        };
+        let configuration = Configuration::of(vector, schema)?;
+        if *read_in.get_or_insert(configuration) != configuration {
+            return Err(format!(
+                "{index_type} index on expression '{key}' reads its text in another \
+                 configuration than the key before it, and an FTS5 table has one tokenizer. \
+                 Give each configuration its own index."
             ));
         }
+        columns.extend(document);
     }
-
-    if fts_columns.is_empty() {
-        return FtsTranslation::Unsupported(format!(
-            "{index_type} index with to_tsvector() must reference at least one column"
-        ));
-    }
-
-    // Deduplicate columns while preserving order
+    let configuration = read_in.ok_or_else(|| format!("{index_type} index has no key."))?;
     let mut seen = alloc::collections::BTreeSet::new();
-    fts_columns.retain(|col| seen.insert(col.clone()));
+    columns.retain(|column| seen.insert(column.clone()));
+    Ok((configuration, columns))
+}
 
-    FtsTranslation::Fts5 { table_name, columns: fts_columns }
+/// The index of `schema` that `name` names, when an FTS5 table stands for it.
+pub(crate) fn full_text_index_named<'db, DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    schema: &'db DB,
+) -> Result<Option<&'db DB::Index>, Error> {
+    let Some(index) = index_named(name, schema) else { return Ok(None) };
+    let method = index.access_method();
+    if !matches!(method, Some(IndexType::GIN | IndexType::GiST)) {
+        return Ok(None);
+    }
+    let keys = index.keys(schema)?.map(|key| key.expression());
+    Ok(fts_index_columns(method, keys, schema).is_ok().then_some(index))
+}
+
+/// Drops of the triggers and tables standing for the full-text index `name`
+/// names in `schema`, which still holds it. `None` for any other index.
+/// `emitted` is the name SQLite would know the index itself by.
+pub(crate) fn full_text_index_drops<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    emitted: &ObjectName,
+    schema: &DB,
+) -> Result<Option<Vec<Statement>>, Error> {
+    let Some(index) = full_text_index_named(name, schema)? else { return Ok(None) };
+    let Some(index_name) = index.name() else { return Ok(None) };
+    let table = index.table(schema);
+    let beside_index = |object: &str| beside_index(object, emitted, table.is_temporary());
+    let fts_name = fts_table_name(index_name);
+    let triggers = [TriggerEvent::Insert, TriggerEvent::Delete, TriggerEvent::Update(Vec::new())]
+        .map(|event| {
+            Statement::DropTrigger(DropTrigger {
+                if_exists: false,
+                trigger_name: beside_index(&sync_trigger_name(&fts_name, &event)),
+                table_name: None,
+                option: None,
+            })
+        });
+    let keys_table = match FtsKey::of(table, schema, index_name)? {
+        FtsKey::Rowid(_) => None,
+        FtsKey::Mapped { keys_table, .. } => Some(keys_table),
+    };
+    let tables = core::iter::once(fts_name)
+        .chain(keys_table)
+        .map(|table| ast_builder::drop_object(ObjectType::Table, beside_index(&table), false));
+    Ok(Some(triggers.into_iter().chain(tables).collect()))
+}
+
+/// The database the FTS5 objects of the index `index_name` on `table` are named
+/// in by a statement written against `schema`, `None` where the bare name
+/// reaches them. An index of a temporary table may share the name of a
+/// permanent one.
+pub(crate) fn fts_database<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    index_name: &str,
+    schema: &DB,
+) -> Option<&'static str> {
+    if table.is_temporary() {
+        return Some("temp");
+    }
+    index_named(&plain_name(index_name), schema)
+        .is_some_and(|namesake| namesake.table(schema).is_temporary())
+        .then_some("main")
+}
+
+/// `name`, qualified with `database` where there is one.
+pub(crate) fn in_database(database: Option<&str>, name: &str) -> ObjectName {
+    let mut qualified = plain_name(name);
+    if let Some(database) = database {
+        qualified.0.insert(0, ObjectNamePart::Identifier(Ident::new(database)));
+    }
+    qualified
 }
 
 /// How the rows of the FTS5 index over a table are tied to the table's rows.
@@ -190,6 +257,8 @@ pub(crate) enum FtsKey<'db> {
     Mapped {
         /// The keys table.
         keys_table: String,
+        /// The database [`fts_database`] names for it.
+        database: Option<&'static str>,
         /// The primary key columns.
         columns: Vec<&'db str>,
     },
@@ -206,7 +275,7 @@ fn keys_column(column: &str) -> String {
 }
 
 impl<'db> FtsKey<'db> {
-    /// The key of `table`, whose FTS5 index is named after `base_name`.
+    /// The key of `table` for its full-text index `index_name`.
     ///
     /// # Errors
     ///
@@ -215,15 +284,16 @@ impl<'db> FtsKey<'db> {
     pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         table: &'db <DB as DatabaseLike>::Table,
         schema: &'db DB,
-        base_name: &str,
+        index_name: &str,
     ) -> Result<Self, Error> {
         let key: Vec<_> = table.primary_key_columns(schema)?.collect();
         match *key.as_slice() {
             [] => {
                 Err(Error::forward_refusal(format!(
-                    "A full-text index on '{base_name}' cannot be translated, because FTS5 ties \
-                     its rows to the table's through the primary key and '{base_name}' has none. \
-                     Declare a primary key."
+                    "A full-text index on '{table}' cannot be translated, because FTS5 ties its \
+                     rows to the table's through the primary key and '{table}' has none. Declare \
+                     a primary key.",
+                    table = table.table_name(),
                 )))
             }
             [column] if is_rowid_type(column.data_type(schema), schema) => {
@@ -231,7 +301,8 @@ impl<'db> FtsKey<'db> {
             }
             _ => {
                 Ok(Self::Mapped {
-                    keys_table: fts_keys_table_name(base_name),
+                    keys_table: fts_keys_table_name(index_name),
+                    database: None,
                     columns: key.iter().map(|&column| column.column_name()).collect(),
                 })
             }
@@ -239,8 +310,14 @@ impl<'db> FtsKey<'db> {
     }
 
     /// The condition that the row `key_reference` names a key column of is
-    /// among the rows `matching` answers the FTS5 rowids of.
-    pub(crate) fn matched_by(&self, key_reference: impl Fn(&str) -> Expr, matching: Query) -> Expr {
+    /// among the rows `matching` answers the FTS5 rowids of, `reading`
+    /// wrapping the query that reads the index.
+    pub(crate) fn matched_by(
+        &self,
+        key_reference: impl Fn(&str) -> Expr,
+        matching: Query,
+        reading: impl FnOnce(Query) -> Query,
+    ) -> Expr {
         let in_query = |expr: Expr, query: Query| {
             Expr::In {
                 expr: Box::new(expr),
@@ -250,8 +327,8 @@ impl<'db> FtsKey<'db> {
             }
         };
         match self {
-            Self::Rowid(column) => in_query(key_reference(column), matching),
-            Self::Mapped { keys_table, columns } => {
+            Self::Rowid(column) => in_query(key_reference(column), reading(matching)),
+            Self::Mapped { keys_table, database, columns } => {
                 let keys = make_query(
                     None,
                     SetExpr::Select(Box::new(make_simple_select(
@@ -261,7 +338,7 @@ impl<'db> FtsKey<'db> {
                                 .map(|column| Expr::Identifier(quoted_ident(&keys_column(column))))
                                 .collect(),
                         ),
-                        from_relation(plain_table_factor(plain_name(keys_table))),
+                        from_relation(plain_table_factor(in_database(*database, keys_table))),
                         Some(in_query(qualified(&quoted_ident(keys_table), KEYS_ID), matching)),
                     ))),
                 );
@@ -269,9 +346,17 @@ impl<'db> FtsKey<'db> {
                     [column] => key_reference(column),
                     _ => Expr::Tuple(columns.iter().map(|column| key_reference(column)).collect()),
                 };
-                in_query(key, keys)
+                in_query(key, reading(keys))
             }
         }
+    }
+
+    /// The key, its keys table named in `within`.
+    pub(crate) fn within(mut self, within: Option<&'static str>) -> Self {
+        if let Self::Mapped { database, .. } = &mut self {
+            *database = within;
+        }
+        self
     }
 
     /// The FTS5 rowid of the row `row` names, `NEW`, `OLD` or the indexed
@@ -279,10 +364,10 @@ impl<'db> FtsKey<'db> {
     fn rowid_of(&self, row: &Ident) -> Expr {
         match self {
             Self::Rowid(column) => qualified(row, column),
-            Self::Mapped { keys_table, .. } => {
+            Self::Mapped { keys_table, database, .. } => {
                 Expr::Subquery(Box::new(single_expr_query(
                     qualified(&quoted_ident(keys_table), KEYS_ID),
-                    from_relation(plain_table_factor(plain_name(keys_table))),
+                    from_relation(plain_table_factor(in_database(*database, keys_table))),
                     self.key_of(row),
                 )))
             }
@@ -292,7 +377,7 @@ impl<'db> FtsKey<'db> {
     /// `<keys>.key_<column> = <row>.<column>` for every key column, the keys
     /// table row of the row `row` names. `None` when the key is the rowid.
     fn key_of(&self, row: &Ident) -> Option<Expr> {
-        let Self::Mapped { keys_table, columns } = self else { return None };
+        let Self::Mapped { keys_table, columns, .. } = self else { return None };
         let keys_table = quoted_ident(keys_table);
         columns
             .iter()
@@ -316,9 +401,9 @@ impl<'db> FtsKey<'db> {
     /// of the rows `source` selects the key columns of. `None` when the key is
     /// the rowid.
     fn record(&self, source: impl FnOnce(&[&str]) -> Query) -> Option<Statement> {
-        let Self::Mapped { keys_table, columns } = self else { return None };
+        let Self::Mapped { keys_table, database, columns } = self else { return None };
         Some(ast_builder::insert(
-            plain_name(keys_table),
+            in_database(*database, keys_table),
             columns.iter().map(|column| plain_name(&keys_column(column))).collect(),
             source(columns),
         ))
@@ -327,21 +412,22 @@ impl<'db> FtsKey<'db> {
     /// `DELETE FROM <keys>` the keys table row of the row `row` names. `None`
     /// when the key is the rowid.
     fn forget(&self, row: &Ident) -> Option<Statement> {
-        let Self::Mapped { keys_table, .. } = self else { return None };
-        Some(ast_builder::delete(plain_name(keys_table), self.key_of(row)))
+        let Self::Mapped { keys_table, database, .. } = self else { return None };
+        Some(ast_builder::delete(in_database(*database, keys_table), self.key_of(row)))
     }
 
     /// `CREATE TABLE <keys> (id INTEGER PRIMARY KEY, key_<column> ANY NOT NULL,
     /// ..., UNIQUE (key_<column>, ...)) STRICT`. `None` when the key is the
     /// rowid.
     fn create_keys_table(&self) -> Option<Statement> {
-        let Self::Mapped { keys_table, columns } = self else { return None };
+        let Self::Mapped { keys_table, database, columns } = self else { return None };
         let keys_columns: Vec<String> = columns.iter().map(|column| keys_column(column)).collect();
         let any = DataType::Custom(
             ObjectName(vec![ObjectNamePart::Identifier(Ident::new("ANY"))]),
             Vec::new(),
         );
-        let mut table = ast_builder::blank_create_table(plain_name(keys_table));
+        let mut table = ast_builder::blank_create_table(in_database(*database, keys_table));
+        table.temporary = *database == Some("temp");
         table.columns = core::iter::once(generated_key_column())
             .chain(
                 keys_columns.iter().map(|column| generated_table_column(column, any.clone(), true)),
@@ -400,10 +486,10 @@ fn qualified(row: &Ident, column: &str) -> Expr {
 /// Neither stores a second copy of the text, and so the sync triggers remove
 /// a row with the FTS5 `'delete'` command, which takes the indexed values.
 fn create_fts5_virtual_table(
-    base_name: &str,
+    name: ObjectName,
     content_table: &str,
     key: &FtsKey<'_>,
-    columns: &[String],
+    (configuration, columns): (Configuration, &[String]),
 ) -> Statement {
     let content = match key {
         FtsKey::Rowid(column) => {
@@ -415,11 +501,12 @@ fn create_fts5_virtual_table(
         .iter()
         .map(|column| quoted_ident(column).to_string())
         .chain(content)
+        .chain([format!("tokenize='{}'", configuration.tokenizer())])
         .map(|value| VirtualTableModuleArgument { value, span: Span::empty() })
         .collect();
 
     Statement::CreateVirtualTable {
-        name: plain_name(&fts_table_name(base_name)),
+        name,
         if_not_exists: false,
         module_name: Ident::new("fts5"),
         module_args,
@@ -436,14 +523,14 @@ fn create_fts5_virtual_table(
 /// The UPDATE trigger removes the old row before it adds the new one, so a
 /// word the old and new text share stays.
 fn create_fts5_triggers(
-    trigger_table: &str,
-    fts_table_base: &str,
+    trigger_table: &ObjectName,
+    (database, fts_name): (Option<&str>, &str),
     key: &FtsKey<'_>,
     columns: &[String],
 ) -> Vec<Statement> {
-    let fts_name = fts_table_name(fts_table_base);
     let new = Ident::new("new");
     let old = Ident::new("old");
+    let fts_table = in_database(database, fts_name);
     let target_columns = || {
         core::iter::once(plain_name("rowid")).chain(columns.iter().map(|column| plain_name(column)))
     };
@@ -452,7 +539,7 @@ fn create_fts5_triggers(
             .chain(columns.iter().map(|column| qualified(&new, column)))
             .collect();
         let insert = ast_builder::insert(
-            plain_name(&fts_name),
+            fts_table.clone(),
             target_columns().collect(),
             ast_builder::values(vec![values]),
         );
@@ -471,16 +558,16 @@ fn create_fts5_triggers(
             .chain(columns.iter().map(|column| qualified(&old, column)))
             .collect();
         let delete = ast_builder::insert(
-            plain_name(&fts_name),
-            core::iter::once(plain_name(&fts_name)).chain(target_columns()).collect(),
+            fts_table.clone(),
+            core::iter::once(plain_name(fts_name)).chain(target_columns()).collect(),
             ast_builder::values(vec![values]),
         );
         core::iter::once(delete).chain(key.forget(&old)).collect::<Vec<_>>()
     };
     let trigger = |event: TriggerEvent, statements: Vec<Statement>| {
         ast_builder::trigger(
-            plain_name(&sync_trigger_name(&fts_name, &event)),
-            plain_name(trigger_table),
+            in_database(database, &sync_trigger_name(fts_name, &event)),
+            trigger_table.clone(),
             TriggerPeriod::After,
             event,
             false,
@@ -496,11 +583,13 @@ fn create_fts5_triggers(
     ]
 }
 
-/// Generate all FTS5 statements: the keys table of a mapped key, the virtual
-/// table, the sync triggers and the backfill of the rows already present.
+/// Generate all FTS5 statements of the full-text index `index_name`: the keys
+/// table of a mapped key, the virtual table, the sync triggers and the
+/// backfill of the rows already present.
 fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
+    index_name: &str,
     table_name: &ObjectName,
-    columns: &[String],
+    (configuration, columns): (Configuration, &[String]),
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
@@ -510,12 +599,21 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
         .and_then(|p| p.as_ident())
         .map_or_else(|| "unknown".to_string(), |i| i.value.clone());
 
-    let table = resolve_translation_table(schema, table_name)?.ok_or_else(|| {
+    // A temporary table created later must not take the name over.
+    let written = options.written_schema().unwrap_or(schema);
+    let reached = resolve_translation_table(written, table_name)?.map(stored_table_name);
+    let table = match &reached {
+        Some(name) => resolve_stored_table(schema, name)?,
+        None => None,
+    }
+    .ok_or_else(|| {
         Error::forward_refusal(format!(
             "Could not find table '{base_name}' in schema for FTS5 index creation"
         ))
     })?;
-    let key = FtsKey::of(table, schema, &base_name)?;
+    let database = fts_database(table, index_name, written);
+    let key = FtsKey::of(table, schema, index_name)?.within(database);
+    let fts_name = fts_table_name(index_name);
     if super::overlay::is_overlaid(table, options) {
         return Err(super::overlay::refusal(
             table.table_name(),
@@ -524,16 +622,31 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
     }
     let trigger_table_name = resolve_trigger_table_name(&base_name, table, schema, options)?;
 
+    // The table's own name, qualified where a temporary one shadows it.
+    let mut storage = normalize_declared_relation_name_for_sqlite(
+        schema,
+        &plain_name(table.table_name()),
+        table.is_temporary(),
+    )?;
+    storage.0.pop();
+    storage.0.push(ObjectNamePart::Identifier(quoted_ident(&trigger_table_name)));
+    let fts_table = in_database(database, &fts_name);
+
     let mut statements: Vec<Statement> = key.create_keys_table().into_iter().collect();
-    statements.push(create_fts5_virtual_table(&base_name, &trigger_table_name, &key, columns));
-    statements.extend(create_fts5_triggers(&trigger_table_name, &base_name, &key, columns));
+    statements.push(create_fts5_virtual_table(
+        fts_table.clone(),
+        &trigger_table_name,
+        &key,
+        (configuration, columns),
+    ));
+    statements.extend(create_fts5_triggers(&storage, (database, &fts_name), &key, columns));
 
     let from_table = |projection: Vec<Expr>| {
         make_query(
             None,
             SetExpr::Select(Box::new(make_simple_select(
                 ast_builder::select_items(projection),
-                from_relation(plain_table_factor(plain_name(&trigger_table_name))),
+                from_relation(plain_table_factor(storage.clone())),
                 None,
             ))),
         )
@@ -553,11 +666,7 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
     let target_columns = core::iter::once(plain_name("rowid"))
         .chain(columns.iter().map(|column| plain_name(column)))
         .collect();
-    statements.push(ast_builder::insert(
-        plain_name(&fts_table_name(&base_name)),
-        target_columns,
-        from_table(projection),
-    ));
+    statements.push(ast_builder::insert(fts_table, target_columns, from_table(projection)));
 
     Ok(statements)
 }
@@ -719,11 +828,23 @@ fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
-    let (table_name, columns) = match analyze_fts_index(index, schema) {
-        FtsTranslation::Fts5 { table_name, columns } => (table_name, columns),
-        FtsTranslation::Unsupported(reason) => return Err(Error::forward_refusal(reason)),
-    };
-    let statements = create_fts5_statements(&table_name, &columns, schema, options)?;
+    let keys = index.columns.iter().map(|key| &key.column.expr);
+    let (configuration, columns) =
+        fts_index_columns(index.using.as_ref(), keys, schema).map_err(Error::forward_refusal)?;
+    let name = index.name.as_ref().ok_or_else(|| {
+        Error::forward_refusal(format!(
+            "The full-text index on {} has no name to give its FTS5 table. Name the index.",
+            index.table_name
+        ))
+    })?;
+    let name = last_ident_value_or_display(name);
+    let statements = create_fts5_statements(
+        &name,
+        &index.table_name,
+        (configuration, &columns),
+        schema,
+        options,
+    )?;
     if let Some(predicate) = &index.predicate {
         emit(crate::warnings::TranslationWarning::LossyDrop {
             construct: "partial full-text index predicate".to_string(),
@@ -735,6 +856,25 @@ fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
         });
     }
     Ok(statements)
+}
+
+/// The SQLite table storing the rows of the table `name` names, which SQLite
+/// calls `sqlite_name`.
+fn indexed_storage<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    sqlite_name: ObjectName,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<ObjectName, Error> {
+    Ok(match resolve_translation_table(schema, name)? {
+        Some(table) if super::overlay::is_overlaid(table, options) => {
+            append_suffix(&sqlite_name, &super::overlay::storage_suffix(table, schema, options)?)
+        }
+        _ if names_table_with_backing(schema, name, options)? => {
+            append_suffix(&sqlite_name, options.get_rls_table_suffix())
+        }
+        _ => sqlite_name,
+    })
 }
 
 impl crate::traits::translator::TranslatorWithContext for CreateIndex {
@@ -779,18 +919,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
             )));
         };
         report_dropped_index_clauses(self, name, emit);
-        let backing_table = match resolve_translation_table(schema, &self.table_name)? {
-            Some(table) if super::overlay::is_overlaid(table, options) => {
-                append_suffix(
-                    &sqlite_table_name,
-                    &super::overlay::storage_suffix(table, schema, options)?,
-                )
-            }
-            _ if names_table_with_backing(schema, &self.table_name, options)? => {
-                append_suffix(&sqlite_table_name, options.get_rls_table_suffix())
-            }
-            _ => sqlite_table_name,
-        };
+        let backing_table = indexed_storage(&self.table_name, sqlite_table_name, schema, options)?;
         let definition_options = options.without_subqueries();
         let options = &definition_options;
         let mut columns = self
@@ -803,21 +932,25 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
             .as_ref()
             .map(|predicate| predicate.translate_with_warnings(schema, options, emit))
             .transpose()?;
+        reject_runtime_role(&columns, &format_args!("The expression of index {name}"), options)?;
+        reject_runtime_role(&predicate, &format_args!("The predicate of index {name}"), options)?;
         unqualify_own_columns(&mut columns, &self.table_name);
         unqualify_own_columns(&mut predicate, &self.table_name);
 
         // A column the acting role cannot read arrives NULL in every row the
-        // server delivers, so a companion making NULLs collide over one would
-        // refuse the second such row.
+        // server delivers, so a key where those NULLs collide would refuse the
+        // second such row, unless its last part keeps that row apart.
         let withheld = super::withheld::Withheld::of_named(&self.table_name, schema, options)?;
-        let companion = if self.unique
-            && self.nulls_distinct == Some(false)
-            && !self.columns.iter().any(|key| withheld.read_by(&key.column.expr))
-        {
+        let unbound = |nulls_collide| {
+            let keys = self.columns.iter().map(|key| &key.column.expr);
+            Marker::of_key(keys, self.predicate.as_ref(), nulls_collide, &withheld, options)
+        };
+        let companion = if self.unique && self.nulls_distinct == Some(false) {
             companion_index(
                 &last_ident_value_or_display(name),
                 &backing_table,
                 &columns,
+                unbound(true).as_ref(),
                 indexed_source,
                 schema,
                 predicate.clone(),
@@ -826,6 +959,11 @@ impl crate::traits::translator::TranslatorWithContext for CreateIndex {
         } else {
             None
         };
+        if self.unique
+            && let Some(end) = unbound(false)
+        {
+            columns.push(index_column(Expr::Identifier(end.ident())));
+        }
 
         // Regular index - translate normally, explicitly dropping PG-only
         // fields (only, using, concurrently, include, nulls_distinct, with,

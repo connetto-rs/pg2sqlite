@@ -7,7 +7,7 @@
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 /// `secret`, which `visible_ids()` reads as `owner_role`, `extra`, and `t`,
 /// whose policy for `app` compares a column with what the helper returns.
@@ -32,7 +32,7 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("app", ["app"], []).expect("a valid deployment"))
         .with_rls_audit_table_name("rls_audit")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 const REFUSAL: &str = "Unsupported SQLite feature: visible_ids() cannot be translated as the set \
@@ -68,7 +68,7 @@ fn a_read_policy_calling_a_value_helper_over_a_hidden_table_is_refused() {
         "Unsupported SQLite feature: secret_count() cannot be translated in place of the call: it \
          reads secret, on which app holds no privilege, so the translation leaves it out of the \
          replica. Grant app SELECT on it, under a policy hiding its rows if they are not the \
-         role's to read. If the destination registers the function, write the call unqualified \
-         and declare the bare name with with_user_defined_functions([\"secret_count\"])."
+         role's to read. If the destination registers the function, declare its name \
+         with with_user_defined_functions([\"secret_count\"])."
     );
 }

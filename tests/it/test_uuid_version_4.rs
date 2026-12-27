@@ -4,9 +4,13 @@
 use std::collections::HashSet;
 
 use diesel::prelude::*;
-use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
+use pg2sqlite::prelude::{Pg2SqliteOptions, Script, UuidRepresentation};
 
-use crate::helpers::{applied_script, catalogs::BothCatalogs, translate_pg, translate_script};
+use crate::helpers::{
+    applied_script,
+    catalogs::{BothCatalogs, translate_on_server},
+    translate_pg, translate_script,
+};
 
 diesel::table! {
     drawn (n) {
@@ -55,8 +59,16 @@ fn assert_version_4(id: &[u8]) {
 /// The rows of `drawn` after the translation of `script` under `options`
 /// ran on SQLite, each identifier as its bytes.
 fn drawn_rows(script: &str, options: &Pg2SqliteOptions) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-    let translated = translate_script(script, options).expect("translate");
-    let mut connection = applied_script(&translated, None);
+    stored_rows(&translate_script(script, options).expect("translate"), options)
+}
+
+/// The rows of `drawn` after `translated` ran on SQLite, each identifier as
+/// its bytes.
+fn stored_rows(
+    translated: &Script<String>,
+    options: &Pg2SqliteOptions,
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut connection = applied_script(translated, None);
     if options.get_uuid_representation() == Some(UuidRepresentation::Blob) {
         return drawn::table
             .order(drawn::n)
@@ -115,7 +127,7 @@ fn a_default_with_no_function_named_stores_distinct_version_4_values() {
 fn every_version_4_spelling_and_statement_stores_one() {
     for options in [blob(), text()] {
         for spelling in ["gen_random_uuid", "uuidv4", "uuid_generate_v4"] {
-            let rows = drawn_rows(
+            let translated = translate_on_server(
                 &format!(
                     "CREATE EXTENSION \"uuid-ossp\";
                      {DRAWN} INSERT INTO numbers VALUES (3), (4);
@@ -125,7 +137,10 @@ fn every_version_4_spelling_and_statement_stores_one() {
                      INSERT INTO drawn (n, id, twin) SELECT n, {spelling}(), {spelling}() FROM numbers;"
                 ),
                 &options,
-            );
+            )
+            .expect("translate")
+            .map(|statement| statement.to_string());
+            let rows = stored_rows(&translated, &options);
             assert_eq!(rows.len(), 4);
             let mut seen = HashSet::new();
             for (id, twin) in &rows {

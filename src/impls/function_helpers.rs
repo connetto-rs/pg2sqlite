@@ -244,7 +244,7 @@ pub(crate) fn simple_function_expr(name: &str, args: Vec<Expr>, over: Option<Win
     })
 }
 
-/// A scalar call carrying the name and arguments of a relation call.
+/// The scalar call of `name` over `arguments`.
 pub(crate) fn relation_function(name: &ObjectName, arguments: &[FunctionArg]) -> Function {
     Function {
         name: name.clone(),

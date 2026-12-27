@@ -75,23 +75,27 @@ impl core::ops::BitOr for Files {
 }
 
 /// Where each created table, view and index lives, keyed as SQLite folds
-/// names.
+/// names, an index apart from the tables and views.
 pub(crate) type Homes = BTreeMap<HomeKey, Placement>;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct HomeKey {
+    /// Whether the key names an index, which may share its name with a table
+    /// of another schema.
+    index: bool,
+    /// Whether the name is qualified with `main`, or an index is permanent.
     main: bool,
     name: String,
 }
 
-/// Where the table, view or index named `name` lives, `Main` for an object
-/// the batch does not create.
+/// Where the table or view named `name` lives, `Main` for an object the batch
+/// does not create.
 pub(crate) fn home(homes: &Homes, name: &str) -> Placement {
     homes.get(&unqualified_key(name)).copied().unwrap_or(Placement::Main)
 }
 
-/// Where the table, view or index `name` lives, `Main` for an object the
-/// batch does not create.
+/// Where the table or view `name` lives, `Main` for an object the batch does
+/// not create.
 pub(crate) fn home_of(homes: &Homes, name: &ObjectName) -> Placement {
     if name.0.len() > 1
         && name.0[0].as_ident().is_some_and(|schema| schema.value.eq_ignore_ascii_case("temp"))
@@ -99,6 +103,24 @@ pub(crate) fn home_of(homes: &Homes, name: &ObjectName) -> Placement {
         Placement::Temp
     } else {
         homes.get(&key_of(name)).copied().unwrap_or(Placement::Main)
+    }
+}
+
+/// Where the index `name` lives, an unqualified name reaching a temporary
+/// index first and `Main` standing for an index the batch does not create.
+pub(crate) fn index_home(homes: &Homes, name: &ObjectName) -> Placement {
+    let qualifier = (name.0.len() > 1).then(|| name.0[0].as_ident()).flatten();
+    let key = |main| HomeKey { index: true, main, name: key(&last_ident_value_or_display(name)) };
+    let temporary = match qualifier {
+        Some(schema) => {
+            ["temp", "pg_temp"].iter().any(|name| schema.value.eq_ignore_ascii_case(name))
+        }
+        None => homes.contains_key(&key(false)),
+    };
+    if temporary {
+        Placement::Temp
+    } else {
+        homes.get(&key(true)).copied().unwrap_or(Placement::Main)
     }
 }
 
@@ -121,15 +143,23 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
-    /// Where the table, view or index named `name` lives.
+    /// Where the table or view named `name` lives.
     pub(crate) fn home(&self, name: &str) -> Placement {
         home(&self.homes, name)
     }
 
-    /// The SQLite database the table, view or index named `name` lives in,
-    /// `main`, `temp` or the name the attached database is attached under.
-    pub(crate) fn database(&self, name: &str) -> &str {
-        match self.home(name) {
+    /// Where the permanent table or view named `name` lives, whether or not a
+    /// temporary relation shadows it.
+    pub(crate) fn permanent_home(&self, name: &str) -> Placement {
+        let shadowed = HomeKey { index: false, main: true, name: key(name) };
+        self.homes.get(&shadowed).copied().unwrap_or_else(|| self.home(name))
+    }
+
+    /// The SQLite database the permanent table or view named `name` lives in,
+    /// `main`, the name the attached database is attached under, or `temp` for
+    /// a view placed there.
+    pub(crate) fn permanent_database(&self, name: &str) -> &str {
+        match self.permanent_home(name) {
             Placement::Main => "main",
             Placement::Attached => &self.attached_schema,
             Placement::Temp => "temp",
@@ -152,20 +182,17 @@ impl Placed {
 ///
 /// With attached tables, a batch translated against `earlier`, the schema the
 /// database holds before it, places each earlier table and view the batch
-/// reaches or `reached` names where an earlier translation put it.
-pub(crate) fn place<'r, DB: sql_traits::traits::DatabaseLike>(
+/// reaches where an earlier translation put it.
+pub(crate) fn place<DB: sql_traits::traits::DatabaseLike>(
     sources: &[Statement],
     emitted: &mut [Vec<Statement>],
     schema: &DB,
     earlier: Option<&DB>,
-    reached: impl IntoIterator<Item = &'r str>,
     options: &Pg2SqliteOptions,
 ) -> Result<Placed, Error> {
     let attached = options.get_attached_tables();
     let rebuilt = match (attached, earlier) {
-        (Some(_), Some(earlier)) => {
-            rebuilt_earlier(earlier, (sources, &*emitted), reached, options)?
-        }
+        (Some(_), Some(earlier)) => rebuilt_earlier(earlier, (sources, &*emitted), options)?,
         _ => Vec::new(),
     };
     let units: Vec<(&Statement, &[Statement])> = rebuilt
@@ -222,10 +249,16 @@ fn layout<DB: sql_traits::traits::DatabaseLike>(
     };
     let mut homes = homes(units, schema, &storage);
     let mut logical_storage = Homes::new();
+    let shadowing: BTreeSet<String> = schema
+        .tables()
+        .filter(|table| table.is_temporary())
+        .map(|table| key(table.table_name()))
+        .collect();
     for table in schema.tables() {
         let physical = resolve_trigger_table_name(table.table_name(), table, schema, options)?;
-        let mut physical_key = HomeKey { main: !table.is_temporary(), name: key(&physical) };
-        if !homes.contains_key(&physical_key) {
+        let mut physical_key =
+            HomeKey { index: false, main: !table.is_temporary(), name: key(&physical) };
+        if !homes.contains_key(&physical_key) && !shadowing.contains(&physical_key.name) {
             physical_key.main = false;
         }
         // Nothing the batch emits relocates a table it does not create.
@@ -238,7 +271,8 @@ fn layout<DB: sql_traits::traits::DatabaseLike>(
                 Placement::Main
             }
         });
-        let logical_key = HomeKey { main: physical_key.main, name: key(table.table_name()) };
+        let logical_key =
+            HomeKey { index: false, main: physical_key.main, name: key(table.table_name()) };
         homes.insert(physical_key, placement);
         logical_storage.insert(logical_key, placement);
     }
@@ -246,20 +280,19 @@ fn layout<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The translations of the views and the tables a view stands for that
-/// `earlier` holds and a statement of `sources` or `emitted` or `reached`
-/// names, and of those the views they emit read in turn. A name the batch
+/// `earlier` holds and a statement of `sources` or `emitted` names, and of
+/// those the views they emit read in turn. A name the batch
 /// creates or alters is left to the batch.
 ///
 /// A view an earlier translation emitted reads what its translation against
 /// `earlier` reads, which tells whether it lives in `temp`.
-fn rebuilt_earlier<'r, DB: sql_traits::traits::DatabaseLike>(
+fn rebuilt_earlier<DB: sql_traits::traits::DatabaseLike>(
     earlier: &DB,
     (sources, emitted): (&[Statement], &[Vec<Statement>]),
-    reached: impl IntoIterator<Item = &'r str>,
     options: &Pg2SqliteOptions,
 ) -> Result<Vec<(Statement, Vec<Statement>)>, Error> {
     let mut done = BTreeSet::new();
-    let mut pending: Vec<String> = reached.into_iter().map(key).collect();
+    let mut pending = Vec::new();
     for statement in sources {
         add_reached_names(statement, &mut pending);
     }
@@ -434,7 +467,7 @@ fn unit_files(
 }
 
 /// Whether `source` is a transaction control statement.
-fn is_transaction_control(statement: &Statement) -> bool {
+pub(crate) fn is_transaction_control(statement: &Statement) -> bool {
     matches!(
         statement,
         Statement::StartTransaction { .. }
@@ -548,6 +581,8 @@ fn homes<DB: sql_traits::traits::DatabaseLike>(
     for &(input, emitted) in units {
         let temporary = match input {
             Statement::CreateTable(create) => create.temporary,
+            // The emitted names tell which of two tables of one name it is on.
+            Statement::CreateIndex(_) => false,
             _ => {
                 subject_table(input).is_some_and(|subject| {
                     schema.tables().any(|table| {
@@ -558,6 +593,15 @@ fn homes<DB: sql_traits::traits::DatabaseLike>(
         };
         for statement in emitted {
             let table = match statement {
+                // The bare name of an object named in `temp` stays with a
+                // permanent one the batch creates.
+                Statement::CreateTable(CreateTable { name, .. })
+                | Statement::CreateVirtualTable { name, .. }
+                    if home_of(&Homes::new(), name) == Placement::Temp =>
+                {
+                    homes.entry(key_of(name)).or_insert(Placement::Temp);
+                    continue;
+                }
                 Statement::CreateTable(create) => {
                     if create.temporary {
                         homes.insert(key_of(&create.name), Placement::Temp);
@@ -589,8 +633,10 @@ fn homes<DB: sql_traits::traits::DatabaseLike>(
         if let Statement::CreateIndex(index) = statement
             && let Some(name) = &index.name
         {
-            let placement = homes.get(&key_of(&index.table_name)).copied();
-            homes.insert(key_of(name), placement.unwrap_or(Placement::Main));
+            let placement = home_of(&homes, &index.table_name);
+            let name = key(&last_ident_value_or_display(name));
+            let main = placement != Placement::Temp;
+            homes.insert(HomeKey { index: true, main, name }, placement);
         }
     }
     // A listed table no unit creates, an earlier batch's, is attached too.
@@ -633,15 +679,20 @@ fn statement_placement(
         Statement::CreateTable(create) => home(&create.name),
         Statement::CreateVirtualTable { name, .. } => home(name),
         Statement::CreateIndex(index) => {
-            index.name.as_ref().map_or_else(|| home(&index.table_name), home)
+            // Placing an index moves its table's qualifier onto its name.
+            match &index.name {
+                Some(name) if name.0.len() > 1 => index_home(homes, name),
+                _ => home(&index.table_name),
+            }
         }
         Statement::AlterTable(alter) => home(&alter.name),
         Statement::CreateView(view) => home(&view.name),
-        Statement::Drop {
-            object_type: ObjectType::Table | ObjectType::View | ObjectType::Index,
-            names,
-            ..
-        } => names.first().map_or(Placement::Main, home),
+        Statement::Drop { object_type: ObjectType::Index, names, .. } => {
+            names.first().map_or(Placement::Main, |name| index_home(homes, name))
+        }
+        Statement::Drop { object_type: ObjectType::Table | ObjectType::View, names, .. } => {
+            names.first().map_or(Placement::Main, home)
+        }
         Statement::DropTrigger(drop) => {
             trigger_homes.get(&key_of(&drop.trigger_name)).copied().unwrap_or(Placement::Main)
         }
@@ -920,6 +971,7 @@ fn key(name: &str) -> String {
 
 fn key_of(name: &ObjectName) -> HomeKey {
     HomeKey {
+        index: false,
         main: (name.0.len() == 1 && is_marker_table(name))
             || (name.0.len() > 1
                 && name.0[0]
@@ -930,7 +982,7 @@ fn key_of(name: &ObjectName) -> HomeKey {
 }
 
 fn unqualified_key(name: &str) -> HomeKey {
-    HomeKey { main: false, name: key(name) }
+    HomeKey { index: false, main: false, name: key(name) }
 }
 
 fn relation_names<Node: Walk>(node: &Node) -> Vec<HomeKey> {

@@ -88,12 +88,12 @@ pub fn SettingsPanel(open: Signal<bool>) -> Element {
                 on_input: move |value| options.write().rls_audit_table_name = value,
             }
             TextSetting {
-                title: "Acting role",
+                title: "Role function",
                 icon: SettingIcon::Shield,
-                placeholder: "none",
-                help: "The role whose grants decide what reaches the replica. The playground can act as app. Empty ignores grants.",
-                value: options.read().acting_role.clone(),
-                on_input: move |value| options.write().acting_role = value,
+                placeholder: "acting_role",
+                help: "The SQLite function answering the role the replica acts as, which is app here. Empty ignores grants.",
+                value: options.read().role_function.clone(),
+                on_input: move |value| options.write().role_function = value,
             }
             SessionVariablesSetting {}
         }

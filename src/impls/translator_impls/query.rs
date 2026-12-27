@@ -19,6 +19,7 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         function_helpers::{integer_literal, simple_function_expr},
+        privileges::statement_refusals::refuse_search_name,
         query_builder::make_query,
         shared_helpers::{TranslationDirection, select_over},
     },
@@ -44,6 +45,9 @@ impl crate::traits::translator::TranslatorWithContext for Query {
         options: &crate::options::TranslationContext<'_, DB>,
         emit: &mut dyn FnMut(crate::warnings::TranslationWarning),
     ) -> Result<Self::SQLiteEntry, crate::errors::Error> {
+        for cte in self.with.iter().flat_map(|with| &with.cte_tables) {
+            refuse_search_name(&cte.alias.name)?;
+        }
         let literals = options.with_literal_casts_normalized(false);
         let options = &literals;
         let merged = merge_parenthesized_body(self)?;
@@ -51,7 +55,7 @@ impl crate::traits::translator::TranslatorWithContext for Query {
         let query: &Query = &super::cte::preserve_bindings(&distributed);
         let whole = options.locks_whole_query();
         let locked = super::locking::locked_relations(query, options.cte_clause(), whole);
-        super::locking::check_update_privilege(&locked, schema, options)?;
+        let refused = super::locking::check_update_privilege(&locked, schema, options)?;
         let addresses: Vec<usize> =
             locked.iter().map(|factor| core::ptr::from_ref(*factor).addr()).collect();
         let locking = (whole || !addresses.is_empty()).then(|| options.with_locked(&addresses));
@@ -121,6 +125,7 @@ impl crate::traits::translator::TranslatorWithContext for Query {
             options,
             emit,
         )?;
+        let limit_clause = crate::impls::role_set::refusing_limit(&refused, limit_clause, options);
         let settings = translate_query_settings(query.settings.as_ref(), schema, options, emit)?;
         let pipe_operators =
             translate_pipe_operators(&query.pipe_operators, schema, options, emit)?;
@@ -271,7 +276,10 @@ fn merge_limits(
         .then_some(LimitClause::LimitOffset { limit, offset, limit_by }))
 }
 
-fn limit_parts(clause: Option<LimitClause>) -> (Option<Expr>, Option<Offset>, Vec<Expr>) {
+/// The `LIMIT`, the `OFFSET` and the `LIMIT BY` expressions of `clause`.
+pub(crate) fn limit_parts(
+    clause: Option<LimitClause>,
+) -> (Option<Expr>, Option<Offset>, Vec<Expr>) {
     match clause {
         None => (None, None, Vec::new()),
         Some(LimitClause::LimitOffset { limit, offset, limit_by }) => (limit, offset, limit_by),

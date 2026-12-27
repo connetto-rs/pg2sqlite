@@ -12,18 +12,18 @@
 //! SQLite no way to tell an omitted column from one written NULL, so a default
 //! answers for both.
 
-use alloc::borrow::Cow;
+use alloc::rc::Rc;
 use core::ops::ControlFlow;
 
 use pg2sqlite_runtime::write_guard::{
     RLS_VIOLATION, WriteCommand, no_policy, permission_denied, read_only,
-    sequence_permission_denied, unreadable_key,
+    sequence_permission_denied,
 };
 use sql_traits::{
     errors::{LookupError, RowSecurityError},
     structs::{
-        ActingRole, ExpressionContext, ExpressionScope, GateTerm, GatedCommand, IdentifierCase,
-        RowGate, RowSecurity, RowStatement, RowVersion, TargetName,
+        ActingRole, ExpressionContext, ExpressionScope, GatedCommand, IdentifierCase, RowSecurity,
+        RowStatement, RowVersion, TargetName,
     },
     traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike},
     utils::walk::{walk_expressions, walk_mut},
@@ -31,13 +31,13 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-        CreateTable, CreateTrigger, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
-        FunctionArgumentClause, FunctionArgumentList, FunctionArguments, FunctionDesc, HavingBound,
-        Ident, InTarget, JoinConstraint, JoinOperator, ListAggOnOverflow, ObjectName,
-        ObjectNamePart, OnConflict, OnConflictAction, OnInsert, SelectItem, SetExpr, Statement,
-        TableAlias, TableFactor, TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject,
-        TriggerObjectKind, TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut,
-        WindowType,
+        CreateTable, CreateTrigger, Cte, CteAsMaterialized, DataType, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
+        FunctionDesc, HavingBound, Ident, InTarget, JoinConstraint, JoinOperator,
+        ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert,
+        Query, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor,
+        TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject, TriggerObjectKind,
+        TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut, WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -48,11 +48,14 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        batch_cache::{BatchCache, Hiding, RoleAnswers, TermAt, TermKey, address},
         column_access::{from_names, holds},
+        emitted_namespace,
         expr_helpers::{concat, for_each_child_expr, is_not_null, is_null, map_expr_children},
         function_helpers::{
             integer_literal, scalar_subquery_projection, simple_function_expr, string_literal,
         },
+        helper_functions::read_items,
         object_name::{
             append_suffix, last_ident, quote_identifier, quoted_ident, stored_table_name,
         },
@@ -61,12 +64,24 @@ use crate::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
+        role_arms::{self, Arm, Arms, raising_denials},
+        role_merge::merged,
+        role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
+        row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
         session_variable::SessionRead,
         shared_helpers::{
             join_constraint_mut, join_constraint_ref, minor_unit_scale, relations_scope_query,
         },
-        translator_impls::{column::declared_default, reentry::MaintainedEvent},
+        translator_impls::{
+            check_triggers::{Judged, and, breaks_stored},
+            column::declared_default,
+            data_type::translate_data_type,
+            definer_helper::{SharedSets, with_item},
+            policy_reads::read_in_place,
+            reentry::MaintainedEvent,
+            replica_filled::{filled_on, moved_row, numbered_key},
+        },
     },
     options::{Pg2SqliteOptions, TranslationContext},
     traits::translator::TranslatorWithContext,
@@ -89,8 +104,6 @@ pub(super) struct TriggerColumn {
     guard_default: Option<Expr>,
     /// The expression SQLite computes the column from, for a generated column.
     generated: Option<Expr>,
-    /// Whether the view holds the column, so a trigger on it can read `NEW`.
-    projected: bool,
 }
 
 impl TriggerColumn {
@@ -98,11 +111,54 @@ impl TriggerColumn {
     ///
     /// A column the caller omitted arrives NULL, so a declared default answers
     /// for both.
-    pub(super) fn forwarded_value(&self) -> Expr {
+    ///
+    /// # Errors
+    ///
+    /// Propagates a default that cannot be translated. One that an acting role
+    /// is denied raises where that role draws it.
+    pub(super) fn forwarded_value<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Expr, Error> {
         let new_value = prefixed_column_expr("NEW", &self.name);
+        let Some(default) = &self.default else {
+            return new_value.translate_with_warnings(schema, options, emit);
+        };
+        match coalesce(new_value.clone(), default.clone())
+            .translate_with_warnings(schema, options, emit)
+        {
+            Err(error) if error.denial().is_some() => {
+                let new_value = new_value.translate_with_warnings(schema, options, emit)?;
+                let default = raising_denials(
+                    |options: &crate::options::TranslationContext<'_, DB>,
+                     emit: crate::warnings::WarningSink<'_>| {
+                        default.translate_with_warnings(schema, options, emit)
+                    },
+                    options,
+                    emit,
+                )?;
+                Ok(coalesce(new_value, default))
+            }
+            value => value,
+        }
+    }
+
+    /// The value a row leaving the column out holds in it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a default that cannot be translated.
+    pub(super) fn omitted_value<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Expr, Error> {
         match &self.default {
-            Some(default) => coalesce(new_value, default.clone()),
-            None => new_value,
+            Some(default) => default.translate_with_warnings(schema, options, emit),
+            None => Ok(Expr::Value(Value::Null.with_empty_span())),
         }
     }
 
@@ -123,12 +179,11 @@ impl TriggerColumn {
 
     /// Whether the forwarding write supplies this column.
     pub(super) const fn is_forwarded(&self) -> bool {
-        self.projected && !self.is_generated()
+        !self.is_generated()
     }
 }
 
-/// Reads every column of the guarded table the way the write triggers need it,
-/// on the view `grants` projects, or on the backing table when it is `None`.
+/// Reads every column of the guarded table the way the write triggers need it.
 ///
 /// # Errors
 ///
@@ -138,7 +193,6 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: Option<&RoleTable>,
 ) -> Result<Vec<TriggerColumn>, Error> {
     table
         .columns(schema)?
@@ -161,10 +215,8 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
             } else {
                 declared.clone()
             };
-            let name = column.column_name().to_owned();
             Ok(TriggerColumn {
-                projected: grants.is_none_or(|grants| grants.reads(&name)),
-                name,
+                name: column.column_name().to_owned(),
                 default: declared,
                 guard_default,
                 generated,
@@ -198,12 +250,11 @@ struct PolicyBindings<'a> {
     /// Folded before translation, so a default lands as the SQL the backing
     /// table declares.
     substitutions: &'a [GuardSubstitution],
-    /// Reads of a column the view does not hold, folded after translation
-    /// since they are already in the stored representation.
-    stored: &'a [GuardSubstitution],
     /// The columns a trigger the replica leaves to the server fills before
-    /// PostgreSQL judges the row `prefix` names.
-    filled: Option<&'a super::key_derived::ServerFilled>,
+    /// PostgreSQL judges the row `prefix` names, as
+    /// [`ServerFilled::of_roles`](super::key_derived::ServerFilled::of_roles)
+    /// answers them.
+    filled: &'a [super::key_derived::ServerFilled],
 }
 
 /// Rewrites those references, so a guard judges the row as it will be stored.
@@ -366,19 +417,8 @@ fn guard_substitutions<DB: sql_traits::traits::DatabaseLike>(
     let supplied: Vec<GuardSubstitution> = if kind == GuardKind::Insert {
         columns
             .iter()
-            .filter(|column| !column.is_generated())
-            .filter_map(|column| {
-                if column.projected {
-                    column
-                        .guard_default
-                        .is_some()
-                        .then(|| (column.name.clone(), column.guard_coalesce()))
-                } else {
-                    // A column the view does not hold takes its default.
-                    let default = column.guard_default.clone().unwrap_or_else(null_literal);
-                    Some((column.name.clone(), default))
-                }
-            })
+            .filter(|column| !column.is_generated() && column.guard_default.is_some())
+            .map(|column| (column.name.clone(), column.guard_coalesce()))
             .collect()
     } else {
         Vec::new()
@@ -409,43 +449,6 @@ fn guard_substitutions<DB: sql_traits::traits::DatabaseLike>(
     Ok(substitutions)
 }
 
-/// The stored value of every column the view does not hold, read from the
-/// backing row the trigger's `OLD` names, which is also its `NEW`, since such
-/// a column cannot be assigned.
-///
-/// # Errors
-///
-/// Propagates a schema lookup failure.
-fn stored_substitutions<DB: sql_traits::traits::DatabaseLike>(
-    columns: &[TriggerColumn],
-    table: &DB::Table,
-    schema: &DB,
-    options: &Pg2SqliteOptions,
-) -> Result<Vec<GuardSubstitution>, Error> {
-    if columns.iter().all(|column| column.projected) {
-        return Ok(Vec::new());
-    }
-    let ctx = RlsTriggerContext::new(table, options);
-    let names = collect_column_names(table, schema)?;
-    let identity = build_row_identity_clause(&names, &collect_pk_column_names(table, schema)?);
-    Ok(columns
-        .iter()
-        .filter(|column| !column.projected)
-        .map(|column| {
-            let read = single_expr_query(
-                Expr::Identifier(quoted_ident(&column.name)),
-                from_relation(plain_table_factor(generated_object_name(&ctx.inner_table_name))),
-                Some(identity.clone()),
-            );
-            (column.name.clone(), Expr::Subquery(Box::new(read)))
-        })
-        .collect())
-}
-
-fn null_literal() -> Expr {
-    Expr::Value(ValueWithSpan { value: Value::Null, span: sqlparser::tokenizer::Span::empty() })
-}
-
 fn refuse_computed_write_statements(
     columns: &[TriggerColumn],
     table_name: &str,
@@ -453,7 +456,7 @@ fn refuse_computed_write_statements(
 ) -> Vec<Statement> {
     columns
         .iter()
-        .filter(|column| column.is_generated() && column.projected)
+        .filter(|column| column.is_generated())
         .map(|column| {
             let new_value = prefixed_column_expr("NEW", &column.name);
             let supplied = match guard {
@@ -497,10 +500,6 @@ fn constant_truth(expr: &Expr) -> Option<bool> {
     }
 }
 
-/// The policies one row version passes, as `sql-traits` settles them for the
-/// acting role.
-type PolicyGate<'s, DB> = RowGate<'s, <DB as DatabaseLike>::Policy>;
-
 /// How a policy set constrains rows once permissive and restrictive policies
 /// are combined.
 enum PolicyPredicate {
@@ -509,37 +508,124 @@ enum PolicyPredicate {
     Expr(Box<Expr>),
 }
 
+/// What `answer` gives each role `term` binds, asked under options settling
+/// for the role. A term reading nothing that depends on the role is asked
+/// once, for the role in force where the policy binds it and a role it binds
+/// otherwise.
+///
+/// # Errors
+///
+/// Fails as [`per_role`](role_arms::per_role) does.
+fn term_arms<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+    mut answer: impl FnMut(
+        &crate::options::TranslationContext<'_, DB>,
+        crate::warnings::WarningSink<'_>,
+    ) -> Result<T, Error>,
+) -> Result<Arms<T>, Error> {
+    if options.get_runtime_role_function().is_none()
+        || !super::sql_helper::depends_on_the_role(term.expression(), schema)
+    {
+        let answer = answer(&options.settled_for(term.reader()), emit)?;
+        return Ok(vec![(term.bound().clone(), Arm::Answer(answer))]);
+    }
+    role_arms::per_role(Some(term.bound()), options, emit, answer)
+}
+
+/// What the batch keeps `term`'s conditions under, `None` where `options`
+/// carry something the key does not name or the batch does not hold a schema
+/// they read.
+fn term_key<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Option<(TermAt, TermKey)> {
+    let written = options.written_schema().map(address);
+    let cache = options.batch_cache().borrow();
+    let held = options.stands_alone()
+        && cache.holds(address(schema))
+        && written.is_none_or(|written| cache.holds(written));
+    held.then(|| {
+        (
+            (address(schema), address(table), address(term.policy())),
+            TermKey {
+                clause: term.clause(),
+                bound: term.bound().clone(),
+                role: options.role_in_force().map(str::to_owned),
+                settled: options.is_settled(),
+                written,
+                schema_is_complete: options.schema_is_complete(),
+                subqueries_allowed: options.allows_subqueries(),
+                literal_casts_normalized: options.literal_casts_normalized(),
+            },
+        )
+    })
+}
+
 /// The condition `term` holds a row of `table` to, with each condition in it
-/// the acting role decides written as its value, as
-/// [`decided_condition`](super::sql_helper::decided_condition) reads it.
+/// the role `options` settle for decides written as its value, as
+/// [`decided_condition`](super::sql_helper::decided_condition) reads it, kept
+/// for the batch.
 ///
 /// # Errors
 ///
 /// Fails as `decided_condition` does.
-fn decided_term<'db, DB: sql_traits::traits::DatabaseLike>(
-    term: &GateTerm<'db, DB::Policy>,
+fn decided_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Cow<'db, Expr>, Error> {
+) -> Result<Rc<Expr>, Error> {
+    let key = term_key(term, table, schema, options);
+    let cache = options.batch_cache();
+    if let Some((at, key)) = &key
+        && let Some(kept) = cache.borrow().policy_terms.decided(*at, key)
+    {
+        return Ok(kept);
+    }
+    let condition = Rc::new(decide_term(term, table, schema, options)?);
+    if let Some((at, key)) = key {
+        cache.borrow_mut().policy_terms.keep_decided(at, key, Rc::clone(&condition));
+    }
+    Ok(condition)
+}
+
+/// [`decided_term`], worked out anew.
+///
+/// # Errors
+///
+/// Fails as [`decided_term`] does.
+fn decide_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Expr, Error> {
     let scope =
         sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
     let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
     let scoped = declared.with_pseudo_row_scope(&scope);
     let expression = crate::impls::scope_context::bare_literals(
-        term.expression().expression().clone(),
+        term.expression().clone(),
         Some(&sqlparser::ast::DataType::Boolean),
         schema,
         &scoped,
     )?;
-    super::sql_helper::decided_condition(&expression, schema, &scoped).map(|expression| {
-        Cow::Owned(sqlparser_expr_eval::minimal_parentheses(expression.into_owned()))
-    })
+    super::sql_helper::decided_condition(&expression, schema, &scoped)
+        .map(|expression| sqlparser_expr_eval::minimal_parentheses(expression.into_owned()))
 }
 
 /// Combines a gate the way PostgreSQL does:
 /// `(PERMISSIVE_1 OR PERMISSIVE_2 OR ...) AND RESTRICTIVE_1 AND RESTRICTIVE_2`,
 /// so a gate with no permissive term denies every row.
+///
+/// Where several roles pass the gate, a permissive term binding some of them
+/// admits a row for those alone, a restrictive one holds those alone, and an
+/// exempt role passes every row.
 ///
 /// `bindings` says what a `NEW.<column>` or `OLD.<column>` reference stands
 /// for where the value reaching the trigger is not the value the row carries.
@@ -551,18 +637,27 @@ fn combine_policy_predicates<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<PolicyPredicate, Error> {
-    let Some(gate) = gate else { return Ok(PolicyPredicate::AllowAll) };
-    let PolicyBindings { prefix, substitutions, stored, filled } = bindings;
-    // The backing table's name is what a policy naming its own table has to
-    // resolve to, and it follows from the table and the options, so it is read
-    // here rather than passed in and risked disagreeing with the trigger.
-    let ctx = RlsTriggerContext::new(table, options);
-    let table_rename = Some(ctx.as_rename_tuple());
+    combine_with_denied(gate, bindings, options, table, schema, emit)
+        .map(|(predicate, _)| predicate)
+}
 
+/// [`combine_policy_predicates`], with the roles the gate denies every row,
+/// `None` where it denies none.
+fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
+    gate: Option<&PolicyGate<'_, DB>>,
+    bindings: PolicyBindings<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<(PolicyPredicate, Option<RoleSet>), Error> {
+    let Some(gate) = gate else { return Ok((PolicyPredicate::AllowAll, None)) };
     let mut permissive = Vec::new();
     let mut restrictive = Vec::new();
-    let mut permissive_always_true = false;
-    let mut restrictive_never_true = false;
+    // The roles a permissive term admits to every row, or none binds, and the
+    // ones a restrictive term admits to none.
+    let mut open = gate.held().complement();
+    let mut closed = gate.held().none_of();
 
     let terms = gate
         .permissive()
@@ -570,108 +665,287 @@ fn combine_policy_predicates<DB: sql_traits::traits::DatabaseLike>(
         .map(|term| (false, term))
         .chain(gate.restrictive().iter().map(|term| (true, term)));
     for (is_restrictive, term) in terms {
-        let mut transformed = row_term(term, prefix, options, table, schema)?;
-        // Folded before translation so a substituted default lands as the same
-        // SQL the backing table declares.
-        if let Some(prefix) = prefix {
-            fold_guard(&mut transformed, prefix, substitutions);
-        }
-        // The transformer above owns the RLS rewrites: session variables, NEW
-        // and OLD prefixes, backing table renames. The forward expression
-        // translator then owns the PostgreSQL to SQLite semantics, so a policy
-        // cannot smuggle an untranslated operator or function into the emitted
-        // view or trigger guard, where it would fail at apply time (ILIKE) or
-        // lie dormant until the first read (now, date_trunc).
-        // The emitted backing-table name is an alias of the declared table for
-        // type resolution.
-        let scope_query;
-        let policy_scope = if let Some((_, renamed)) = table_rename {
-            let mut relation = plain_table_factor(stored_table_name(table));
-            let TableFactor::Table { alias, .. } = &mut relation else { unreachable!() };
-            *alias = Some(TableAlias {
-                explicit: true,
-                name: Ident::new(renamed),
-                columns: Vec::new(),
-                at: None,
-            });
-            scope_query = relations_scope_query(from_relation(relation));
-            sql_traits::structs::ColumnScope::from_query(
-                &scope_query,
-                schema,
-                IdentifierCase::AsWritten,
-            )?
-        } else {
-            sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten)
+        let translate = |options: &crate::options::TranslationContext<'_, DB>,
+                         emit: crate::warnings::WarningSink<'_>| {
+            translated_term(term, bindings, options, table, schema, emit)
         };
-        let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
-        let scoped = declared.with_pseudo_row_scope(&policy_scope);
-        let mut transformed = transformed.translate_with_warnings(schema, &scoped, emit)?;
-        if let Some(prefix) = prefix {
-            if let Some(filled) = filled
-                && let Some(warning) =
-                    filled.rewrite(&mut transformed, prefix, ("POLICY", term.policy().name()))
-            {
-                emit(warning);
+        let arms = if bindings.filled.len() > 1 {
+            role_arms::per_role(Some(term.bound()), options, emit, translate)?
+        } else {
+            term_arms(term, schema, options, emit, translate)?
+        };
+        for (bound, arm) in arms {
+            let transformed = match arm {
+                Arm::Answer(transformed) => transformed,
+                Arm::Denied(sqlstate, message) => super::expr::raised_error(sqlstate, &message),
+            };
+            // A constant condition would leave the exemption beside it
+            // redundant.
+            match constant_truth(&transformed) {
+                Some(true) if !is_restrictive => open = open.union(&bound),
+                Some(false) if is_restrictive => closed = closed.union(&bound),
+                Some(_) => {}
+                None => {
+                    let terms = if is_restrictive { &mut restrictive } else { &mut permissive };
+                    terms.push((bound, Expr::Nested(Box::new(transformed))));
+                }
             }
-            fold_guard(&mut transformed, prefix, stored);
-        }
-        // A constant condition would leave the exemption beside it redundant.
-        match constant_truth(&transformed) {
-            Some(true) => permissive_always_true |= !is_restrictive,
-            Some(false) => restrictive_never_true |= is_restrictive,
-            None if is_restrictive => restrictive.push(Expr::Nested(Box::new(transformed))),
-            None => permissive.push(Expr::Nested(Box::new(transformed))),
         }
     }
+    let admitted =
+        permissive.iter().fold(open.clone(), |admitted, (bound, _)| admitted.union(bound));
+    let denied = admitted.complement().union(&closed);
+    // A term adds nothing for the roles another one already decides.
+    permissive.retain(|(bound, _)| !bound.without(&open).is_none());
 
-    if restrictive_never_true || (!permissive_always_true && permissive.is_empty()) {
-        return Ok(PolicyPredicate::DenyAll);
+    if denied.is_every() {
+        return Ok((PolicyPredicate::DenyAll, Some(denied)));
     }
+    // PostgreSQL drops the terms of a gate one of them decides, so a term that
+    // may fail is evaluated for the roles left alone.
+    for (bound, term) in &mut permissive {
+        if super::plpgsql::may_raise(&*term, options) {
+            *bound = bound.without(&open).without(&closed);
+        }
+    }
+    for (bound, term) in &mut restrictive {
+        if super::plpgsql::may_raise(&*term, options) {
+            *bound = bound.without(&closed);
+        }
+    }
+    let restrictive: Vec<Expr> = by_roles(merged(restrictive, options))
+        .into_iter()
+        .flat_map(|(bound, terms)| {
+            if bound.is_every() {
+                return terms;
+            }
+            joined(terms, &BinaryOperator::And)
+                .map(|held| unless_roles(&bound, held, options))
+                .into_iter()
+                .collect()
+        })
+        .chain((!closed.is_none()).then(|| role_test(&closed.complement(), options)).flatten())
+        .collect();
+    let permissive: Vec<Expr> = (!open.is_none())
+        .then(|| role_test(&open, options))
+        .flatten()
+        .into_iter()
+        .chain(by_roles(merged(permissive, options)).into_iter().flat_map(|(bound, terms)| {
+            if bound.is_every() {
+                return terms;
+            }
+            for_roles(&bound, joined(terms, &BinaryOperator::Or), options).into_iter().collect()
+        }))
+        .collect();
 
     // Each condition is already parenthesised, so a grouping paren is only
     // needed when several permissive conditions are ORed together AND a
     // restrictive conjunct follows. Adding it unconditionally would churn every
     // snapshot with semantically identical output.
     let mut conjuncts = Vec::new();
-    // When any permissive policy is constantly true, the OR of all permissive
-    // conditions is true. No permissive conjunct is needed and the collected
-    // non-true permissive predicates are vacuous (true OR anything = true).
-    if !permissive_always_true && !permissive.is_empty() {
-        let mut joined = permissive
-            .into_iter()
-            .reduce(|left, right| {
-                Expr::BinaryOp {
-                    left: Box::new(left),
-                    op: BinaryOperator::Or,
-                    right: Box::new(right),
-                }
-            })
-            .expect("the permissive set is not empty");
-        if restrictive.is_empty() {
-            conjuncts.push(joined);
+    // When a permissive condition is constantly true for every role, the OR of
+    // all permissive conditions is true, so no permissive conjunct is needed.
+    if !open.is_every()
+        && let Some(admits) = joined(permissive, &BinaryOperator::Or)
+    {
+        conjuncts.push(if restrictive.is_empty() {
+            admits
         } else {
-            joined = Expr::Nested(Box::new(joined));
-            conjuncts.push(joined);
-        }
+            Expr::Nested(Box::new(admits))
+        });
     }
     conjuncts.extend(restrictive);
 
-    if conjuncts.is_empty() {
-        Ok(PolicyPredicate::AllowAll)
-    } else {
-        Ok(PolicyPredicate::Expr(Box::new(
-            conjuncts
-                .into_iter()
-                .reduce(|left, right| {
-                    Expr::BinaryOp {
-                        left: Box::new(left),
-                        op: BinaryOperator::And,
-                        right: Box::new(right),
-                    }
-                })
-                .expect("the conjunct set is not empty"),
-        )))
+    let predicate = joined(conjuncts, &BinaryOperator::And)
+        .map_or(PolicyPredicate::AllowAll, |predicate| PolicyPredicate::Expr(Box::new(predicate)));
+    Ok((predicate, (!denied.is_none()).then_some(denied)))
+}
+
+/// `term` as SQLite reads it for the role `options` settle for, over the
+/// values `bindings` names.
+fn translated_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    bindings: PolicyBindings<'_>,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let PolicyBindings { prefix, substitutions, filled } = bindings;
+    let mut transformed =
+        unfilled_term(term, (prefix, substitutions), options, table, schema, emit)?;
+    if let Some(prefix) = prefix {
+        let filled = match filled {
+            [filled] => Some(filled),
+            by_role => options.position_in_force().and_then(|position| by_role.get(position)),
+        };
+        if let Some(filled) = filled
+            && let Some(warning) =
+                filled.rewrite(&mut transformed, prefix, ("POLICY", term.policy().name()))
+        {
+            emit(warning);
+        }
     }
+    Ok(transformed)
+}
+
+/// `term` as SQLite reads it over the row `prefix` names, its columns
+/// standing for `substitutions`, before the columns the server fills and the
+/// stored ones are written in. It is kept for the batch, and a kept one
+/// raises its warnings again.
+///
+/// # Errors
+///
+/// Fails as [`row_term`] and the translation of the condition do.
+fn unfilled_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    (prefix, substitutions): (Option<&str>, &[GuardSubstitution]),
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let row = (prefix, substitutions);
+    let Some((at, key)) = term_key(term, table, schema, options) else {
+        return translate_term(term, row, options, table, schema, emit);
+    };
+    let cache = options.batch_cache();
+    let kept = cache.borrow().policy_terms.translated(at, &key, prefix, substitutions);
+    if let Some(kept) = kept {
+        let (condition, warnings) = &*kept;
+        for warning in warnings {
+            emit(warning.clone());
+        }
+        return Ok(condition.clone());
+    }
+    let mut warnings = Vec::new();
+    let condition = translate_term(term, row, options, table, schema, &mut |warning| {
+        warnings.push(warning.clone());
+        emit(warning);
+    })?;
+    cache.borrow_mut().policy_terms.keep_translated(
+        at,
+        key,
+        prefix,
+        substitutions,
+        Rc::new((condition.clone(), warnings)),
+    );
+    Ok(condition)
+}
+
+/// [`unfilled_term`], translated anew.
+///
+/// # Errors
+///
+/// Fails as [`unfilled_term`] does.
+fn translate_term<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
+    (prefix, substitutions): (Option<&str>, &[GuardSubstitution]),
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, Error> {
+    // The backing table's name is what a policy naming its own table has to
+    // resolve to, and it follows from the table and the options, so it is read
+    // here rather than passed in and risked disagreeing with the trigger.
+    let ctx = RlsTriggerContext::new(table, options);
+    let (_, renamed) = ctx.as_rename_tuple();
+
+    let mut transformed = row_term(term, prefix, options, table, schema)?;
+    // Folded before translation so a substituted default lands as the same
+    // SQL the backing table declares.
+    if let Some(prefix) = prefix {
+        fold_guard(&mut transformed, prefix, substitutions);
+    }
+    // The transformer above owns the RLS rewrites, which are session
+    // variables, `NEW` and `OLD` prefixes and backing table renames. The
+    // forward expression translator then owns the PostgreSQL to SQLite
+    // semantics, so a policy cannot smuggle an untranslated operator or
+    // function into the emitted view or trigger guard, where it would fail at
+    // apply time (ILIKE) or lie dormant until the first read (now, date_trunc).
+    // The emitted backing-table name is an alias of the declared table for
+    // type resolution.
+    let mut relation = plain_table_factor(stored_table_name(table));
+    let TableFactor::Table { alias, .. } = &mut relation else { unreachable!() };
+    *alias = Some(TableAlias {
+        explicit: true,
+        name: Ident::new(renamed),
+        columns: Vec::new(),
+        at: None,
+    });
+    let scope_query = relations_scope_query(from_relation(relation));
+    let policy_scope = sql_traits::structs::ColumnScope::from_query(
+        &scope_query,
+        schema,
+        IdentifierCase::AsWritten,
+    )?;
+    let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
+    let scoped = declared.with_pseudo_row_scope(&policy_scope);
+    transformed.translate_with_warnings(schema, &scoped, emit)
+}
+
+/// `conditions` joined by `op`, `None` where there is none.
+pub(crate) fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
+    conditions.into_iter().reduce(|left, right| {
+        Expr::BinaryOp { left: Box::new(left), op: op.clone(), right: Box::new(right) }
+    })
+}
+
+/// `predicate` failing the statement of a connection acting as no role the
+/// translation serves, where it is a runtime role function that answers the
+/// role and `table` has row-level security. A predicate denying every row
+/// stays as it is.
+///
+/// # Errors
+///
+/// Propagates a failed lookup of the table's row-level security.
+fn known_role_alone<DB: sql_traits::traits::DatabaseLike>(
+    predicate: PolicyPredicate,
+    table: &DB::Table,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<PolicyPredicate, Error> {
+    if options.get_runtime_role_function().is_none() || !table.has_row_level_security(schema)? {
+        return Ok(predicate);
+    }
+    let predicate = match predicate {
+        PolicyPredicate::DenyAll => return Ok(PolicyPredicate::DenyAll),
+        PolicyPredicate::AllowAll => None,
+        PolicyPredicate::Expr(predicate) => Some(*predicate),
+    };
+    Ok(for_known_role(predicate, options)
+        .map_or(PolicyPredicate::AllowAll, |known| PolicyPredicate::Expr(Box::new(known))))
+}
+
+/// The `WHERE` clause of a read of `table` by the acting role through the
+/// rows `predicate` admits, as [`read_filter`] writes it. The read fails for
+/// a connection acting as no role the translation serves.
+///
+/// # Errors
+///
+/// Fails as [`known_role_alone`] does.
+fn acting_read_filter<DB: sql_traits::traits::DatabaseLike>(
+    predicate: PolicyPredicate,
+    table: &DB::Table,
+    schema: &DB,
+    options: &Pg2SqliteOptions,
+) -> Result<Option<Expr>, Error> {
+    let predicate = match known_role_alone(predicate, table, schema, options)? {
+        PolicyPredicate::DenyAll => {
+            no_role(options)
+                .map_or(PolicyPredicate::DenyAll, |none| PolicyPredicate::Expr(Box::new(none)))
+        }
+        predicate => predicate,
+    };
+    Ok(read_filter(predicate, options))
+}
+
+/// A condition holding for no role a runtime role function answers, which
+/// fails the statement where it answers none of them.
+fn no_role(options: &Pg2SqliteOptions) -> Option<Expr> {
+    let served = options.get_deployment()?.acting_roles().count();
+    role_test(&RoleSet::empty(served), options)
 }
 
 /// `term` with every read of the judged row named through `prefix`, or through
@@ -681,7 +955,7 @@ fn combine_policy_predicates<DB: sql_traits::traits::DatabaseLike>(
 ///
 /// Fails as [`decided_term`] and [`qualify_row_columns`] do.
 fn row_term<DB: sql_traits::traits::DatabaseLike>(
-    term: &GateTerm<'_, DB::Policy>,
+    term: &GateTerm<'_, DB>,
     prefix: Option<&str>,
     options: &crate::options::TranslationContext<'_, DB>,
     table: &DB::Table,
@@ -689,7 +963,7 @@ fn row_term<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Expr, Error> {
     let mut expr = decided_term(term, table, schema, options)?;
     if let Some(prefix) = prefix {
-        qualify_row_columns(expr.to_mut(), prefix, table, schema)?;
+        qualify_row_columns(Rc::make_mut(&mut expr), prefix, table, schema)?;
     }
     let ctx = RlsTriggerContext::new(table, options);
     Ok(transform_expr(&expr, options, table, schema, prefix, Some(ctx.as_rename_tuple())))
@@ -758,6 +1032,8 @@ struct WriteGuard {
     columns: Vec<TriggerColumn>,
     /// `USING` on the existing row, for UPDATE.
     using: Option<PolicyPredicate>,
+    /// The roles `USING` denies every row, `None` where it denies none.
+    denied: Option<RoleSet>,
     /// The `SELECT` policies an upsert holds the existing row it updates to,
     /// for the backing table's UPDATE under strict validation.
     visible: Option<PolicyPredicate>,
@@ -766,6 +1042,8 @@ struct WriteGuard {
     /// The `SELECT` policies an UPDATE reading a column, or an INSERT reading
     /// its row back, holds the new row to.
     read_back: Option<PolicyPredicate>,
+    /// The `WITH` items the predicates on the stored row read.
+    items: Vec<Cte>,
 }
 
 /// Refuses a volatile default of a column the `INSERT` check `gate` reads,
@@ -792,10 +1070,15 @@ fn refuse_volatile_checked_defaults<DB: sql_traits::traits::DatabaseLike>(
         return Ok(());
     }
     for term in gate.permissive().iter().chain(gate.restrictive()) {
-        let guard = row_term(term, Some("NEW"), options, table, schema)?;
-        if let Some((column, default)) =
-            volatile.iter().find(|(column, _)| reads_prefixed_column(&guard, "NEW", &column.name))
-        {
+        let guards = term_arms(term, schema, options, &mut |_| {}, |options, _| {
+            row_term(term, Some("NEW"), options, table, schema)
+        })?;
+        let reads = |name: &str| {
+            guards.iter().any(|(_, arm)| {
+                matches!(arm, Arm::Answer(guard) if reads_prefixed_column(guard, "NEW", name))
+            })
+        };
+        if let Some((column, default)) = volatile.iter().find(|(column, _)| reads(&column.name)) {
             return Err(reject_duplicated_operand(
                 &format!(
                     "column \"{}\" DEFAULT in the RLS insert path of table \"{}\"",
@@ -809,25 +1092,106 @@ fn refuse_volatile_checked_defaults<DB: sql_traits::traits::DatabaseLike>(
     Ok(())
 }
 
-/// Builds the write-guard predicates for one DML event from `rows`, the
-/// answer for the statement the event stands for, on the view `grants`
-/// projects, or on the backing table when `grants` is `None`.
-fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
-    rows: &Rows<'_, DB>,
-    kind: GuardKind,
+/// The condition of `term` where it draws a value anew on each evaluation,
+/// for the role `options` settle for.
+///
+/// # Errors
+///
+/// Fails as [`decided_term`] does, and where a function it calls cannot be
+/// read.
+fn redrawn_condition<DB: sql_traits::traits::DatabaseLike>(
+    term: &GateTerm<'_, DB>,
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: Option<&RoleTable>,
+) -> Result<Option<Rc<Expr>>, Error> {
+    let condition = decided_term(term, table, schema, options)?;
+    let key = term_key(term, table, schema, options);
+    let cache = options.batch_cache();
+    if let Some((at, key)) = &key
+        && let Some(redrawn) = cache.borrow().policy_terms.redrawn(*at, key)
+    {
+        return Ok(redrawn.then_some(condition));
+    }
+    let scope =
+        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
+    let declared = options.with_declaration(crate::options::Declaration::Policy(term.policy()));
+    let inlined = super::sql_helper::inlined_calls(
+        &condition,
+        schema,
+        &declared.with_pseudo_row_scope(&scope),
+    )?;
+    let redrawn = !is_replayable(&scrub_policy_stable_exprs(&inlined, options), options);
+    if let Some((at, key)) = &key {
+        cache.borrow_mut().policy_terms.keep_redrawn(*at, key, redrawn);
+    }
+    Ok(redrawn.then_some(condition))
+}
+
+/// Refuses a policy of `gates` whose predicate draws a value anew for a role
+/// it binds, since it reaches both the trigger guard and the forwarding
+/// `WHERE` or backing check, two independent draws.
+///
+/// # Errors
+///
+/// Refuses the first such policy, naming it, and propagates a failure to
+/// translate a policy.
+fn refuse_redrawn_policies<'g, 'db: 'g, DB: sql_traits::traits::DatabaseLike>(
+    gates: impl Iterator<Item = &'g PolicyGate<'db, DB>>,
+    options: &crate::options::TranslationContext<'_, DB>,
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<(), Error> {
+    for gate in gates {
+        for term in gate.permissive().iter().chain(gate.restrictive()) {
+            let arms = term_arms(term, schema, options, &mut |_| {}, |options, _| {
+                redrawn_condition(term, table, schema, options)
+            })?;
+            let Some(expr) = arms.into_iter().find_map(|(_, arm)| {
+                match arm {
+                    Arm::Answer(expr) => expr,
+                    Arm::Denied(..) => None,
+                }
+            }) else {
+                continue;
+            };
+            let clause = match (term.clause(), gate.row()) {
+                (sql_traits::structs::PolicyClause::WithCheck, _) => "WITH CHECK",
+                (_, RowVersion::Existing) => "USING",
+                (_, _) if gate.command() == GatedCommand::Select => "USING (on the new row)",
+                (_, _) => "USING (as WITH CHECK)",
+            };
+            return Err(reject_duplicated_operand(
+                &format!(
+                    "policy \"{}\" {clause} predicate on table \"{}\"",
+                    term.policy().name(),
+                    table.table_name()
+                ),
+                &expr,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Builds the write-guard predicates for one DML event from `rows`, the
+/// answer for the statement the event stands for, on the view or, when
+/// `on_backing` holds, on the backing table. The stored row a guard judges
+/// already holds its defaults and generated columns.
+fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
+    rows: &Rows<'_, DB>,
+    (kind, judged): (GuardKind, Judged),
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    on_backing: bool,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<WriteGuard, Error> {
-    let columns = trigger_columns(table, schema, options, grants)?;
-    let subs = guard_substitutions(&columns, kind, options, table, schema)?;
-    let stored = match kind {
-        GuardKind::Update => stored_substitutions(&columns, table, schema, options)?,
-        GuardKind::Insert => Vec::new(),
+    let columns = trigger_columns(table, schema, options)?;
+    let subs = match judged {
+        Judged::Written => guard_substitutions(&columns, kind, options, table, schema)?,
+        Judged::Stored => Vec::new(),
     };
-    let table_name = table.table_name();
     let (using_gate, check_gate, read_back_gate) = match kind {
         GuardKind::Insert => {
             (
@@ -848,53 +1212,25 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
     // UPDATE has to hold the row it updates to the SELECT policies the view
     // reads through.
     let visible_gate =
-        (kind == GuardKind::Update && grants.is_none() && options.is_strict_rls_validation())
+        (kind == GuardKind::Update && on_backing && options.is_strict_rls_validation())
             .then(|| rows.gate(GatedCommand::Select, RowVersion::Existing))
             .flatten();
     if kind == GuardKind::Insert {
         refuse_volatile_checked_defaults(&columns, check_gate, options, table, schema)?;
     }
-    // A volatile policy predicate reaches both the trigger guard and the
-    // forwarding WHERE or backing check, two independent draws.
-    let scope =
-        sql_traits::structs::ColumnScope::for_table(table, schema, IdentifierCase::AsWritten);
-    for gate in [using_gate, visible_gate, check_gate, read_back_gate].into_iter().flatten() {
-        for term in gate.permissive().iter().chain(gate.restrictive()) {
-            let expr = decided_term(term, table, schema, options)?;
-            let inlined = super::sql_helper::inlined_calls(
-                &expr,
-                schema,
-                &options.with_pseudo_row_scope(&scope),
-            )?;
-            if is_replayable(&scrub_policy_stable_exprs(&inlined, options), options) {
-                continue;
-            }
-            let clause = match (term.clause(), gate.row()) {
-                (sql_traits::structs::PolicyClause::WithCheck, _) => "WITH CHECK",
-                (_, RowVersion::Existing) => "USING",
-                (_, _) if gate.command() == GatedCommand::Select => "USING (on the new row)",
-                (_, _) => "USING (as WITH CHECK)",
-            };
-            return Err(reject_duplicated_operand(
-                &format!(
-                    "policy \"{}\" {clause} predicate on table \"{}\"",
-                    term.policy().name(),
-                    table_name
-                ),
-                &expr,
-            ));
-        }
-    }
+    let gates = [using_gate, visible_gate, check_gate, read_back_gate];
+    refuse_redrawn_policies(gates.into_iter().flatten(), options, table, schema)?;
     let event = match kind {
         GuardKind::Insert => TriggerEvent::Insert,
         GuardKind::Update => TriggerEvent::Update(Vec::new()),
     };
-    let filled = super::key_derived::ServerFilled::of(table, &event, schema, options)?;
+    let filled = super::key_derived::ServerFilled::of_roles(table, &event, schema, options)?;
     let mut combine = |gate: Option<&PolicyGate<'_, DB>>, prefix: &str, substitutions| {
-        let filled = (prefix == "NEW" && !filled.is_empty()).then_some(&filled);
-        combine_policy_predicates(
+        let fills = prefix == "NEW" && filled.iter().any(|filled| !filled.is_empty());
+        let filled = if fills { filled.as_slice() } else { &[] };
+        combine_with_denied(
             gate,
-            PolicyBindings { prefix: Some(prefix), substitutions, stored: &stored, filled },
+            PolicyBindings { prefix: Some(prefix), substitutions, filled },
             options,
             table,
             schema,
@@ -902,20 +1238,218 @@ fn build_write_guard<DB: sql_traits::traits::DatabaseLike>(
         )
     };
     // An exempt role has no gate, which combines to every row.
-    let using = match kind {
-        GuardKind::Update => Some(combine(using_gate, "OLD", &[])?),
-        GuardKind::Insert => None,
+    let (using, denied) = match kind {
+        GuardKind::Update => {
+            let (using, denied) = combine(using_gate, "OLD", &[])?;
+            (Some(known_role_alone(using, table, schema, options)?), denied)
+        }
+        GuardKind::Insert => (None, None),
     };
     let visible = match visible_gate {
-        Some(gate) => Some(combine(Some(gate), "OLD", &[])?),
+        Some(gate) => Some(combine(Some(gate), "OLD", &[])?.0),
         None => None,
     };
-    let check = combine(check_gate, "NEW", &subs)?;
+    let check = combine(check_gate, "NEW", &subs)?.0;
+    let check = match kind {
+        GuardKind::Insert => known_role_alone(check, table, schema, options)?,
+        GuardKind::Update => check,
+    };
     let read_back = match read_back_gate {
-        Some(gate) => Some(combine(Some(gate), "NEW", &subs)?),
+        Some(gate) => Some(combine(Some(gate), "NEW", &subs)?.0),
         None => None,
     };
-    Ok(WriteGuard { columns, using, visible, check, read_back })
+    Ok(WriteGuard { columns, using, denied, visible, check, read_back, items: Vec::new() })
+}
+
+/// The `WITH` item of a guard judging the stored row that holds its table's
+/// [`unwritten_rows`].
+const UNWRITTEN: &str = "pg2sqlite_unwritten";
+/// The one that holds those of them the table's view shows.
+const SHOWN: &str = "pg2sqlite_shown";
+
+/// The rows `backing`, the backing table of `table`, held before the write of
+/// the judged row, which PostgreSQL's policies read while the replica has
+/// already stored it.
+fn unwritten_rows<DB: sql_traits::traits::DatabaseLike>(
+    backing: &str,
+    kind: GuardKind,
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<Query, Error> {
+    let identity = super::reentry::row_identity(&stored_table_name(table), schema)?;
+    let columns = || -> Result<Vec<Ident>, LookupError> {
+        Ok(collect_column_names(table, schema)?.iter().map(|name| quoted_ident(name)).collect())
+    };
+    let others = SetExpr::Select(Box::new(make_simple_select(
+        ast_builder::select_items(columns()?.into_iter().map(Expr::Identifier).collect()),
+        from_relation(plain_table_factor(generated_object_name(backing))),
+        Some(Expr::BinaryOp {
+            left: Box::new(Expr::Identifier(Ident::new(identity))),
+            op: BinaryOperator::NotEq,
+            right: Box::new(prefixed_column_expr("NEW", identity)),
+        }),
+    )));
+    let rows = match kind {
+        GuardKind::Insert => others,
+        GuardKind::Update => {
+            let old = columns()?
+                .into_iter()
+                .map(|column| Expr::CompoundIdentifier(vec![Ident::new("OLD"), column]))
+                .collect();
+            SetExpr::SetOperation {
+                op: SetOperator::Union,
+                set_quantifier: SetQuantifier::All,
+                left: Box::new(others),
+                right: Box::new(SetExpr::Select(Box::new(make_simple_select(
+                    ast_builder::select_items(old),
+                    Vec::new(),
+                    None,
+                )))),
+            }
+        }
+    };
+    Ok(make_query(None, rows))
+}
+
+/// Reads the `WITH` item `item` wherever a predicate reads `relation`.
+struct ReadInstead {
+    relation: Ident,
+    item: Ident,
+}
+
+impl VisitorMut for ReadInstead {
+    type Break = ();
+
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table { name, alias, args: None, .. } = factor
+            && last_ident(name)
+                .is_some_and(|named| named.value.eq_ignore_ascii_case(&self.relation.value))
+        {
+            alias.get_or_insert_with(|| {
+                TableAlias {
+                    explicit: true,
+                    name: self.relation.clone(),
+                    columns: Vec::new(),
+                    at: None,
+                }
+            });
+            *name = ObjectName::from(vec![self.item.clone()]);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// [`build_write_guard`] on the backing table, with the row its predicates on
+/// the new row judge. That is the stored row where one of them reads a column
+/// a `BEFORE` trigger the replica runs after the write fills. Their subqueries
+/// on the table then read its [`unwritten_rows`], through its `SELECT` policies
+/// where they read its view. One reading it through a view the source declares,
+/// or through the policies of another table, reads the stored row too.
+///
+/// # Errors
+///
+/// Fails as [`build_write_guard`] and [`filled_on`] do, and refuses to judge
+/// the stored row of a table keeping an overlay or of one whose rows SQLite
+/// numbers by a key a trigger assigns.
+fn build_backing_guard<DB: sql_traits::traits::DatabaseLike>(
+    rows: &Rows<'_, DB>,
+    kind: GuardKind,
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<(WriteGuard, Judged), Error> {
+    let event = match kind {
+        GuardKind::Insert => MaintainedEvent::Insert,
+        GuardKind::Update => MaintainedEvent::Update,
+    };
+    let written = (kind, Judged::Written);
+    let filled = filled_on(table, event, schema, options)?;
+    if filled.is_empty() {
+        let guard = build_write_guard(rows, written, table, schema, options, true, emit)?;
+        return Ok((guard, Judged::Written));
+    }
+    let mut raised = Vec::new();
+    let guard = build_write_guard(rows, written, table, schema, options, true, &mut |warning| {
+        raised.push(warning);
+    })?;
+    let mut reads_filled = false;
+    let mut admits_none = false;
+    for predicate in core::iter::once(&guard.check).chain(&guard.read_back) {
+        match predicate {
+            PolicyPredicate::DenyAll => admits_none = true,
+            PolicyPredicate::AllowAll => {}
+            PolicyPredicate::Expr(predicate) => {
+                reads_filled |=
+                    filled.iter().any(|column| reads_prefixed_column(predicate, "NEW", column));
+            }
+        }
+    }
+    if admits_none || !reads_filled {
+        raised.into_iter().for_each(emit);
+        return Ok((guard, Judged::Written));
+    }
+    if super::overlay::is_overlaid(table, options) {
+        return Err(Error::forward_refusal(format!(
+            "A row-level security policy on {} reads a column a BEFORE trigger fills, which the \
+             replica judges after the write, and the table keeps an overlay, whose TEMP triggers \
+             SQLite fires in the order they were created, so the judgement would run before the \
+             trigger fills the row.",
+            table.table_name()
+        )));
+    }
+    if let Some(key) = numbered_key(table, schema)?
+        && filled.iter().any(|column| column == key.column_name())
+    {
+        return Err(moved_row(
+            table.table_name(),
+            key.column_name(),
+            "a row-level security policy reading a column a trigger fills",
+        ));
+    }
+    // Helpers reading the table are items of the guard's `WITH`, where the
+    // rewrite reaches the relations they read.
+    let ctx = RlsTriggerContext::new(table, options);
+    let relations = [ctx.table_name, &ctx.inner_table_name]
+        .map(|name| emitted_namespace::key(&generated_object_name(name)));
+    let shared = SharedSets::default();
+    let judging = options.with_judging(&relations, &shared);
+    let stored = (kind, Judged::Stored);
+    let WriteGuard { mut check, mut read_back, .. } =
+        build_write_guard(rows, stored, table, schema, &judging, true, emit)?;
+    let shown = rls_read_predicate(table, schema, &judging, &mut |_| {})?;
+    let shown = acting_read_filter(shown, table, schema, &judging)?;
+    let grants = RoleTable::acting(table, schema, options)?;
+    // SQLite reads an item it does not materialize through the table's indexes.
+    let through_indexes = Some(CteAsMaterialized::NotMaterialized);
+    let shown =
+        with_item(Ident::new(SHOWN), &[], backing_rows(&ctx, &grants, shown), through_indexes);
+    let mut unwritten =
+        ReadInstead { relation: quoted_ident(&ctx.inner_table_name), item: Ident::new(UNWRITTEN) };
+    let mut view = ReadInstead { relation: quoted_ident(ctx.table_name), item: Ident::new(SHOWN) };
+    let mut items = shared.into_items();
+    items.push(shown);
+    for item in &mut items {
+        let _: ControlFlow<()> = walk_mut(&mut item.query, &mut unwritten);
+        let _: ControlFlow<()> = walk_mut(&mut item.query, &mut view);
+    }
+    for predicate in core::iter::once(&mut check).chain(&mut read_back) {
+        if let PolicyPredicate::Expr(predicate) = predicate {
+            let _: ControlFlow<()> = walk_mut(predicate.as_mut(), &mut unwritten);
+            let _: ControlFlow<()> = walk_mut(predicate.as_mut(), &mut view);
+        }
+    }
+    let rows = unwritten_rows(&ctx.inner_table_name, kind, table, schema)?;
+    items.insert(0, with_item(Ident::new(UNWRITTEN), &[], rows, through_indexes));
+    let predicates = core::iter::once(&check).chain(&read_back).filter_map(|predicate| {
+        match predicate {
+            PolicyPredicate::Expr(predicate) => Some(&**predicate),
+            PolicyPredicate::AllowAll | PolicyPredicate::DenyAll => None,
+        }
+    });
+    let items = read_items(items, predicates);
+    let guard = WriteGuard { check, read_back, items, ..guard };
+    Ok((guard, Judged::Stored))
 }
 
 /// Returns whether the table named `table_name` has a backing table behind a
@@ -1009,44 +1543,19 @@ fn build_row_identity_clause(columns: &[String], pk_columns: &[String]) -> Expr 
         .expect("a table has at least one identity column")
 }
 
-/// What row-level security applies to one statement shape, for the acting
-/// role.
-enum Rows<'s, DB: DatabaseLike> {
-    /// The role is exempt, so every row passes.
-    Exempt,
-    /// The gates a row passes.
-    Gated(Vec<PolicyGate<'s, DB>>),
-}
-
-impl<'s, DB: DatabaseLike> Rows<'s, DB> {
-    /// The gate `command`'s policies put on `row`, or `None` where the role is
-    /// exempt or the statement puts no such gate.
-    fn gate(&self, command: GatedCommand, row: RowVersion) -> Option<&PolicyGate<'s, DB>> {
-        match self {
-            Self::Exempt => None,
-            Self::Gated(gates) => {
-                gates.iter().find(|gate| gate.command() == command && gate.row() == row)
-            }
-        }
-    }
-
-    /// Whether no policy at all gates `command`'s `row`, which PostgreSQL
-    /// reports as the command having no policy.
-    fn has_no_policy(&self, command: GatedCommand, row: RowVersion) -> bool {
-        self.gate(command, row)
-            .is_some_and(|gate| gate.permissive().is_empty() && gate.restrictive().is_empty())
-    }
-}
-
-/// Who this translation runs as: the deployment acting role it names, or a
-/// caller holding none.
+/// What row-level security applies to `statement` on `table`, as `sql-traits`
+/// answers it for the deployment acting role this translation runs as, or for
+/// each acting role a runtime role function answers, or for a caller holding
+/// no role.
 ///
 /// The schema owner role owns what the schema creates, and has to be declared
 /// too.
-fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
+fn row_security<'s, DB: sql_traits::traits::DatabaseLike>(
+    table: &'s DB::Table,
     schema: &'s DB,
-    options: &Pg2SqliteOptions,
-) -> Result<ActingRole<'s, <DB as DatabaseLike>::Role>, Error> {
+    statement: RowStatement,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Rows<'s, DB>, Error> {
     if let Some(name) = options.get_schema_owner_role()
         && schema.role(name).is_none()
     {
@@ -1055,35 +1564,33 @@ fn acting_role<'s, DB: sql_traits::traits::DatabaseLike>(
              CREATE ROLE, as PostgreSQL requires before a role can act or own."
         )));
     }
-    Ok(match session_variable::acting_role(schema, options)? {
-        Some(role) => ActingRole::Declared(role),
-        None => ActingRole::Public,
-    })
+    let roles = session_variable::served_roles(schema, options)?;
+    if roles.is_empty() {
+        return settled_rows(table, schema, statement, ActingRole::Public, options);
+    }
+    served_rows(table, schema, statement, &roles, options)
 }
 
-/// What row-level security applies to `statement` on `table`, as `sql-traits`
-/// answers it for the acting role.
-fn row_security<'s, DB: sql_traits::traits::DatabaseLike>(
-    table: &'s DB::Table,
-    schema: &'s DB,
-    statement: RowStatement,
-    options: &Pg2SqliteOptions,
-) -> Result<Rows<'s, DB>, Error> {
-    settled_rows(table, schema, statement, acting_role(schema, options)?)
-}
-
-/// What row-level security applies to `statement` on `table` for `role`.
-fn settled_rows<'s, DB: sql_traits::traits::DatabaseLike>(
+/// What `sql-traits` answers for `statement` on `table` for `role`.
+///
+/// # Errors
+///
+/// Refuses policies PostgreSQL cannot settle for `role` or finds recursive,
+/// and propagates a lookup failure.
+pub(crate) fn row_security_for<'s, DB: sql_traits::traits::DatabaseLike>(
     table: &'s DB::Table,
     schema: &'s DB,
     statement: RowStatement,
     role: ActingRole<'s, <DB as DatabaseLike>::Role>,
-) -> Result<Rows<'s, DB>, Error> {
+) -> Result<RowAnswer, Error> {
     let answer = table.row_security(statement, role, schema);
     let refusal = |reason: String| Err(Error::forward_refusal(reason));
     match answer {
-        Ok(RowSecurity::Exempt(_)) => Ok(Rows::Exempt),
-        Ok(RowSecurity::Gated(gates)) => Ok(Rows::Gated(gates)),
+        Ok(RowSecurity::Exempt(_)) => Ok(RowAnswer::Exempt),
+        Ok(RowSecurity::Gated(gates)) => {
+            let policies: Vec<_> = table.policies(schema)?.collect();
+            Ok(RowAnswer::gated(&gates, &policies))
+        }
         Ok(RowSecurity::InfiniteRecursion { relation }) => {
             refusal(format!(
                 "the policies on '{}' expand back into '{relation}' while its own policies are \
@@ -1096,7 +1603,7 @@ fn settled_rows<'s, DB: sql_traits::traits::DatabaseLike>(
         Err(RowSecurityError::RoleRequired { policy }) => {
             refusal(format!(
                 "policy '{policy}' on table '{}' is scoped to a specific role. Call \
-                 with_acting_role to specify which role this translation targets.",
+                 with_runtime_role_function to serve the deployment's acting roles.",
                 table.table_name()
             ))
         }
@@ -1136,7 +1643,7 @@ fn write_trigger_prologue<'s, DB: sql_traits::traits::DatabaseLike>(
     table: &'s DB::Table,
     schema: &'s DB,
     statement: RowStatement,
-    options: &Pg2SqliteOptions,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<(RlsTriggerContext<'s>, Rows<'s, DB>), Error> {
     Ok((RlsTriggerContext::new(table, options), row_security(table, schema, statement, options)?))
 }
@@ -1339,7 +1846,7 @@ fn collect_session_variable_patterns(expr: &Expr, patterns: &mut Vec<SessionRead
 
 /// Validates that everything an expression reads of the session is declared:
 /// each setting by the deployment and paired by a mapping, the acting role by
-/// `with_acting_role`, and the login role by the deployment.
+/// `with_runtime_role_function`, and the login role by the deployment.
 ///
 /// # Errors
 ///
@@ -2028,7 +2535,7 @@ fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
     let rows = row_security(table, schema, RowStatement::Select, options)?;
     combine_policy_predicates(
         rows.gate(GatedCommand::Select, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2036,12 +2543,42 @@ fn rls_read_predicate<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
+/// What `read` answers of `table`, kept among `answers` for the batch
+/// `options` translates when the batch holds `schema`.
+///
+/// The answer belongs to the table, so `read` is handed the context declaring
+/// it, written against `schema`, whatever position the caller asks from.
+///
+/// # Errors
+///
+/// Fails as `read` does.
+fn kept_for_table<T: Clone, DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    answers: impl Fn(&mut BatchCache) -> &mut RoleAnswers<T>,
+    read: impl FnOnce(&crate::options::TranslationContext<'_, DB>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let holder = address(schema);
+    let at = (holder, address(table));
+    let role = options.role_in_force();
+    let cache = options.batch_cache();
+    if let Some(kept) = answers(&mut cache.borrow_mut()).of(at, role) {
+        return Ok(kept.clone());
+    }
+    let declaring = options.declaring();
+    let answer = read(&declaring.with_written_schema(schema))?;
+    let mut cache = cache.borrow_mut();
+    if cache.holds(holder) {
+        answers(&mut cache).keep(at, role, answer.clone());
+    }
+    Ok(answer)
+}
+
 /// The `SELECT` policies that may hide rows of `table` from the acting role,
 /// permissive ones first, or `None` when the role reads every row, as the
-/// view [`rls_read_predicate`] builds reads them.
-///
-/// The answer belongs to the table, so the policies are read in the context
-/// declaring it, whatever position the caller asks from.
+/// view [`rls_read_predicate`] builds reads them, kept as [`kept_for_table`]
+/// does.
 ///
 /// # Errors
 ///
@@ -2050,11 +2587,26 @@ pub(crate) fn hiding_policies<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<Option<Vec<String>>, Error> {
+) -> Result<Hiding, Error> {
     if !table.has_row_level_security(schema)? {
         return Ok(None);
     }
-    let options = &options.declaring();
+    kept_for_table(
+        table,
+        schema,
+        options,
+        |cache| &mut cache.hiding_policies,
+        |options| read_hiding_policies(table, schema, options),
+    )
+}
+
+/// [`hiding_policies`] of `table`, under row-level security, read in
+/// `options`, the context declaring it.
+fn read_hiding_policies<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Hiding, Error> {
     // The view reports what its predicate loses, so this second reading of
     // the same policies reports nothing.
     if matches!(rls_read_predicate(table, schema, options, &mut |_| {})?, PolicyPredicate::AllowAll)
@@ -2064,11 +2616,70 @@ pub(crate) fn hiding_policies<DB: sql_traits::traits::DatabaseLike>(
     let rows = row_security(table, schema, RowStatement::Select, options)?;
     // A table whose policies hide rows gates its `SELECT`, every policy once.
     let names =
-        rows.gate(GatedCommand::Select, RowVersion::Existing).map_or_else(Vec::new, |gate| {
+        rows.gate(GatedCommand::Select, RowVersion::Existing).map_or_else(Rc::default, |gate| {
             let terms = gate.permissive().iter().chain(gate.restrictive());
             terms.map(|term| term.policy().name().to_string()).collect()
         });
     Ok(Some(names))
+}
+
+/// The acting roles the `SELECT` policies of `table` may hide a row from,
+/// `None` when every role reads every row, as [`hiding_policies`] answers,
+/// kept as [`kept_for_table`] does.
+///
+/// # Errors
+///
+/// Fails as [`rls_read_predicate`] does.
+pub(crate) fn roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, Error> {
+    if !table.has_row_level_security(schema)? {
+        return Ok(None);
+    }
+    kept_for_table(
+        table,
+        schema,
+        options,
+        |cache| &mut cache.missing_rows,
+        |options| read_roles_missing_rows(table, schema, options),
+    )
+}
+
+/// [`roles_missing_rows`] of `table`, under row-level security, read in
+/// `options`, the context declaring it.
+fn read_roles_missing_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, Error> {
+    let rows = row_security(table, schema, RowStatement::Select, options)?;
+    let Some(gate) = rows.gate(GatedCommand::Select, RowVersion::Existing) else {
+        return Ok(None);
+    };
+    // The roles `term` binds, by whether it passes them every row.
+    let passing = |term: &GateTerm<'_, DB>| {
+        let bindings = PolicyBindings { prefix: None, substitutions: &[], filled: &[] };
+        term_arms(term, schema, options, &mut |_| {}, |options, emit| {
+            translated_term(term, bindings, options, table, schema, emit)
+                .map(|condition| constant_truth(&condition) == Some(true))
+        })
+        .map(|arms| {
+            arms.into_iter()
+                .filter(|(_, arm)| matches!(arm, Arm::Answer(true)))
+                .fold(term.bound().none_of(), |passing, (roles, _)| passing.union(&roles))
+        })
+    };
+    let mut admitted = gate.held().complement();
+    for term in gate.permissive() {
+        admitted = admitted.union(&passing(term)?);
+    }
+    let mut missing = admitted.complement();
+    for term in gate.restrictive() {
+        missing = missing.union(&term.bound().without(&passing(term)?));
+    }
+    Ok((!missing.is_none()).then_some(missing))
 }
 
 /// A clause of a policy the replica enforces.
@@ -2077,14 +2688,14 @@ pub(crate) struct EnforcedClause<'s> {
     pub(crate) policy: &'s str,
     /// The clause, each condition in it the acting role decides written as
     /// its value, as [`decided_term`] writes it.
-    pub(crate) condition: Cow<'s, Expr>,
+    pub(crate) condition: Rc<Expr>,
     /// Whether the clause judges a row the table stores, its columns read
     /// from the stored row, rather than the row an `INSERT` proposes.
     pub(crate) stored: bool,
 }
 
-/// Each clause of a policy the replica enforces on `table` for the acting
-/// role, once.
+/// Each clause of a policy the replica enforces on `table` for a role it
+/// serves, once for the roles deciding its conditions alike.
 ///
 /// # Errors
 ///
@@ -2111,11 +2722,20 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
         for gate in &gates {
             for term in gate.permissive().iter().chain(gate.restrictive()) {
                 let (policy, stored) = (term.policy().name(), gate.row() != RowVersion::Inserted);
-                let clause = (policy, term.expression().expression(), stored);
+                let clause = (policy, term.expression(), stored);
                 if !seen.contains(&clause) {
                     seen.push(clause);
-                    let condition = decided_term(term, table, schema, options)?;
-                    clauses.push(EnforcedClause { policy, condition, stored });
+                    let arms = term_arms(term, schema, options, &mut |_| {}, |options, _| {
+                        decided_term(term, table, schema, options)
+                    })?;
+                    clauses.extend(arms.into_iter().filter_map(|(_, arm)| {
+                        match arm {
+                            Arm::Answer(condition) => {
+                                Some(EnforcedClause { policy, condition, stored })
+                            }
+                            Arm::Denied(..) => None,
+                        }
+                    }));
                 }
             }
         }
@@ -2123,7 +2743,12 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(clauses)
 }
 
-fn generated_object_name(name: &str) -> ObjectName {
+/// What the names of the guards that may judge the stored row end in, after
+/// the backing table's.
+const INSERT_CHECK: &str = "insert_check";
+const UPDATE_STORED_CHECK: &str = "update_stored_check";
+
+pub(super) fn generated_object_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
 
@@ -2134,12 +2759,78 @@ fn generate_rls_view_statement_with_context<DB: sql_traits::traits::DatabaseLike
     grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Statement, Error> {
-    let selection = read_filter(rls_read_predicate(table, schema, options, emit)?, options);
+    let selection = shown_selection(table, schema, options, emit)?;
     Ok(backing_view(&RlsTriggerContext::new(table, options), grants, selection))
 }
 
-/// The view named after the table, reading the columns `grants` lets it read
-/// from the backing table, filtered by `selection`.
+/// The rows of `table` its view shows the acting roles.
+///
+/// # Errors
+///
+/// Fails as [`shown_selection`] does.
+pub(super) fn shown_rows<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Query, Error> {
+    let grants = RoleTable::acting(table, schema, options)?;
+    let selection = if table.has_row_level_security(schema)? {
+        shown_selection(table, schema, options, &mut |_| {})?
+    } else {
+        None
+    };
+    Ok(backing_rows(&RlsTriggerContext::new(table, options), &grants, selection))
+}
+
+/// The condition the view of `table`, which has row-level security, shows a
+/// row under.
+///
+/// # Errors
+///
+/// Fails as [`rls_read_predicate`] and [`read_in_place`] do.
+fn shown_selection<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Option<Expr>, Error> {
+    let predicate = rls_read_predicate(table, schema, options, emit)?;
+    let mut selection = acting_read_filter(predicate, table, schema, options)?;
+    if let Some(selection) = &mut selection {
+        read_in_place(selection, table, schema, options)?;
+    }
+    Ok(selection)
+}
+
+/// The relations standing for `table`, which no acting role reads, a backing
+/// table holding its columns and nothing else the source declares, and the
+/// view over it. Neither ever holds a row, so nothing left out would be
+/// observed, and a definition SQLite has no form for refuses no batch.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(crate) fn unread_table<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    grants: &RoleTable,
+) -> Result<Vec<Statement>, Error> {
+    let ctx = RlsTriggerContext::new(table, options);
+    let mut backing = ast_builder::blank_create_table(generated_object_name(&ctx.inner_table_name));
+    backing.columns = table
+        .columns(schema)?
+        .map(|column| {
+            let data_type = translate_data_type(column.data_type(schema), schema, options)
+                .unwrap_or(DataType::Unspecified);
+            ColumnDef { name: quoted_ident(column.column_name()), data_type, options: Vec::new() }
+        })
+        .collect();
+    Ok(vec![Statement::CreateTable(backing), backing_view(&ctx, grants, None)])
+}
+
+/// The view named after the table, reading the columns `grants` list from the
+/// backing table, filtered by `selection`.
 fn backing_view(
     ctx: &RlsTriggerContext<'_>,
     grants: &RoleTable,
@@ -2152,8 +2843,7 @@ fn backing_view(
     )
 }
 
-/// The columns `grants` lets the role read from the backing table, filtered
-/// by `selection`.
+/// The columns of the backing table `grants` list, filtered by `selection`.
 fn backing_rows(
     ctx: &RlsTriggerContext<'_>,
     grants: &RoleTable,
@@ -2162,15 +2852,14 @@ fn backing_rows(
     rows_of(generated_object_name(&ctx.inner_table_name), grants, selection)
 }
 
-/// The columns `grants` lets the role read from `relation`, filtered by
-/// `selection`.
+/// The columns of `relation` that `grants` list, filtered by `selection`.
 fn rows_of(
     relation: ObjectName,
     grants: &RoleTable,
     selection: Option<Expr>,
 ) -> sqlparser::ast::Query {
     let projection = grants
-        .readable()
+        .column_names()
         .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(quoted_ident(column))))
         .collect();
     make_query(
@@ -2202,13 +2891,14 @@ pub(crate) fn owner_read_rows<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Query>, Error> {
-    let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
+    let owner = ActingRole::Declared(owner);
+    let rows = settled_rows(table, schema, RowStatement::Select, owner, options)?;
     if matches!(rows, Rows::Exempt) {
         return Ok(None);
     }
     let predicate = combine_policy_predicates(
         rows.gate(GatedCommand::Select, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2265,11 +2955,12 @@ impl<DB: sql_traits::traits::DatabaseLike> OwnerWrite<'_, DB> {
             Event::Update => RowStatement::Update { reads: true },
             Event::Delete | Event::Truncate => RowStatement::Delete { reads: true },
         };
-        let rows = settled_rows(self.table, schema, statement, ActingRole::Declared(self.owner))?;
+        let owner = ActingRole::Declared(self.owner);
+        let rows = settled_rows(self.table, schema, statement, owner, options)?;
         let mut combine = |command, row| {
             combine_policy_predicates(
                 rows.gate(command, row),
-                PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+                PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
                 options,
                 self.table,
                 schema,
@@ -2432,8 +3123,10 @@ pub(crate) fn binds_owner<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     owner: &<DB as DatabaseLike>::Role,
     schema: &DB,
+    options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    let rows = settled_rows(table, schema, RowStatement::Select, ActingRole::Declared(owner))?;
+    let owner = ActingRole::Declared(owner);
+    let rows = settled_rows(table, schema, RowStatement::Select, owner, options)?;
     Ok(!matches!(rows, Rows::Exempt))
 }
 
@@ -2450,14 +3143,14 @@ pub(crate) fn owner_lock_narrows<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    let rows =
-        settled_rows(table, schema, RowStatement::SelectLocking, ActingRole::Declared(owner))?;
+    let owner = ActingRole::Declared(owner);
+    let rows = settled_rows(table, schema, RowStatement::SelectLocking, owner, options)?;
     if matches!(rows, Rows::Exempt) {
         return Ok(false);
     }
     let update = combine_policy_predicates(
         rows.gate(GatedCommand::Update, RowVersion::Existing),
-        PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: None, substitutions: &[], filled: &[] },
         options,
         table,
         schema,
@@ -2485,8 +3178,7 @@ pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<sqlparser::ast::Query>, Error> {
     let rows = row_security(table, schema, RowStatement::SelectLocking, options)?;
-    let bindings =
-        || PolicyBindings { prefix: None, substitutions: &[], stored: &[], filled: None };
+    let bindings = || PolicyBindings { prefix: None, substitutions: &[], filled: &[] };
     let gate = |command| rows.gate(command, RowVersion::Existing);
     let update = match combine_policy_predicates(
         gate(GatedCommand::Update),
@@ -2520,11 +3212,11 @@ pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
         }
     };
     let grants = RoleTable::acting(table, schema, options)?;
-    Ok(Some(backing_rows(
-        &RlsTriggerContext::new(table, options),
-        &grants,
-        read_filter(selection, options),
-    )))
+    let mut selection = acting_read_filter(selection, table, schema, options)?;
+    if let Some(selection) = &mut selection {
+        read_in_place(selection, table, schema, options)?;
+    }
+    Ok(Some(backing_rows(&RlsTriggerContext::new(table, options), &grants, selection)))
 }
 
 /// The view standing for `table` until every relation its policy view and
@@ -2542,7 +3234,7 @@ pub(crate) fn generate_pass_through_view_statements<DB: sql_traits::traits::Data
 ) -> Result<Vec<Statement>, Error> {
     let grants = RoleTable::of(table, None, schema)?;
     let mut statements = vec![backing_view(&RlsTriggerContext::new(table, options), &grants, None)];
-    statements.extend(forwarding_view_triggers(table, schema, options, &grants, None, emit)?);
+    statements.extend(forwarding_view_triggers(table, schema, options, None, emit)?);
     Ok(statements)
 }
 
@@ -2560,61 +3252,87 @@ fn permission_gate(
     )
 }
 
-/// Refuses an insert supplying a column the role may not insert into, which
-/// is every insert when it may insert into none. A view hands the trigger an
+/// Refuses an insert supplying a column a role may not insert into, which is
+/// every insert when it may insert into none. A view hands the trigger an
 /// omitted column as `NULL`, so only a value tells a supplied column apart.
 fn insert_permission_gate(
     columns: &[TriggerColumn],
     table_name: &str,
     grants: &RoleTable,
     options: &Pg2SqliteOptions,
-) -> Option<Statement> {
-    if !grants.inserts_any() {
-        return Some(permission_gate(table_name, None, options));
-    }
-    columns
-        .iter()
-        .filter(|column| column.is_forwarded() && !grants.inserts(&column.name))
-        .map(|column| is_not_null(prefixed_column_expr("NEW", &column.name)))
-        .reduce(|left, right| {
-            Expr::BinaryOp { left: Box::new(left), op: BinaryOperator::Or, right: Box::new(right) }
-        })
-        .map(|supplied| {
-            permission_gate(table_name, Some(Expr::Nested(Box::new(supplied))), options)
-        })
+) -> Vec<Statement> {
+    let refused = grants.insert_refused();
+    let supplied = by_roles(columns.iter().filter(|column| column.is_forwarded()).map(|column| {
+        (
+            grants.insert_refused_on(&column.name).without(&refused),
+            is_not_null(prefixed_column_expr("NEW", &column.name)),
+        )
+    }));
+    (!refused.is_none())
+        .then(|| permission_gate(table_name, for_roles(&refused, None, options), options))
+        .into_iter()
+        .chain(supplied.into_iter().map(|(roles, supplied)| {
+            let supplied = joined(supplied, &BinaryOperator::Or)
+                .map(|supplied| Expr::Nested(Box::new(supplied)));
+            permission_gate(table_name, for_roles(&roles, supplied, options), options)
+        }))
+        .collect()
 }
 
-/// Refuses an insert drawing a default from a sequence the role may not
+/// Refuses an insert drawing a default from a sequence a role may not
 /// advance. A view hands the trigger an omitted column as `NULL`, so a key
-/// left `NULL` draws, and a column the view does not hold always does.
+/// left `NULL` draws.
 fn sequence_draw_gates<'a>(
-    columns: &'a [TriggerColumn],
     grants: &'a RoleTable,
     options: &'a Pg2SqliteOptions,
 ) -> impl Iterator<Item = Statement> + 'a {
-    grants.undrawn_defaults().map(move |(column, sequence)| {
-        let drawn = columns
-            .iter()
-            .find(|candidate| {
-                candidate.is_forwarded() && candidate.name.eq_ignore_ascii_case(column)
-            })
-            .map(|_| is_null(prefixed_column_expr("NEW", column)));
+    grants.undrawn_defaults().map(move |(column, sequence, refused)| {
+        let drawn = Some(is_null(prefixed_column_expr("NEW", column)));
         ast_builder::raise_statement(
             "ABORT",
             Some(&sequence_permission_denied(sequence)),
-            write_guard_condition_expr(drawn, options),
+            write_guard_condition_expr(for_roles(refused, drawn, options), options),
         )
     })
 }
 
-/// The insert an `INSTEAD OF INSERT` trigger hands `backing`, leaving a column
-/// the view does not hold to the backing table's default.
+/// The value a trigger computed before its row is stored
+/// ([`insert_stamp`](super::insert_stamp)) assigns `column`, one of `columns`,
+/// those of `table`. `None` where none assigns it.
+///
+/// # Errors
+///
+/// Propagates a default that cannot be translated.
+fn stamped_value<DB: sql_traits::traits::DatabaseLike>(
+    column: &TriggerColumn,
+    (table, columns): (&DB::Table, &[TriggerColumn]),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Option<Expr>, Error> {
+    let mut held = |read: &str| {
+        match columns.iter().find(|held| held.name.eq_ignore_ascii_case(read)) {
+            Some(held) if held.is_forwarded() => held.forwarded_value(schema, options, &mut *emit),
+            Some(held) => held.omitted_value(schema, options, &mut *emit),
+            None => Ok(Expr::Value(Value::Null.with_empty_span())),
+        }
+    };
+    for stamp in options.insert_stamps_on(table) {
+        if let Some(value) = stamp.stored_value(&column.name, &mut held, options)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+/// The insert an `INSTEAD OF INSERT` trigger hands `backing`, leaving the
+/// generated columns to it.
 ///
 /// # Errors
 ///
 /// Propagates a default that cannot be translated.
 fn forwarding_insert<DB: sql_traits::traits::DatabaseLike>(
-    backing: &str,
+    (table, backing): (&DB::Table, &str),
     columns: &[TriggerColumn],
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -2624,7 +3342,12 @@ fn forwarding_insert<DB: sql_traits::traits::DatabaseLike>(
         columns.iter().filter(|column| column.is_forwarded()).collect();
     let values = written
         .iter()
-        .map(|column| column.forwarded_value().translate_with_warnings(schema, options, emit))
+        .map(|column| {
+            match stamped_value(column, (table, columns), schema, options, &mut *emit)? {
+                Some(value) => Ok(value),
+                None => column.forwarded_value(schema, options, &mut *emit),
+            }
+        })
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(ast_builder::insert(
         generated_object_name(backing),
@@ -2676,11 +3399,11 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         let rows = row_security(table, schema, RowStatement::Insert { returning: false }, options)?;
         let WriteGuard { columns, check, .. } = build_write_guard(
             &rows,
-            GuardKind::Insert,
+            (GuardKind::Insert, Judged::Written),
             table,
             schema,
             options,
-            Some(grants),
+            false,
             emit,
         )?;
         let violation = if rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted) {
@@ -2703,18 +3426,19 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         });
         (columns, guard)
     } else {
-        (trigger_columns(table, schema, options, Some(grants))?, None)
+        (trigger_columns(table, schema, options)?, None)
     };
 
     // PostgreSQL checks privileges before policies, and draws the defaults
     // before it checks the row against them.
     let mut body = insert_permission_gate(&columns, table_name, grants, options)
         .into_iter()
-        .chain(sequence_draw_gates(&columns, grants, options))
+        .chain(sequence_draw_gates(grants, options))
         .chain(guard)
         .collect::<Vec<_>>();
     body.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Insert));
-    let forwarded = forwarding_insert(&ctx.inner_table_name, &columns, schema, options, emit)?;
+    let forwarded =
+        forwarding_insert((table, &ctx.inner_table_name), &columns, schema, options, emit)?;
     let trigger_name = format!("{table_name}_insert_trigger");
     if !marks_forwarding(table, schema, options)? {
         body.push(forwarded);
@@ -2722,14 +3446,16 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     }
 
     let forwards = super::reentry::forward_marker_table(&stored_table_name(table));
+    // A guard judging the filled row leaves the mark to the view.
+    let clear = if filled_on(table, MaintainedEvent::Insert, schema, options)?.is_empty() {
+        super::reentry::clear_forward(&forwards)
+    } else {
+        super::reentry::clear_latest_forward(&forwards)
+    };
     let marked = |insert: Statement| -> Vec<Statement> {
         body.iter()
             .cloned()
-            .chain([
-                super::reentry::mark_forward(&forwards),
-                insert,
-                super::reentry::clear_forward(&forwards),
-            ])
+            .chain([super::reentry::mark_forward(&forwards), insert, clear.clone()])
             .collect()
     };
     let mut skipping = forwarded.clone();
@@ -2961,22 +3687,35 @@ fn new_row_guard(
     ))
 }
 
-/// A `BEFORE` trigger on a backing table raising `message` where `condition`
-/// holds, unless a definer body whose owner is among `definer_owners` is
-/// running.
+/// Whether `trigger` is a guard judging the stored row, as
+/// [`build_backing_guard`] chooses.
+pub(crate) fn judges_stored_row(trigger: &CreateTrigger) -> bool {
+    let named = |guard: &str| {
+        emitted_namespace::key(&trigger.name)
+            .strip_prefix(&emitted_namespace::key(&trigger.table_name))
+            .is_some_and(|rest| rest.strip_prefix('_') == Some(guard))
+    };
+    trigger.period == Some(TriggerPeriod::After)
+        && (named(INSERT_CHECK) || named(UPDATE_STORED_CHECK))
+}
+
+/// A trigger on a backing table firing at `period` and raising `message` where
+/// `condition` holds, unless a definer body whose owner is among
+/// `definer_owners` is running.
 fn backing_abort_trigger(
     name: &str,
     table_name: &str,
+    period: TriggerPeriod,
     event: sqlparser::ast::TriggerEvent,
     condition: Option<Expr>,
-    definer_owners: &[&str],
+    definer_owners: &[alloc::borrow::Cow<'_, str>],
     message: &str,
 ) -> Statement {
     let condition = super::definer::unless_running(condition, definer_owners);
     ast_builder::trigger(
         generated_object_name(name),
         generated_object_name(table_name),
-        sqlparser::ast::TriggerPeriod::Before,
+        period,
         event,
         true,
         condition,
@@ -2984,10 +3723,15 @@ fn backing_abort_trigger(
     )
 }
 
-/// The backing-table `BEFORE INSERT` guard, holding the row to `WITH CHECK`
-/// and, where [`marks_forwarding`] holds, a row the view did not forward to
-/// the `SELECT` policies too, as PostgreSQL does for the inserts strict
-/// validation sends past the view. That guard clears the view's mark.
+/// The backing-table `INSERT` guard, holding the row to `WITH CHECK` and,
+/// where [`marks_forwarding`] holds, a row the view did not forward to the
+/// `SELECT` policies too, as PostgreSQL does for the inserts strict validation
+/// sends past the view. It fires before the write and clears the view's mark,
+/// or, where [`build_backing_guard`] judges the stored row, after the write
+/// and the triggers filling it. It is created with the table, so SQLite, which
+/// fires the newest trigger first, fires it after those triggers, which
+/// [`fire_fills_first`](super::replica_filled::fire_fills_first) creates again
+/// where the guard waits for a relation it reads.
 fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
@@ -2998,27 +3742,47 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     let (ctx, rows) =
         write_trigger_prologue(table, schema, RowStatement::Insert { returning: marks }, options)?;
     let marker = super::reentry::forward_marker_table(&stored_table_name(table));
-    let (failing, message) = if rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted) {
-        (Violation::Every, no_policy(WriteCommand::Insert, ctx.table_name))
+    let no_policies = rows.has_no_policy(GatedCommand::Insert, RowVersion::Inserted);
+    let (failing, items, judged, message) = if no_policies {
+        let message = no_policy(WriteCommand::Insert, ctx.table_name);
+        (Violation::Every, Vec::new(), Judged::Written, message)
     } else {
-        let WriteGuard { check, read_back, .. } =
-            build_write_guard(&rows, GuardKind::Insert, table, schema, options, None, emit)?;
+        let (WriteGuard { check, read_back, items, .. }, judged) =
+            build_backing_guard(&rows, GuardKind::Insert, table, schema, options, emit)?;
         let unforwarded = violation(read_back)
             .restricted_to(marks.then(|| super::reentry::not_forwarding(&marker)));
-        (violation([check]).or(unforwarded), RLS_VIOLATION.to_string())
+        (violation([check]).or(unforwarded), items, judged, RLS_VIOLATION.to_string())
     };
     let condition = match failing {
         Violation::Every => Some(write_guard_condition_expr(None, options)),
         Violation::Rows(None) => None,
-        Violation::Rows(Some(rows)) => Some(write_guard_condition_expr(Some(*rows), options)),
+        Violation::Rows(Some(rows)) => {
+            let rows = match judged {
+                Judged::Written => *rows,
+                Judged::Stored => {
+                    breaks_stored(
+                        &generated_object_name(&ctx.inner_table_name),
+                        *rows,
+                        items,
+                        super::reentry::row_identity(&stored_table_name(table), schema)?,
+                    )
+                }
+            };
+            Some(write_guard_condition_expr(Some(rows), options))
+        }
     };
-    let name = format!("{}_insert_check", ctx.inner_table_name);
+    let name = format!("{}_{INSERT_CHECK}", ctx.inner_table_name);
     let exempt = super::definer::exempt_owners(table, schema, options)?;
-    if !marks {
+    if !marks || judged == Judged::Stored {
+        let period = match judged {
+            Judged::Written => TriggerPeriod::Before,
+            Judged::Stored => TriggerPeriod::After,
+        };
         return Ok(condition.map(|condition| {
             backing_abort_trigger(
                 &name,
                 &ctx.inner_table_name,
+                period,
                 TriggerEvent::Insert,
                 condition,
                 &exempt,
@@ -3050,7 +3814,7 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
 /// trigger so this function can reach the maintenance assignments through
 /// the batch's schema, which has functions and tables but not triggers. A
 /// synthetic `CreateTrigger` supplies the written trigger facts.
-fn maintains<DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn maintains<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -3095,9 +3859,9 @@ fn maintains<DB: sql_traits::traits::DatabaseLike>(
         })
 }
 
-/// The backing-table `BEFORE UPDATE` guard, which also sees the `UPDATE` a
-/// maintenance body writes once the event its `BEFORE` trigger fires on is
-/// done.
+/// The backing-table `UPDATE` guards, the first a `BEFORE UPDATE` one, which
+/// also sees the `UPDATE` a maintenance body writes once the event its
+/// `BEFORE` trigger fires on is done.
 ///
 /// PostgreSQL holds the row a `BEFORE INSERT` trigger returns to the `INSERT`
 /// policies alone, so the guard skips the write of the `INSERT` body. It
@@ -3105,24 +3869,35 @@ fn maintains<DB: sql_traits::traits::DatabaseLike>(
 /// row, while the existing row is the one the caller's `UPDATE` already
 /// answered `USING` for, so the guard holds the write of the `UPDATE` body
 /// to every predicate but `USING`.
+///
+/// Where [`build_backing_guard`] judges the stored row, the first guard reads
+/// the existing row alone, and an `AFTER UPDATE` one holds the row to the
+/// checks of the new row once every body has written it.
 fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<Option<Statement>, Error> {
+) -> Result<Vec<Statement>, Error> {
     // Triggers cannot tell a blind write from one reading a column.
     let (ctx, rows) =
         write_trigger_prologue(table, schema, RowStatement::Update { reads: true }, options)?;
-    let (using, visible, check, read_back) = if rows
+    let (using, visible, check, read_back, items, judged) = if rows
         .has_no_policy(GatedCommand::Update, RowVersion::Existing)
         && rows.has_no_policy(GatedCommand::Update, RowVersion::Updated)
     {
-        (PolicyPredicate::DenyAll, None, PolicyPredicate::DenyAll, None)
+        (
+            PolicyPredicate::DenyAll,
+            None,
+            PolicyPredicate::DenyAll,
+            None,
+            Vec::new(),
+            Judged::Written,
+        )
     } else {
-        let WriteGuard { using, visible, check, read_back, .. } =
-            build_write_guard(&rows, GuardKind::Update, table, schema, options, None, emit)?;
-        (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back)
+        let (WriteGuard { using, visible, check, read_back, items, .. }, judged) =
+            build_backing_guard(&rows, GuardKind::Update, table, schema, options, emit)?;
+        (using.unwrap_or(PolicyPredicate::AllowAll), visible, check, read_back, items, judged)
     };
     let marker = super::reentry::marker_table(&stored_table_name(table));
     let identity = super::reentry::row_identity(&stored_table_name(table), schema)?;
@@ -3130,34 +3905,56 @@ fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         maintains(table, schema, options, event)
             .then(|| super::reentry::unmarked_after(&marker, "OLD", event, identity))
     };
+    let checks = [Some(check), read_back].into_iter().flatten();
+    let (written, stored) = match judged {
+        Judged::Written => (Some(checks), None),
+        Judged::Stored => (None, Some(violation(checks))),
+    };
+    let written = written.into_iter().flatten();
     // The existing row answers to the policies of the caller's statement.
     let existing = [Some(using), visible].into_iter().flatten();
     let violation = match unmarked_after(MaintainedEvent::Update) {
-        None => violation(existing.chain([Some(check), read_back].into_iter().flatten())),
-        Some(unmarked) => {
-            violation(existing)
-                .restricted_to(Some(unmarked))
-                .or(violation([Some(check), read_back].into_iter().flatten()))
+        None => violation(existing.chain(written)),
+        Some(unmarked) => violation(existing).restricted_to(Some(unmarked)).or(violation(written)),
+    };
+    let before = match violation.restricted_to(unmarked_after(MaintainedEvent::Insert)) {
+        Violation::Every => Some(None),
+        Violation::Rows(None) => None,
+        Violation::Rows(Some(violation)) => Some(Some(*violation)),
+    };
+    let after = match stored {
+        Some(Violation::Rows(Some(failing))) => {
+            let backing = generated_object_name(&ctx.inner_table_name);
+            Some(Some(and(
+                super::reentry::unmarked(&marker, "NEW", identity),
+                breaks_stored(&backing, *failing, items, identity),
+            )))
         }
+        _ => None,
     };
-    let violation = match violation.restricted_to(unmarked_after(MaintainedEvent::Insert)) {
-        Violation::Every => None,
-        Violation::Rows(None) => return Ok(None),
-        Violation::Rows(Some(violation)) => Some(*violation),
-    };
-    Ok(Some(backing_abort_trigger(
-        &format!("{}_update_check", ctx.inner_table_name),
-        &ctx.inner_table_name,
-        sqlparser::ast::TriggerEvent::Update(Vec::new()),
-        write_guard_condition_expr(violation, options),
-        &super::definer::and_system_frames(
-            super::definer::exempt_owners(table, schema, options)?,
-            table,
-            schema,
-            options,
-        )?,
-        RLS_VIOLATION,
-    )))
+    let owners = super::definer::and_system_frames(
+        super::definer::exempt_owners(table, schema, options)?,
+        table,
+        schema,
+        options,
+    )?;
+    Ok([
+        ("update_check", TriggerPeriod::Before, before),
+        (UPDATE_STORED_CHECK, TriggerPeriod::After, after),
+    ]
+    .into_iter()
+    .filter_map(|(name, period, violation)| {
+        Some(backing_abort_trigger(
+            &format!("{}_{name}", ctx.inner_table_name),
+            &ctx.inner_table_name,
+            period,
+            TriggerEvent::Update(Vec::new()),
+            write_guard_condition_expr(violation?, options),
+            &owners,
+            RLS_VIOLATION,
+        ))
+    })
+    .collect())
 }
 
 fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
@@ -3171,14 +3968,15 @@ fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     }
     let (ctx, rows) =
         write_trigger_prologue(table, schema, RowStatement::Delete { reads: true }, options)?;
-    let violation = match combine_policy_predicates(
+    let using = combine_policy_predicates(
         rows.gate(GatedCommand::Delete, RowVersion::Existing),
-        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &[], filled: None },
+        PolicyBindings { prefix: Some("OLD"), substitutions: &[], filled: &[] },
         options,
         table,
         schema,
         emit,
-    )? {
+    )?;
+    let violation = match known_role_alone(using, table, schema, options)? {
         PolicyPredicate::DenyAll => None,
         PolicyPredicate::AllowAll => return Ok(None),
         PolicyPredicate::Expr(predicate) => Some(policy_violation(*predicate)),
@@ -3186,6 +3984,7 @@ fn generate_delete_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     Ok(Some(backing_abort_trigger(
         &format!("{}_delete_check", ctx.inner_table_name),
         &ctx.inner_table_name,
+        TriggerPeriod::Before,
         sqlparser::ast::TriggerEvent::Delete,
         write_guard_condition_expr(violation, options),
         &super::definer::and_system_frames(
@@ -3208,43 +4007,47 @@ fn generated_row_filter(identity: Expr, authorization: Option<Expr>) -> Expr {
     })
 }
 
-fn ignored_write_body(exemption: Option<Expr>) -> Vec<Statement> {
-    match exemption {
-        Some(call) => {
-            vec![ast_builder::raise_statement(
-                "IGNORE",
-                None,
-                Some(Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(call))))),
-            )]
-        }
+/// The statements ignoring a write no role may make, failing it on a
+/// connection for which the runtime role function answers no acting role.
+fn ignored_write_body(exemption: Option<&Expr>, options: &Pg2SqliteOptions) -> Vec<Statement> {
+    let enforced =
+        exemption.map(|call| Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(call.clone())))));
+    let mut body: Vec<Statement> = no_role(options)
+        .map(|none| ast_builder::select_expression_statement(none, enforced.clone()))
+        .into_iter()
+        .collect();
+    if exemption.is_none() && !body.is_empty() {
+        return body;
+    }
+    body.push(match enforced {
+        Some(enforced) => ast_builder::raise_statement("IGNORE", None, Some(enforced)),
         None => {
-            vec![ast_builder::select_expression_statement(
+            ast_builder::select_expression_statement(
                 Expr::Value(ValueWithSpan {
                     value: Value::Null,
                     span: sqlparser::tokenizer::Span::empty(),
                 }),
                 None,
-            )]
+            )
         }
-    }
+    });
+    body
 }
 
-/// The first key column the role cannot read, which leaves an `INSTEAD OF`
-/// trigger on the view no way to name the backing row. A table without a
-/// primary key is keyed by every column.
-///
-/// # Errors
-///
-/// Propagates a schema lookup failure.
-fn unreadable_key_column<DB: sql_traits::traits::DatabaseLike>(
-    table: &DB::Table,
-    schema: &DB,
-    grants: &RoleTable,
-) -> Result<Option<String>, Error> {
-    let primary_key = collect_pk_column_names(table, schema)?;
-    let key =
-        if primary_key.is_empty() { collect_column_names(table, schema)? } else { primary_key };
-    Ok(key.into_iter().find(|column| !grants.reads(column)))
+/// Refuses `command` for the roles in `denied`, whom no policy admits to a
+/// row, where strict write denial refuses such a write.
+fn strict_denial(
+    denied: Option<&RoleSet>,
+    command: WriteCommand,
+    table_name: &str,
+    options: &Pg2SqliteOptions,
+) -> Option<Statement> {
+    let denied = denied.filter(|_| options.is_strict_rls_write_deny())?;
+    Some(ast_builder::raise_statement(
+        "ABORT",
+        Some(&no_policy(command, table_name)),
+        write_guard_condition_expr(for_roles(denied, None, options), options),
+    ))
 }
 
 fn view_trigger(
@@ -3264,8 +4067,14 @@ fn view_trigger(
     )
 }
 
-/// The forwarding `INSTEAD OF UPDATE` trigger, then the one refusing an
-/// assignment to a column the role may not update, which SQLite fires first
+/// `name` for the first of the triggers refusing one write to different roles,
+/// at `index`, and `name` numbered for each later one.
+pub(super) fn numbered(name: String, index: usize) -> String {
+    if index == 0 { name } else { format!("{name}_{}", index + 1) }
+}
+
+/// The forwarding `INSTEAD OF UPDATE` trigger, then the ones refusing an
+/// assignment to a column a role may not update, which SQLite fires first
 /// since it fires the newest trigger first, as PostgreSQL checks privileges
 /// before policies.
 fn generate_update_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
@@ -3277,32 +4086,18 @@ fn generate_update_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Vec<Statement>, Error> {
     let ctx = RlsTriggerContext::new(table, options);
     let table_name = ctx.table_name;
-    let trigger_name = format!("{table_name}_update_trigger");
-    let event = || TriggerEvent::Update(Vec::new());
-    let main = if let Some(column) = unreadable_key_column(table, schema, grants)? {
-        let refusal = unreadable_key(table_name, &column);
-        view_trigger(
-            &trigger_name,
-            table_name,
-            event(),
-            vec![ast_builder::raise_statement("ABORT", Some(&refusal), None)],
-        )
-    } else {
-        view_trigger(
-            &trigger_name,
-            table_name,
-            event(),
-            update_body(table, schema, options, grants, emit)?,
-        )
-    };
-    let mut triggers = vec![main];
-    let unwritable: Vec<Ident> = grants.readable_not_updatable().map(quoted_ident).collect();
-    if !unwritable.is_empty() {
+    let mut triggers = vec![view_trigger(
+        &format!("{table_name}_update_trigger"),
+        table_name,
+        TriggerEvent::Update(Vec::new()),
+        update_body(table, schema, options, emit)?,
+    )];
+    for (index, (roles, unwritable)) in grants.not_updatable().into_iter().enumerate() {
         triggers.push(view_trigger(
-            &format!("{table_name}_update_grant_trigger"),
+            &numbered(format!("{table_name}_update_grant_trigger"), index),
             table_name,
-            TriggerEvent::Update(unwritable),
-            vec![permission_gate(table_name, None, options)],
+            TriggerEvent::Update(unwritable.into_iter().map(quoted_ident).collect()),
+            vec![permission_gate(table_name, for_roles(&roles, None, options), options)],
         ));
     }
     Ok(triggers)
@@ -3312,7 +4107,6 @@ fn update_body<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     // Triggers cannot tell a blind write from one reading a column.
@@ -3321,8 +4115,15 @@ fn update_body<DB: sql_traits::traits::DatabaseLike>(
     let table_name = ctx.table_name;
     let columns = collect_column_names(table, schema)?;
     let primary_key = collect_pk_column_names(table, schema)?;
-    let WriteGuard { columns: assigned, using, check, read_back, .. } =
-        build_write_guard(&rows, GuardKind::Update, table, schema, options, Some(grants), emit)?;
+    let WriteGuard { columns: assigned, using, denied, check, read_back, .. } = build_write_guard(
+        &rows,
+        (GuardKind::Update, Judged::Written),
+        table,
+        schema,
+        options,
+        false,
+        emit,
+    )?;
     let assignments = assigned
         .iter()
         .filter(|column| column.is_forwarded())
@@ -3367,18 +4168,20 @@ fn update_body<DB: sql_traits::traits::DatabaseLike>(
             body
         } else {
             let exemption = rls_exemption_expr(options);
-            let mut body = ignored_write_body(exemption.clone());
+            let mut body = ignored_write_body(exemption.as_ref(), options);
             if exemption.is_some() {
                 body.extend(forwarded);
             }
             body
         }
     } else {
-        let mut body = view_checks_new_row(table, options)
-            .then(|| new_row_guard(check, read_back, using_predicate, options))
-            .flatten()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let mut body: Vec<Statement> =
+            strict_denial(denied.as_ref(), WriteCommand::Update, table_name, options)
+                .into_iter()
+                .collect();
+        if view_checks_new_row(table, options) {
+            body.extend(new_row_guard(check, read_back, using_predicate, options));
+        }
         body.extend(forwarded);
         body
     })
@@ -3394,19 +4197,12 @@ fn generate_delete_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     let ctx = RlsTriggerContext::new(table, options);
     let table_name = ctx.table_name;
     // PostgreSQL checks privileges before policies.
-    let mut body: Vec<Statement> = (!grants.deletes())
-        .then(|| permission_gate(table_name, None, options))
+    let refused = grants.delete_refused();
+    let mut body: Vec<Statement> = (!refused.is_none())
+        .then(|| permission_gate(table_name, for_roles(&refused, None, options), options))
         .into_iter()
         .collect();
-    if let Some(column) = unreadable_key_column(table, schema, grants)? {
-        body.push(ast_builder::raise_statement(
-            "ABORT",
-            Some(&unreadable_key(table_name, &column)),
-            None,
-        ));
-    } else {
-        body.extend(delete_body(table, schema, options, grants, emit)?);
-    }
+    body.extend(delete_body(table, schema, options, emit)?);
     Ok(view_trigger(
         &format!("{table_name}_delete_trigger"),
         table_name,
@@ -3419,7 +4215,6 @@ fn delete_body<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let (ctx, rows) =
@@ -3427,16 +4222,15 @@ fn delete_body<DB: sql_traits::traits::DatabaseLike>(
     let table_name = ctx.table_name;
     let columns = collect_column_names(table, schema)?;
     let primary_key = collect_pk_column_names(table, schema)?;
-    let on_view = trigger_columns(table, schema, options, Some(grants))?;
-    let stored = stored_substitutions(&on_view, table, schema, options)?;
-    let using = combine_policy_predicates(
+    let (using, denied) = combine_with_denied(
         rows.gate(GatedCommand::Delete, RowVersion::Existing),
-        PolicyBindings { prefix: Some("OLD"), substitutions: &[], stored: &stored, filled: None },
+        PolicyBindings { prefix: Some("OLD"), substitutions: &[], filled: &[] },
         options,
         table,
         schema,
         emit,
     )?;
+    let using = known_role_alone(using, table, schema, options)?;
     let using_denies = rows.has_no_policy(GatedCommand::Delete, RowVersion::Existing)
         || matches!(using, PolicyPredicate::DenyAll);
     let authorization = if using_denies {
@@ -3468,14 +4262,17 @@ fn delete_body<DB: sql_traits::traits::DatabaseLike>(
             ]
         } else {
             let exemption = rls_exemption_expr(options);
-            let mut body = ignored_write_body(exemption.clone());
+            let mut body = ignored_write_body(exemption.as_ref(), options);
             if exemption.is_some() {
                 body.push(forward);
             }
             body
         }
     } else {
-        vec![forward]
+        strict_denial(denied.as_ref(), WriteCommand::Delete, table_name, options)
+            .into_iter()
+            .chain([forward])
+            .collect()
     })
 }
 
@@ -3489,7 +4286,6 @@ fn generate_readonly_view_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     if options.get_rls_exemption_function().is_none() {
@@ -3500,7 +4296,7 @@ fn generate_readonly_view_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         Some(&read_only(table.table_name())),
         write_guard_condition_expr(None, options),
     );
-    forwarding_view_triggers(table, schema, options, grants, Some(&refusal), emit)
+    forwarding_view_triggers(table, schema, options, Some(&refusal), emit)
 }
 
 /// The `INSTEAD OF` triggers forwarding a write on the view to the backing
@@ -3513,47 +4309,45 @@ fn forwarding_view_triggers<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    grants: &RoleTable,
     refusal: Option<&Statement>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let ctx = RlsTriggerContext::new(table, options);
     let table_name = ctx.table_name;
     let backing = || generated_object_name(&ctx.inner_table_name);
-    let columns = trigger_columns(table, schema, options, Some(grants))?;
+    let columns = trigger_columns(table, schema, options)?;
     let mut insert: Vec<Statement> = refusal.into_iter().cloned().collect();
     insert.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Insert));
-    insert.push(forwarding_insert(&ctx.inner_table_name, &columns, schema, options, emit)?);
+    insert.push(forwarding_insert(
+        (table, &ctx.inner_table_name),
+        &columns,
+        schema,
+        options,
+        emit,
+    )?);
 
     let mut update: Vec<Statement> = refusal.into_iter().cloned().collect();
     let mut delete: Vec<Statement> = refusal.into_iter().cloned().collect();
-    if let Some(column) = unreadable_key_column(table, schema, grants)? {
-        let unfound =
-            ast_builder::raise_statement("ABORT", Some(&unreadable_key(table_name, &column)), None);
-        update.push(unfound.clone());
-        delete.push(unfound);
-    } else {
-        let identity = build_row_identity_clause(
-            &collect_column_names(table, schema)?,
-            &collect_pk_column_names(table, schema)?,
-        );
-        update.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Update));
-        update.push(ast_builder::update(
-            backing(),
-            columns
-                .iter()
-                .filter(|column| column.is_forwarded())
-                .map(|column| {
-                    Assignment {
-                        target: AssignmentTarget::ColumnName(generated_object_name(&column.name)),
-                        value: prefixed_column_expr("NEW", &column.name),
-                    }
-                })
-                .collect(),
-            Some(identity.clone()),
-        ));
-        delete.push(ast_builder::delete(backing(), Some(identity)));
-    }
+    let identity = build_row_identity_clause(
+        &collect_column_names(table, schema)?,
+        &collect_pk_column_names(table, schema)?,
+    );
+    update.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Update));
+    update.push(ast_builder::update(
+        backing(),
+        columns
+            .iter()
+            .filter(|column| column.is_forwarded())
+            .map(|column| {
+                Assignment {
+                    target: AssignmentTarget::ColumnName(generated_object_name(&column.name)),
+                    value: prefixed_column_expr("NEW", &column.name),
+                }
+            })
+            .collect(),
+        Some(identity.clone()),
+    ));
+    delete.push(ast_builder::delete(backing(), Some(identity)));
 
     Ok(vec![
         view_trigger(
@@ -3577,10 +4371,10 @@ fn forwarding_view_triggers<DB: sql_traits::traits::DatabaseLike>(
     ])
 }
 
-/// The guards refusing every write that reaches the backing table of a table
-/// the acting role only reads, unless it is exempt, a definer body runs it,
-/// whose writes are held to its owner's privileges, or a foreign key action or
-/// a `TRUNCATE` runs it.
+/// The guards refusing every write of `readers`, the roles only reading a
+/// table, that reaches its backing table, unless it is exempt, a definer body
+/// runs it, whose writes are held to its owner's privileges, or a foreign key
+/// action or a `TRUNCATE` runs it.
 ///
 /// # Errors
 ///
@@ -3589,12 +4383,15 @@ fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
+    readers: &RoleSet,
 ) -> Result<Vec<Statement>, Error> {
-    if options.get_rls_exemption_function().is_none() {
+    if readers.is_none() || options.get_rls_exemption_function().is_none() {
         return Ok(Vec::new());
     }
     let ctx = RlsTriggerContext::new(table, options);
-    let condition = write_guard_condition_expr(None, options);
+    // The guards holding the other roles to the policies keep the plain name.
+    let guard = if readers.is_every() { "check" } else { "read_only_check" };
+    let condition = write_guard_condition_expr(for_roles(readers, None, options), options);
     let message = read_only(ctx.table_name);
     let owners = super::definer::and_system_frames(
         super::definer::definer_owners(schema, options)?,
@@ -3610,8 +4407,9 @@ fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
     .into_iter()
     .map(|(verb, event)| {
         backing_abort_trigger(
-            &format!("{}_{}_check", ctx.inner_table_name, verb),
+            &format!("{}_{verb}_{guard}", ctx.inner_table_name),
             &ctx.inner_table_name,
+            TriggerPeriod::Before,
             event,
             condition.clone(),
             &owners,
@@ -3655,7 +4453,6 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
     } else {
         None
     };
-    let unreadable_key = unreadable_key_column(table, schema, grants)?;
 
     let mut statements =
         vec![generate_rls_view_statement_with_context(table, schema, options, grants, emit)?];
@@ -3671,19 +4468,11 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         emit,
     )?);
 
-    if grants.is_read_only() {
-        statements
-            .extend(generate_readonly_view_trigger_sql(table, schema, options, grants, emit)?);
-        statements.extend(generate_readonly_backing_guard_sql(table, schema, options)?);
+    let readers = grants.read_only_roles();
+    if readers.is_every() {
+        statements.extend(generate_readonly_view_trigger_sql(table, schema, options, emit)?);
+        statements.extend(generate_readonly_backing_guard_sql(table, schema, options, &readers)?);
     } else {
-        if let Some(column) = &unreadable_key
-            && (grants.updates_any() || grants.deletes())
-        {
-            emit(crate::warnings::TranslationWarning::UnreadableRowKey {
-                table: table.table_name().to_owned(),
-                column: column.clone(),
-            });
-        }
         statements.extend(generate_insert_trigger_sql(table, schema, options, grants, emit)?);
 
         // Backing-table guards cover the writes that reach the backing table
@@ -3691,12 +4480,11 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         if let Some(check) = generate_insert_check_trigger_sql(table, schema, options, emit)? {
             statements.push(check);
         }
-        if let Some(check) = generate_update_check_trigger_sql(table, schema, options, emit)? {
-            statements.push(check);
-        }
+        statements.extend(generate_update_check_trigger_sql(table, schema, options, emit)?);
         if let Some(check) = generate_delete_check_trigger_sql(table, schema, options, emit)? {
             statements.push(check);
         }
+        statements.extend(generate_readonly_backing_guard_sql(table, schema, options, &readers)?);
 
         statements.extend(generate_update_trigger_sql(table, schema, options, grants, emit)?);
         statements.push(generate_delete_trigger_sql(table, schema, options, grants, emit)?);
@@ -3711,8 +4499,7 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         emit(crate::warnings::TranslationWarning::RlsDeniesEveryRow {
             table: table.table_name().to_owned(),
         });
-    } else if unreadable_key.is_none() {
-        // The monitor finds a written row in the view by its key.
+    } else {
         let validation_stmts =
             generate_rls_validation_statements(table, schema, options, audit_table_name)?;
         statements.extend(validation_stmts);
@@ -4103,4 +4890,186 @@ pub fn generate_rls_audit_table(audit_table_name: &str) -> Statement {
             generated_text_column("detail", one_of("detail", &details)),
         ],
     )
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use alloc::rc::Rc;
+
+    use sql_traits::{
+        structs::{Deployment, ParserDB},
+        traits::{DatabaseLike, TableLike},
+    };
+    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+
+    use super::{hiding_policies, roles_missing_rows};
+    use crate::{
+        impls::{batch_cache::address, role_set::RoleSet},
+        options::{Pg2SqliteOptions, TranslationContext, acting_as},
+    };
+
+    /// An answer is kept by the address of its schema, which a schema freed
+    /// before the batch ends would hand to another.
+    #[test]
+    fn hiding_policies_are_kept_for_the_schemas_the_batch_holds_alone() {
+        let schema = ParserDB::from_statements(
+            Parser::parse_sql(
+                &PostgreSqlDialect {},
+                "CREATE ROLE app_user;
+                 CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+                 GRANT SELECT ON docs TO app_user;
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY shown ON docs FOR SELECT USING (title = 'shown');",
+            )
+            .expect("schema SQL should parse"),
+            "test".to_string(),
+        )
+        .expect("schema should build");
+        let options = TranslationContext::from_owned(acting_as("app_user"));
+        let table = schema.tables().next().expect("the schema declares docs");
+        let hiding = || hiding_policies(table, &schema, &options).expect("the policy translates");
+        let kept = || {
+            let (at, table) = (address(&schema), address(table));
+            let cache = options.batch_cache().borrow();
+            cache.hiding_policies.of((at, table), Some("app_user")).cloned()
+        };
+        let named = Some(Rc::from(["shown".to_string()]));
+
+        assert_eq!(hiding(), named);
+        assert_eq!(kept(), None);
+
+        options.batch_cache().borrow_mut().keep_for([&schema]);
+        assert_eq!(hiding(), named);
+        assert_eq!(kept(), Some(named.clone()));
+        assert_eq!(hiding(), named);
+    }
+
+    /// The answer belongs to the table and the schema holding it, so one
+    /// asked by a statement written against another schema is kept for all.
+    #[test]
+    fn hiding_policies_are_kept_whatever_schema_the_statement_was_written_against() {
+        let parsed = |sql: &str| {
+            ParserDB::from_statements(
+                Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("schema SQL should parse"),
+                "test".to_string(),
+            )
+            .expect("schema should build")
+        };
+        let docs = "CREATE ROLE app_user;
+             CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+             GRANT SELECT ON docs TO app_user;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
+        let earlier = parsed(&format!("{docs} CREATE TABLE shared(id INTEGER PRIMARY KEY);"));
+        let schema = parsed(&format!(
+            "{docs}
+             CREATE TABLE shared(doc_id INTEGER PRIMARY KEY);
+             GRANT SELECT ON shared TO app_user;
+             CREATE POLICY shown ON docs FOR SELECT
+                 USING (id IN (SELECT doc_id FROM shared));"
+        ));
+        let options = TranslationContext::from_owned(acting_as("app_user"));
+        let table = schema.tables().find(|table| table.table_name() == "docs").expect("docs");
+        options.batch_cache().borrow_mut().keep_for([&schema]);
+
+        let hiding = hiding_policies(table, &schema, &options.with_written_schema(&earlier))
+            .expect("the policy translates");
+
+        assert_eq!(hiding, Some(Rc::from(["shown".to_string()])));
+        let cache = options.batch_cache().borrow();
+        let kept = cache.hiding_policies.of((address(&schema), address(table)), Some("app_user"));
+        assert_eq!(kept, Some(&hiding));
+    }
+
+    /// The roles missing rows belong to the table and the schema holding it,
+    /// so they are kept for the schemas the batch holds alone, whatever
+    /// schema the statement asking was written against.
+    #[test]
+    fn roles_missing_rows_are_kept_for_the_schemas_the_batch_holds_alone() {
+        let parsed = |sql: &str| {
+            ParserDB::from_statements(
+                Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("schema SQL should parse"),
+                "test".to_string(),
+            )
+            .expect("schema should build")
+        };
+        let docs = "CREATE ROLE gateway;
+             CREATE ROLE alice;
+             CREATE ROLE bob;
+             CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+             GRANT SELECT ON docs TO alice, bob;
+             ALTER TABLE docs ENABLE ROW LEVEL SECURITY;";
+        let earlier = parsed(&format!("{docs} CREATE TABLE shared(id INTEGER PRIMARY KEY);"));
+        let schema = parsed(&format!(
+            "{docs}
+             CREATE TABLE shared(doc_id INTEGER PRIMARY KEY);
+             GRANT SELECT ON shared TO alice, bob;
+             CREATE POLICY every ON docs FOR SELECT TO alice USING (true);
+             CREATE POLICY listed ON docs FOR SELECT TO bob
+                 USING (id IN (SELECT doc_id FROM shared));"
+        ));
+        let deployment =
+            Deployment::new("gateway", ["alice", "bob"], []).expect("two acting roles");
+        let options = TranslationContext::from_owned(
+            Pg2SqliteOptions::default()
+                .with_deployment(deployment)
+                .with_runtime_role_function("request_role"),
+        );
+        let table = schema.tables().find(|table| table.table_name() == "docs").expect("docs");
+        let missing = || {
+            roles_missing_rows(table, &schema, &options.with_written_schema(&earlier))
+                .expect("the policies translate")
+        };
+        let kept = || {
+            let cache = options.batch_cache().borrow();
+            cache.missing_rows.of((address(&schema), address(table)), None).cloned()
+        };
+        let bob = Some(RoleSet::of([false, true]));
+
+        assert_eq!(missing(), bob);
+        assert_eq!(kept(), None);
+
+        options.batch_cache().borrow_mut().keep_for([&schema]);
+        assert_eq!(missing(), bob);
+        assert_eq!(kept(), Some(bob.clone()));
+        assert_eq!(missing(), bob);
+    }
+
+    /// A policy calling a function one role may not execute hides the table's
+    /// rows from that role too, failing its reads.
+    #[test]
+    fn hiding_policies_name_a_policy_one_role_may_not_run() {
+        let schema = ParserDB::from_statements(
+            Parser::parse_sql(
+                &PostgreSqlDialect {},
+                "CREATE ROLE gateway;
+                 CREATE ROLE alice;
+                 CREATE ROLE bob;
+                 CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT);
+                 GRANT SELECT ON docs TO alice, bob;
+                 CREATE FUNCTION is_shown(title TEXT) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE
+                     AS $$ SELECT title = 'shown' $$;
+                 REVOKE EXECUTE ON FUNCTION is_shown(TEXT) FROM PUBLIC;
+                 GRANT EXECUTE ON FUNCTION is_shown(TEXT) TO alice;
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY shown ON docs FOR SELECT USING (is_shown(title));",
+            )
+            .expect("schema SQL should parse"),
+            "test".to_string(),
+        )
+        .expect("schema should build");
+        let deployment =
+            Deployment::new("gateway", ["alice", "bob"], []).expect("two acting roles");
+        let options = TranslationContext::from_owned(
+            Pg2SqliteOptions::default()
+                .with_deployment(deployment)
+                .with_runtime_role_function("request_role"),
+        );
+        let table = schema.tables().next().expect("the schema declares docs");
+        options.batch_cache().borrow_mut().keep_for([&schema]);
+        let hiding = |role| hiding_policies(table, &schema, &options.settled_for(Some(role)));
+
+        let named = Some(Rc::from(["shown".to_string()]));
+        assert_eq!(hiding("alice").expect("alice may execute the function"), named);
+        assert_eq!(hiding("bob").expect("the replica fails bob's reads"), named);
+    }
 }

@@ -1,6 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Expr` type.
 
+use pg2sqlite_runtime::statement_refusals::FULL_TEXT_SEARCH;
 use sql_traits::{
     structs::{Collation, ColumnDefinition},
     traits::{ColumnCollation, ColumnLike, DataTypeLike as _, DatabaseLike, TableLike},
@@ -11,12 +12,13 @@ use sqlparser::{
         AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, DataType,
         DateTimeField, Expr, Function, FunctionArg, FunctionArgExpr, Ident, InTarget, Interval,
         JsonKeyUniqueness, JsonPredicateType, LikeKind, ObjectName, ObjectNamePart, Query,
-        SelectItem, SetExpr, Subscript, TableAlias, TableFactor, UnaryOperator, Value,
-        ValueWithSpan, helpers::attached_token::AttachedToken,
+        SelectItem, SetExpr, Subscript, TableAlias, TableAliasColumnDef, TableFactor,
+        UnaryOperator, Value, ValueWithSpan, helpers::attached_token::AttachedToken,
     },
     tokenizer::Span,
 };
 use sqlparser_expr_eval::syntax::{boolean_by_construction, signed_number, unnest};
+use sqlstate::{SqlState, pg};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -27,8 +29,8 @@ use crate::{
             local_timestamp_text, reads_offset,
         },
         expr_helpers::{
-            case_when, for_each_child_expr, is_not_null, is_null, nested, not_predicate,
-            null_safe_eq, null_safe_neq, rebuild,
+            and, case_when, for_each_child_expr, is_comparison, is_not_null, is_null, nested,
+            not_predicate, null_safe_eq, null_safe_neq, rebuild,
         },
         function_helpers::{
             array_constructor_subquery, integer_literal, integer_literal_value, number_literal,
@@ -38,8 +40,10 @@ use crate::{
         idioms::{delimited_membership, single_character},
         interval::{ClockShift, IntervalShift, interval_shift, interval_shift_scaled},
         object_name::{fts_table_name, postgres_catalog_function_name, quoted_ident},
+        privileges::statement_refusals::RefusedToSearch,
         query_builder::{
-            from_relation, plain_table_factor, single_expr_query, table_function_factor,
+            from_relation, make_query, make_simple_select, plain_table_factor,
+            plain_table_with_joins, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
         request_zone::RequestZone,
@@ -48,9 +52,9 @@ use crate::{
             declared_in_scope, declared_numeric_precision, declared_type_matches,
             extract_column_references_from_function, function_argument_exprs,
             inspect_declared_in_scope, is_bound_parameter, is_integral_expression,
-            is_scale_preserving_call, numeric_scale, query_output_find, referenced_column_name,
-            rescale_minor_units, scale_decimal_literal, scale_of, scale_parameter,
-            translate_expr_recursive,
+            is_scale_preserving_call, numeric_literal_value, numeric_scale, query_output_find,
+            referenced_column_name, rescale_minor_units, scale_decimal_literal, scale_of,
+            scale_parameter, translate_expr_recursive,
         },
         temporal_arithmetic::{
             TemporalKind, epoch_of_temporal_difference, from_year_one, temporal_kind_of,
@@ -62,60 +66,134 @@ use crate::{
         },
         translator_impls::{
             array::{
-                self, Quantifier, array_concat, array_overlap, is_json_array_representation,
-                json_array_call, refuse_blob_element, representation_required,
-                translate_array_literal, translate_array_subscript,
+                self, Quantifier, array_concat, array_containment, array_overlap,
+                is_json_array_representation, json_array_call, refuse_blob_element,
+                representation_required, translate_array_literal, translate_array_subscript,
                 translate_quantified_over_array,
             },
             case_fold, collation,
-            create_index::FtsKey,
+            create_index::{FtsKey, fts_database, in_database},
+            cte,
             data_type::{MAX_NUMERIC_PRECISION, scaled_numeric},
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
+            text_search::Configuration,
+            tsquery,
             uuid::uuid_as_text,
             vector::{UnstoredVector, is_vector_data_type},
         },
         type_kind::TypeKind,
-        zone_clock::{RegisteredClock, ZoneClock, zone_clock},
+        zone_clock::fixed_zone_offset,
     },
+    options::FtsIndex,
+    sqlstate::message_prefix,
     traits::translator::TranslatorWithContext,
 };
 
-/// Extract the search query string from a to_tsquery expression.
-fn extract_query_from_tsquery(func: &Function) -> Option<String> {
-    // to_tsquery can have 1 or 2 args: to_tsquery('query') or
-    // to_tsquery('config', 'query'). The query is always the last
-    // expression argument.
-    for expr in function_argument_exprs(&func.args).into_iter().rev() {
-        if let Some(text) = single_quoted_literal(expr) {
-            return Some(text.to_string());
-        }
+/// The rows `tsquery_func` finds in `columns`, some of those `index` holds.
+fn search_over(
+    columns: &[String],
+    index: &FtsIndex,
+    reader: tsquery::Reader,
+    tsquery_func: &Function,
+) -> Result<tsquery::Search, crate::errors::Error> {
+    // The text follows the configuration, when the call names one.
+    let text = function_argument_exprs(&tsquery_func.args)
+        .into_iter()
+        .next_back()
+        .and_then(single_quoted_literal)
+        .ok_or_else(|| {
+            crate::errors::Error::forward_refusal(
+                "Could not extract search query from to_tsquery expression. \
+                 Only string literal arguments are supported (e.g., to_tsquery('search term')). \
+                 Parameterized queries like to_tsquery($1) are not yet supported."
+                    .to_string(),
+            )
+        })?;
+    let mut search = tsquery::read(reader, index.configuration(), text).map_err(|error| {
+        crate::errors::Error::forward_refusal(format!(
+            "The full-text search {tsquery_func} cannot be translated. {error}."
+        ))
+    })?;
+    let searches_whole_index = index
+        .columns()
+        .iter()
+        .all(|indexed| columns.iter().any(|column| column.eq_ignore_ascii_case(indexed)));
+    if !searches_whole_index && let Some(query) = &mut search.query {
+        let columns = columns
+            .iter()
+            .map(|column| quoted_ident(column).to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        *query = format!("{{{columns}}} : ({query})");
     }
-    None
+    Ok(search)
 }
 
-/// Translate PostgreSQL tsquery syntax to FTS5 MATCH syntax.
-/// - `&` (AND) -> space (implicit AND in FTS5)
-/// - `|` (OR) -> `OR`
-/// - `!` (NOT) -> `NOT`
-/// - `<->` and `<N>` (phrase/proximity) -> not directly supported, use space
-/// - `:*` (prefix) -> `*` (FTS5 prefix syntax)
-fn translate_tsquery_to_fts5(tsquery: &str) -> String {
-    tsquery
-        .replace(":*", "*") // PostgreSQL prefix syntax to FTS5 prefix syntax
-        .replace('&', " ")
-        .replace('|', " OR ")
-        .replace('!', " NOT ")
-        .replace("<->", " ")
-        // Remove any remaining angle bracket operators like <2>
-        .chars()
-        .filter(|c| *c != '<' && *c != '>')
-        .collect::<String>()
-        // Clean up multiple spaces
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Reports where FTS5 finds other rows than PostgreSQL for `search`.
+fn warn_of_other_matches<DB: sql_traits::traits::DatabaseLike>(
+    (configuration, search): (Configuration, &tsquery::Search),
+    columns: &[String],
+    tsvector_func: &Function,
+    tsquery_func: &Function,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) {
+    let location = || {
+        crate::warnings::DowngradeLocation::Expression {
+            object: options.declared_object(),
+            text: format!("{tsvector_func} @@ {tsquery_func}"),
+        }
+    };
+    if configuration == Configuration::English && search.query.is_some() {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search stemming".to_string(),
+            from: tsquery_func.to_string(),
+            to: "the porter tokenizer of FTS5".to_string(),
+            location: location(),
+            reason: "PostgreSQL's english dictionary and FTS5 give some words another stem, so \
+                     the search can miss a form of a word, as `general` for `generally`, or find \
+                     an unrelated one."
+                .to_string(),
+        });
+    }
+    if let Some(word) = &search.split_word {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search word".to_string(),
+            from: word.clone(),
+            to: "its parts in a row".to_string(),
+            location: location(),
+            reason: "PostgreSQL keeps a hyphenated word, a path, a host or a decimal number \
+                     whole. FTS5 splits it, so the search also finds its parts written as \
+                     separate words."
+                .to_string(),
+        });
+    }
+    if let Some(prefix) = &search.stop_prefix {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search prefix".to_string(),
+            from: format!("{prefix}:*"),
+            to: format!("{prefix}*"),
+            location: location(),
+            reason: "PostgreSQL's english configuration indexes no stop word, as `the`. FTS5 \
+                     indexes them, so the search also finds rows holding one that starts with \
+                     the prefix."
+                .to_string(),
+        });
+    }
+    let one_column = columns.iter().all(|column| column.eq_ignore_ascii_case(columns[0].as_str()));
+    if search.has_phrase && !one_column {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search phrase".to_string(),
+            from: tsvector_func.to_string(),
+            to: "each column on its own".to_string(),
+            location: location(),
+            reason: "FTS5 finds no phrase running from one column into the next, which \
+                     PostgreSQL finds in the concatenated text."
+                .to_string(),
+        });
+    }
 }
 
 /// Check if a function is to_tsvector.
@@ -123,23 +201,91 @@ fn is_to_tsvector(func: &Function) -> bool {
     postgres_catalog_function_name(&func.name).is_some_and(|name| name == "to_tsvector")
 }
 
-/// Check if a function is to_tsquery or plainto_tsquery or phraseto_tsquery.
-fn is_to_tsquery(func: &Function) -> bool {
-    postgres_catalog_function_name(&func.name).is_some_and(|name| {
-        matches!(name.as_str(), "to_tsquery" | "plainto_tsquery" | "phraseto_tsquery")
-    })
+/// How `func` reads the text of a search, `None` for any other function.
+fn tsquery_reader(func: &Function) -> Option<tsquery::Reader> {
+    match postgres_catalog_function_name(&func.name)?.as_str() {
+        "to_tsquery" => Some(tsquery::Reader::Operators),
+        "plainto_tsquery" => Some(tsquery::Reader::Words),
+        "phraseto_tsquery" => Some(tsquery::Reader::Phrase),
+        _ => None,
+    }
+}
+
+/// The full-text index answering `tsvector_func @@ tsquery_func` over `columns`
+/// of `table`, one in the configuration both calls read in.
+///
+/// # Errors
+///
+/// Returns why no index of the table answers the search.
+fn searched_index<'c, DB: sql_traits::traits::DatabaseLike>(
+    table: &'c DB::Table,
+    columns: &[String],
+    (tsvector_func, tsquery_func): (&Function, &Function),
+    schema: &DB,
+    options: &'c crate::options::TranslationContext<'_, DB>,
+) -> Result<&'c crate::options::FtsIndex, crate::errors::Error> {
+    let table_name = table.table_name().to_string();
+
+    let read_in = |function| {
+        Configuration::of(function, schema).map_err(crate::errors::Error::forward_refusal)
+    };
+    let configuration = read_in(tsvector_func)?;
+    if read_in(tsquery_func)? != configuration {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "{tsvector_func} @@ {tsquery_func} reads the document and the search in two \
+             configurations, and FTS5 reads both with the tokenizer of the index. Name '{}' in \
+             both.",
+            configuration.name()
+        )));
+    }
+
+    // SQLite has no `@@` to fall back on for columns no index holds together.
+    if let Some(index) = options.fts_index_over(table, columns, configuration) {
+        return Ok(index);
+    }
+    let mut missing: Vec<&str> = columns
+        .iter()
+        .map(String::as_str)
+        .filter(|column| !options.fts_indexes(table).any(|index| index.holds(column)))
+        .collect();
+    if missing.is_empty()
+        && let Some(other) = options
+            .fts_indexes(table)
+            .find(|index| columns.iter().all(|column| index.holds(column)))
+    {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "{tsvector_func} @@ {tsquery_func} reads its text in '{}', and the full-text \
+                 index {} on table `{table_name}` in '{}'. Create an index in the configuration \
+                 of the search.",
+            configuration.name(),
+            other.name(),
+            other.configuration().name()
+        )));
+    }
+    if missing.is_empty() {
+        missing.extend(columns.iter().map(String::as_str));
+    }
+    Err(crate::errors::Error::forward_refusal(format!(
+        "FTS5 index over column(s) `{missing}` in table `{table_name}` is not declared. \
+             Add `CREATE INDEX <name> ON {table_name} USING GIN (to_tsvector('<lang>', \
+             {document}))` to the schema to enable the `@@ to_tsquery(...)` rewrite.",
+        missing = missing.join(", "),
+        document = columns.join(" || ' ' || "),
+    )))
 }
 
 /// Translate a full-text search expression (to_tsvector @@ to_tsquery) to FTS5
-/// MATCH. Returns `pk IN (SELECT rowid FROM table_fts WHERE table_fts MATCH
+/// MATCH. Returns `pk IN (SELECT rowid FROM index_fts WHERE index_fts MATCH
 /// 'query')` for a key that is the FTS5 rowid, and `(key, ...) IN (SELECT key,
 /// ... FROM keys WHERE rowid IN (...))` through the keys table otherwise.
+/// `reader` is how `tsquery_func` reads its text.
 fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     tsvector_func: &Function,
     tsquery_func: &Function,
+    reader: tsquery::Reader,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    _emit: crate::warnings::WarningSink<'_>,
+    emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
     let unresolved_table = || {
         crate::errors::Error::forward_refusal(
@@ -178,40 +324,23 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
         table = Some(resolved);
     }
     let table = table.ok_or_else(unresolved_table)?;
-    let table_name = table.table_name().to_string();
+    let index = searched_index(table, &columns, (tsvector_func, tsquery_func), schema, options)?;
 
-    // Gate the rewrite on the column having a declared GIN / GiST
-    // `to_tsvector(...)` index in the same translation unit. Without
-    // this guard, querying a column with no FTS5 index emitted a
-    // SELECT against a non-existent `<table>_fts` vtable that
-    // runtime-errored with "no such table".
-    let missing_index = !columns.iter().any(|col| options.has_fts_index(&table_name, col));
-    if missing_index {
-        let cols_joined = columns.join(", ");
-        return Err(crate::errors::Error::forward_refusal(format!(
-            "FTS5 index over column(s) `{cols_joined}` in table `{table_name}` is not declared. \
-             Add `CREATE INDEX <name> ON {table_name} USING GIN (to_tsvector('<lang>', \
-             {first_col}))` to the schema to enable the `@@ to_tsquery(...)` rewrite.",
-            first_col = columns.first().map_or("<col>", String::as_str),
-        )));
-    }
+    let written = options.written_schema().unwrap_or(schema);
+    let database = fts_database(table, index.name(), written);
+    let key = FtsKey::of(table, schema, index.name())?.within(database);
 
-    let key = FtsKey::of(table, schema, &table_name)?;
+    let search = search_over(&columns, index, reader, tsquery_func)?;
+    warn_of_other_matches(
+        (index.configuration(), &search),
+        &columns,
+        tsvector_func,
+        tsquery_func,
+        options,
+        emit,
+    );
 
-    // Get the search query from tsquery
-    let query_str = extract_query_from_tsquery(tsquery_func).ok_or_else(|| {
-        crate::errors::Error::forward_refusal(
-            "Could not extract search query from to_tsquery expression. \
-             Only string literal arguments are supported (e.g., to_tsquery('search term')). \
-             Parameterized queries like to_tsquery($1) are not yet supported."
-                .to_string(),
-        )
-    })?;
-
-    // Translate tsquery syntax to FTS5 syntax
-    let fts5_query = translate_tsquery_to_fts5(&query_str);
-    let fts_name = fts_table_name(&table_name);
-
+    let qualifier = key_qualifier(&references[0], table, schema, options)?;
     let key_reference = |column: &str| {
         match &references[0] {
             Expr::CompoundIdentifier(parts) => {
@@ -221,14 +350,41 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 }
                 Expr::CompoundIdentifier(parts)
             }
-            _ => Expr::Identifier(quoted_ident(column)),
+            _ => {
+                qualifier.as_ref().map_or_else(
+                    || Expr::Identifier(quoted_ident(column)),
+                    |table| Expr::CompoundIdentifier(vec![table.clone(), quoted_ident(column)]),
+                )
+            }
         }
     };
-    let matching = single_expr_query(
+    let Some(fts5_query) = search.query else {
+        let answer = integer_literal(i64::from(search.negated));
+        return Ok(of_whole_document(&columns, key_reference, answer));
+    };
+    let matching = matching_rowids(database, &fts_table_name(index.name()), fts5_query);
+    let refused = RefusedToSearch::of(&columns, index, table, schema, options)?;
+    if search.negated {
+        let found = found_by(&key, key_reference, matching, refused);
+        return Ok(of_whole_document(&columns, key_reference, not_predicate(found)));
+    }
+    // A search reads the index past the refusal of it, so it names every
+    // searched column for the role to be held to them.
+    let tested = if matches!(refused, RefusedToSearch::Nothing) {
+        nullable_columns(&columns, table, schema)?
+    } else {
+        columns
+    };
+    let found = found_by(&key, &key_reference, matching, refused);
+    Ok(of_whole_document(&tested, key_reference, found))
+}
+
+/// The rowids `fts5_query` matches in the FTS5 table `fts_name`, in `database`
+/// where the bare name does not reach it.
+fn matching_rowids(database: Option<&str>, fts_name: &str, fts5_query: String) -> Query {
+    single_expr_query(
         Expr::Identifier(Ident::new("rowid")),
-        from_relation(plain_table_factor(ObjectName(vec![ObjectNamePart::Identifier(
-            Ident::new(fts_name.clone()),
-        )]))),
+        from_relation(plain_table_factor(in_database(database, fts_name))),
         Some(Expr::BinaryOp {
             left: Box::new(Expr::Identifier(Ident::new(fts_name))),
             op: BinaryOperator::Match,
@@ -237,8 +393,103 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 span: sqlparser::tokenizer::Span::empty(),
             })),
         }),
-    );
-    Ok(key.matched_by(key_reference, matching))
+    )
+}
+
+/// Those of `columns`, columns of `table`, that take NULL.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading the columns meets.
+fn nullable_columns<DB: sql_traits::traits::DatabaseLike>(
+    columns: &[String],
+    table: &DB::Table,
+    schema: &DB,
+) -> Result<Vec<String>, crate::errors::Error> {
+    let mut nullable = Vec::new();
+    for column in table.columns(schema)? {
+        let name = column.column_name();
+        if columns.iter().any(|searched| searched.eq_ignore_ascii_case(name))
+            && column.is_nullable(schema)?
+        {
+            nullable.push(name.to_owned());
+        }
+    }
+    Ok(nullable)
+}
+
+/// `answer` for a row whose `columns` are all set. PostgreSQL answers NULL for
+/// a document holding a NULL column.
+fn of_whole_document(
+    columns: &[String],
+    key_reference: impl Fn(&str) -> Expr,
+    answer: Expr,
+) -> Expr {
+    let set = columns.iter().map(|column| is_not_null(key_reference(column))).reduce(and);
+    match set {
+        Some(set) => case_when(set, answer, None),
+        None => answer,
+    }
+}
+
+/// The name the key of `table` needs ahead of it where `searched`, a column of
+/// `table` written without one, is read. `None` where the key's own name reads
+/// the same row.
+///
+/// # Errors
+///
+/// Refuses a search in which a nearer table took that name.
+fn key_qualifier<DB: sql_traits::traits::DatabaseLike>(
+    searched: &Expr,
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Ident>, crate::errors::Error> {
+    let row_of = |reference: &Expr| {
+        let (level, binding) = options.column_binding(reference)?;
+        Some((level, binding.relation()?.0.to_owned()))
+    };
+    let Some(row) = row_of(searched) else { return Ok(None) };
+    let key: Vec<Ident> = table
+        .primary_key_columns(schema)?
+        .map(|column| quoted_ident(column.column_name()))
+        .collect();
+    let reads_row = |reference: Expr| row_of(&reference).as_ref() == Some(&row);
+    if key.iter().all(|column| reads_row(Expr::Identifier(column.clone()))) {
+        return Ok(None);
+    }
+    let name = quoted_ident(&row.1);
+    if key
+        .iter()
+        .all(|column| reads_row(Expr::CompoundIdentifier(vec![name.clone(), column.clone()])))
+    {
+        return Ok(Some(name));
+    }
+    Err(crate::errors::Error::forward_refusal(format!(
+        "The full-text search over {searched} cannot be translated, because it reads the primary \
+         key of {name} where another table has the name {name}. Give one of them another alias."
+    )))
+}
+
+/// The condition that a row is among those `matching` answers the FTS5 rowids
+/// of, for roles the record refuses what `refused` names.
+fn found_by(
+    key: &FtsKey<'_>,
+    key_reference: impl Fn(&str) -> Expr,
+    matching: Query,
+    refused: RefusedToSearch,
+) -> Expr {
+    let search = |query| cte::named(Ident::new(FULL_TEXT_SEARCH), query, None);
+    match refused {
+        RefusedToSearch::Nothing => key.matched_by(key_reference, matching, |query| query),
+        RefusedToSearch::Index => key.matched_by(&key_reference, matching, search),
+        // Kept to this case, since SQLite finds no row by a key compared in
+        // here.
+        RefusedToSearch::IndexAndKey => {
+            let matched = key.matched_by(&key_reference, matching, |query| query);
+            Expr::Subquery(Box::new(search(single_expr_query(matched, Vec::new(), None))))
+        }
+    }
 }
 
 /// Translate PostgreSQL EXTRACT(field FROM expr) to SQLite
@@ -464,8 +715,8 @@ fn boolean_literal_word(expr: &Expr) -> Option<&'static str> {
     }
 }
 
-/// True when `expr` is boolean, either by construction or by the declared type
-/// of the column it names.
+/// True when `expr` is boolean, either by construction or by the type the
+/// statement settles for it.
 ///
 /// SQLite has no boolean type, so a translated boolean is the integer 1 or 0
 /// and nothing downstream can tell it from a count. Anything this does not
@@ -485,9 +736,10 @@ pub(crate) fn is_boolean_expression<DB: sql_traits::traits::DatabaseLike>(
         }
         _ if answers_boolean(expr) => true,
         _ => {
-            declared_type_matches(expr, schema, options, |declared| {
-                matches!(declared.to_ascii_lowercase().as_str(), "boolean" | "bool")
-            })?
+            matches!(
+                crate::impls::scope_context::expression_type(expr, schema, options)?,
+                Some(sqlparser_expr_eval::Type::Builtin(BuiltinType::Boolean))
+            )
         }
     })
 }
@@ -499,11 +751,9 @@ pub(crate) fn is_boolean_expression<DB: sql_traits::traits::DatabaseLike>(
 /// `'x1'`. A literal folds straight to its word. Anything else becomes a CASE
 /// with no ELSE, so a NULL boolean stays NULL rather than reading as false.
 ///
-/// The condition is the value's own truthiness rather than a comparison
-/// against 1, because a translated boolean column is a bare `INTEGER` with no
-/// CHECK and can hold any integer. Measured on 3.46.0: over 1, 0, NULL and 5
-/// this answers true, false, NULL and true, matching PostgreSQL's truthiness,
-/// where `CASE x WHEN 1 ... WHEN 0 ...` answers NULL for the 5.
+/// The CASE compares `NOT x`, which reads a volatile operand once and answers
+/// 0, 1 or NULL for any integer a translated boolean column can hold, since
+/// that column is a bare `INTEGER` with no CHECK.
 pub(crate) fn render_boolean_as_text<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
@@ -522,10 +772,10 @@ pub(crate) fn boolean_text(value: Expr) -> Expr {
     Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
-        operand: None,
+        operand: Some(Box::new(not_predicate(value))),
         conditions: vec![
-            CaseWhen { condition: value.clone(), result: string_literal("true") },
-            CaseWhen { condition: not_predicate(value), result: string_literal("false") },
+            CaseWhen { condition: number_literal("0"), result: string_literal("true") },
+            CaseWhen { condition: number_literal("1"), result: string_literal("false") },
         ],
         else_result: None,
     }
@@ -1130,8 +1380,8 @@ fn translate_distinct_comparison<DB: sql_traits::traits::DatabaseLike>(
     } else {
         let tl = left.translate_with_warnings(schema, options, emit)?;
         let tr = right.translate_with_warnings(schema, options, emit)?;
-        let tl = convert_beside_column_expr(right, tl, left, schema, options)?;
-        let tr = convert_beside_column_expr(left, tr, right, schema, options)?;
+        let tl = convert_beside_column_expr(right, tl, schema, options)?;
+        let tr = convert_beside_column_expr(left, tr, schema, options)?;
         (tl, tr)
     };
     Ok(if is_not_distinct { null_safe_eq(l, r) } else { null_safe_neq(l, r) })
@@ -1255,7 +1505,7 @@ pub(crate) fn guarded_json_write(
             negated: true,
             global: false,
         },
-        result: raised_error(scalar_error),
+        result: raised_error(pg::INVALID_PARAMETER_VALUE, scalar_error),
     }];
     let mut path = String::from("$");
     let mut parent_length = path.len();
@@ -1270,9 +1520,10 @@ pub(crate) fn guarded_json_write(
                 op: BinaryOperator::Eq,
                 right: Box::new(string_literal("array")),
             },
-            result: raised_error(&format!(
-                "path element at position {position} is not an integer: \"{key}\""
-            )),
+            result: raised_error(
+                pg::INVALID_TEXT_REPRESENTATION,
+                &format!("path element at position {position} is not an integer: \"{key}\""),
+            ),
         });
         parent_length = path.len();
         path.push_str(&sqlite_json_path_key(key));
@@ -1297,6 +1548,13 @@ pub(crate) fn guarded_json_write(
     }
 }
 
+/// An expression that aborts the statement when SQLite evaluates it, with a
+/// message [`crate::sqlstate::postgres_error`] reads `sqlstate` and `message`
+/// back from.
+pub(crate) fn raised_error(sqlstate: SqlState, message: &str) -> Expr {
+    aborting(&format!("{}{message}", message_prefix(sqlstate)))
+}
+
 /// An expression that aborts the statement with `message` when SQLite
 /// evaluates it.
 ///
@@ -1304,7 +1562,7 @@ pub(crate) fn guarded_json_write(
 /// statement on a path that does not start with `$`, quoting the path as
 /// `bad JSON path: '<message>'`. A `CASE` evaluates only the branch it takes,
 /// so the error fires only for the rows PostgreSQL refuses.
-pub(crate) fn raised_error(message: &str) -> Expr {
+pub(crate) fn aborting(message: &str) -> Expr {
     simple_function_expr("json_extract", vec![string_literal("{}"), string_literal(message)], None)
 }
 
@@ -1539,17 +1797,26 @@ fn translate_numeric_cast<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
+    if let Some(scaled) = scale_decimal_literal(expr, target_scale)? {
+        return Ok(scaled);
+    }
     let translated = expr.translate_with_warnings(schema, options, emit)?;
+    if is_bound_parameter(unnest(expr)) {
+        return Ok(scale_parameter(translated, target_scale));
+    }
 
     if let Some(source_scale) = scale_of(expr, schema, options) {
         return Ok(rescale_minor_units(translated, source_scale, target_scale));
     }
 
-    // An operand that is not already minor units, an integer column or a
-    // literal, is at scale 0 by definition, so it only needs multiplying up.
+    // An integer operand is at scale 0 by definition, so it only needs
+    // multiplying up, and a decimal of known places is a plain number.
     // Anything whose scale cannot be resolved would be shifted by a guess.
     if is_integral_expression(expr, schema, options)? {
         return Ok(rescale_minor_units(translated, 0, target_scale));
+    }
+    if numeric_scale(expr, schema, options)?.is_some() {
+        return Ok(scale_parameter(translated, target_scale));
     }
     Err(crate::errors::Error::forward_refusal(format!(
         "CAST({expr} AS NUMERIC) needs the operand's scale, since a NUMERIC column is emitted as \
@@ -2106,8 +2373,7 @@ fn interval_ordered_any_all<DB: sql_traits::traits::DatabaseLike>(
 /// - array literal: `x = ANY(ARRAY[...])` -> `x IN (...)`
 /// - tuple: `x = ANY((...))` -> `x IN (...)`
 /// - delimited text: `x = ANY(string_to_array(a, ','))` -> `instr(...)`
-/// - array value: `x = ANY(tags)` -> `EXISTS (SELECT 1 FROM json_each(tags)
-///   ...)`
+/// - array value: `x = ANY(tags)`, see [`translate_quantified_over_array`]
 fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
@@ -2136,14 +2402,20 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
     {
         return Ok(membership);
     }
-    if let Some(membership) = membership_subquery(right, schema, options, emit)? {
-        let translated_left = left.translate_with_warnings(schema, options, emit)?;
+    if let Some(collected) = collected
+        && let Some(membership) = membership_subquery(right, schema, options, emit)?
+    {
+        let typed =
+            crate::impls::scope_context::typed_beside_rows(left, collected, schema, options);
+        let translated_left =
+            typed.as_ref().unwrap_or(left).translate_with_warnings(schema, options, emit)?;
         let query = match membership {
             Membership::Helper(set) => set,
             Membership::Subquery(query) => {
                 Box::new(query.translate_with_warnings(schema, options, emit)?)
             }
         };
+        let query = widened_rows(left, collected, query, schema, options)?;
         return Ok(Expr::In {
             expr: Box::new(translated_left),
             target: InTarget::Subquery(query),
@@ -2206,6 +2478,78 @@ fn translate_any_all_to_in<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
+/// `rows`, the translation of `query`, with each date, timestamp and number it
+/// answers brought to the type of the field of `subject` it is compared with.
+///
+/// # Errors
+///
+/// As [`converted_rows`](crate::impls::scope_context::converted_rows) and
+/// [`translate_temporal_kind_cast`](crate::impls::temporal_casts::translate_temporal_kind_cast).
+fn widened_rows<DB: sql_traits::traits::DatabaseLike>(
+    subject: &Expr,
+    query: &Query,
+    rows: Box<Query>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Box<Query>, crate::errors::Error> {
+    use crate::impls::scope_context::RowConversion;
+
+    let Some(conversions) =
+        crate::impls::scope_context::converted_rows(subject, query, schema, options)?
+    else {
+        return Ok(rows);
+    };
+    let operation = format!("{subject} compared with ({query})");
+    let columns: Vec<Ident> = (0..conversions.len())
+        .map(|index| Ident::new(format!("__pg2sqlite_item_{index}")))
+        .collect();
+    let projection = columns
+        .iter()
+        .zip(conversions)
+        .map(|(column, conversion)| {
+            let column = Expr::Identifier(column.clone());
+            Ok(SelectItem::UnnamedExpr(match conversion {
+                Some(RowConversion::Temporal { held, wider }) => {
+                    crate::impls::temporal_casts::translate_temporal_kind_cast(
+                        wider, held, &column, &column, &operation, schema, options,
+                    )?
+                    .unwrap_or(column)
+                }
+                Some(RowConversion::MinorUnits { held: Some(held), scale }) => {
+                    rescale_minor_units(column, held, scale)
+                }
+                Some(RowConversion::MinorUnits { held: None, scale }) => {
+                    scale_parameter(column, scale)
+                }
+                None => column,
+            }))
+        })
+        .collect::<Result<Vec<_>, crate::errors::Error>>()?;
+    let name = Ident::new("__pg2sqlite_rows");
+    let with = sqlparser::ast::With {
+        with_token: AttachedToken::empty(),
+        recursive: false,
+        cte_tables: vec![sqlparser::ast::Cte {
+            alias: TableAlias {
+                explicit: false,
+                name: name.clone(),
+                columns: columns
+                    .into_iter()
+                    .map(|name| TableAliasColumnDef { name, data_type: None })
+                    .collect(),
+                at: None,
+            },
+            query: rows,
+            from: None,
+            materialized: None,
+            closing_paren_token: AttachedToken::empty(),
+        }],
+    };
+    let from = vec![plain_table_with_joins(ObjectName::from(vec![name]))];
+    let body = SetExpr::Select(Box::new(make_simple_select(projection, from, None)));
+    Ok(Box::new(make_query(Some(with), body)))
+}
+
 /// The rows `x = ANY(...)` and `x <> ALL(...)` compare `x` against.
 enum Membership<'e> {
     /// The set a definer helper returns, already translated, see
@@ -2246,7 +2590,7 @@ fn membership_subquery<'e, DB: sql_traits::traits::DatabaseLike>(
     if !collected {
         return Ok(Some(Membership::Subquery(query)));
     }
-    let output = crate::impls::expression_type::query_output_type_name(query, schema, options)?;
+    let output = crate::impls::expression_type::query_output_type_name(query, 0, schema, options)?;
     const UNNEST: &str = "unnest it in the subquery's FROM clause, \
                           `x = ANY (SELECT e FROM t, unnest(t.col) AS e)`";
     let (column, fix) = match output.as_deref() {
@@ -2380,47 +2724,39 @@ fn alias_quantifier_projection(query: &mut Query) -> Result<(), crate::errors::E
     Ok(())
 }
 
-/// `EXISTS`/`NOT EXISTS` over the quantifier subquery, aliased so the compared
-/// item has a name the predicate can reference.
-fn build_exists_over_subquery(
-    translated_left: &Expr,
+/// `left <op> ANY (rows)` and `left <op> ALL (rows)`, each row compared under
+/// an alias, see [`array::quantified_answer`].
+fn quantified_over_subquery(
+    translated_left: Expr,
     compare_op: &BinaryOperator,
     mut translated_subquery: Query,
-    negate_comparison: bool,
-    negate_exists: bool,
+    quantifier: Quantifier,
 ) -> Result<Expr, crate::errors::Error> {
     alias_quantifier_projection(&mut translated_subquery)?;
 
     let derived_alias = Ident::new(QUANTIFIER_ALIAS);
     let item_ref =
         Expr::CompoundIdentifier(vec![derived_alias.clone(), Ident::new(QUANTIFIER_ITEM_ALIAS)]);
-    let mut comparison = Expr::BinaryOp {
-        left: Box::new(translated_left.clone()),
+    let comparison = Expr::BinaryOp {
+        left: Box::new(translated_left),
         op: compare_op.clone(),
         right: Box::new(item_ref),
     };
-    if negate_comparison {
-        comparison = not_predicate(comparison);
-    }
-
-    Ok(Expr::Exists {
-        subquery: Box::new(single_expr_query(
-            integer_literal(1),
-            from_relation(TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(translated_subquery),
-                alias: Some(TableAlias {
-                    explicit: false,
-                    name: derived_alias,
-                    columns: Vec::new(),
-                    at: None,
-                }),
-                sample: None,
+    Ok(array::quantified_answer(
+        comparison,
+        from_relation(TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(translated_subquery),
+            alias: Some(TableAlias {
+                explicit: false,
+                name: derived_alias,
+                columns: Vec::new(),
+                at: None,
             }),
-            Some(comparison),
-        )),
-        negated: negate_exists,
-    })
+            sample: None,
+        }),
+        quantifier,
+    ))
 }
 
 /// Translate a non-equality quantified comparison, `x <op> ANY(...)` or
@@ -2428,8 +2764,8 @@ fn build_exists_over_subquery(
 ///
 /// An element-wise operand folds into an `OR` chain for `ANY` and an `AND`
 /// chain for `ALL`, with the empty operand collapsing to the quantifier's
-/// identity. A subquery becomes an `EXISTS`. Anything else is an array value
-/// and goes through `json_each`.
+/// identity. A subquery goes through [`quantified_over_subquery`]. Anything
+/// else is an array value and goes through `json_each`.
 fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     compare_op: &BinaryOperator,
@@ -2439,21 +2775,15 @@ fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let translated_left = left.translate_with_warnings(schema, options, emit)?;
-    let (fold_op, empty_value, negate) = match quantifier {
-        Quantifier::Any => (BinaryOperator::Or, false, false),
-        Quantifier::All => (BinaryOperator::And, true, true),
-    };
-
     if let Expr::Subquery(q) = right {
-        return build_exists_over_subquery(
-            &translated_left,
-            compare_op,
-            q.translate_with_warnings(schema, options, emit)?,
-            negate,
-            negate,
-        );
+        let rows = Box::new(q.translate_with_warnings(schema, options, emit)?);
+        let rows = widened_rows(left, q, rows, schema, options)?;
+        let typed = crate::impls::scope_context::typed_beside_rows(left, q, schema, options);
+        let translated_left =
+            typed.as_ref().unwrap_or(left).translate_with_warnings(schema, options, emit)?;
+        return quantified_over_subquery(translated_left, compare_op, *rows, quantifier);
     }
+    let translated_left = left.translate_with_warnings(schema, options, emit)?;
     if let Some(elements) = quantifier_elements(right) {
         let predicates = elements
             .iter()
@@ -2465,6 +2795,10 @@ fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
                 })
             })
             .collect::<Result<Vec<_>, crate::errors::Error>>()?;
+        let (fold_op, empty_value) = match quantifier {
+            Quantifier::Any => (BinaryOperator::Or, false),
+            Quantifier::All => (BinaryOperator::And, true),
+        };
         return Ok(fold_predicates(predicates, &fold_op, empty_value));
     }
 
@@ -2740,32 +3074,6 @@ fn numeric_rules_may_apply(op: &BinaryOperator, left: &Expr, right: &Expr) -> bo
     is_potential_numeric(left) || is_potential_numeric(right)
 }
 
-/// `a @> b` (a contains b): every element of b must be in a.
-///
-/// Implemented as `NOT EXISTS (SELECT 1 FROM json_each(b) WHERE value NOT IN
-/// (SELECT value FROM json_each(a)))`. An empty needle produces no rows so
-/// NOT EXISTS is true, matching PostgreSQL's `{1,2} @> {}` = true.
-/// Duplicates are ignored because IN membership is set-based.
-fn array_containment(haystack: Expr, needle: Expr) -> Expr {
-    let haystack_values = Box::new(single_expr_query(
-        Expr::Identifier(Ident::new("value")),
-        from_relation(table_function_factor("json_each", vec![haystack], None, false)),
-        None,
-    ));
-    let not_in_haystack = Expr::In {
-        expr: Box::new(Expr::Identifier(Ident::new("value"))),
-        target: InTarget::Subquery(haystack_values),
-        negated: true,
-        global: false,
-    };
-    let inner = single_expr_query(
-        integer_literal(1),
-        from_relation(table_function_factor("json_each", vec![needle], None, false)),
-        Some(not_in_haystack),
-    );
-    Expr::Exists { subquery: Box::new(inner), negated: true }
-}
-
 /// Extract the `Interval` node from a bare or parenthesised interval
 /// expression.
 fn extract_interval_expr(expr: &Expr) -> Option<&Interval> {
@@ -2796,26 +3104,25 @@ fn scalar_times_interval(expr: &Expr) -> Option<(&Expr, &Interval)> {
     None
 }
 
-/// Whether a literal beside a column of this type has to be examined before
-/// the comparison is emitted.
+/// Converts `value`, compared with `column_expr` and already translated, to
+/// the storage type of that column.
 ///
-/// A float column's literal may be a non-finite special SQLite cannot hold,
-/// and a bit column's literal is either PostgreSQL's `B'...'`/`X'...'`
-/// spelling or a digit string that has to be valid. Both are decided by
-/// [`convert_value_for_column_type`](crate::impls::shared_helpers::convert_value_for_column_type).
-/// Converts `value` to the storage type of `column_expr` (already translated).
+/// PostgreSQL compares under the column's type without its precision, so a
+/// date or time is brought to the stored form unrounded.
 fn convert_beside_column_expr<DB: sql_traits::traits::DatabaseLike>(
     column_expr: &Expr,
     value: Expr,
-    source_value: &Expr,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, crate::errors::Error> {
-    use crate::impls::shared_helpers::convert_value_for_column_type;
-    // Resolve the column's declared PostgreSQL type from scope, then delegate.
-    // Errors mean the reference cannot be resolved (no refusal: not our
-    // position).
-    let data_type = declared_in_scope(
+    use crate::impls::{
+        datetime_helpers::is_canonical_timestamptz_call,
+        shared_helpers::{ZoneSite, convert_temporal_value, convert_value_for_column_type},
+        temporal_literals::{TemporalLiteralKind, temporal_literal_kind},
+        type_kind::written_type,
+    };
+    // A reference the scope does not resolve is refused where it is translated.
+    let Some(data_type) = declared_in_scope(
         column_expr,
         schema,
         options,
@@ -2823,44 +3130,22 @@ fn convert_beside_column_expr<DB: sql_traits::traits::DatabaseLike>(
         |_, _, _| Ok(None),
     )
     .ok()
-    .flatten();
-    match data_type {
-        // A comparison widens the zoneless column to an instant rather than
-        // narrowing the instant.
-        Some(dt)
-            if crate::impls::temporal_literals::temporal_literal_kind(&TypeKind::of(
-                crate::impls::type_kind::written_type(&dt, schema).as_ref(),
-                schema,
-            ))
-            .is_some_and(|kind| {
-                !matches!(
-                    kind,
-                    crate::impls::temporal_literals::TemporalLiteralKind::Timestamp {
-                        zoned: true,
-                        ..
-                    },
-                )
-            }) && crate::impls::datetime_helpers::is_canonical_timestamptz_call(&value) =>
-        {
-            Ok(value)
-        }
-        Some(dt) => {
-            crate::impls::shared_helpers::temporal_precision_replay_refusal(
-                source_value,
-                crate::impls::type_kind::written_type(&dt, schema).as_ref(),
-                schema,
-                options,
-            )?;
-            convert_value_for_column_type(
-                crate::impls::type_kind::written_type(&dt, schema).as_ref(),
-                value,
-                schema,
-                options,
-                Some(crate::impls::shared_helpers::ZoneSite { schema, options }),
-            )
-        }
-        None => Ok(value),
+    .flatten() else {
+        return Ok(value);
+    };
+    let data_type = written_type(&data_type, schema);
+    let site = Some(ZoneSite { schema, options });
+    let Some(kind) = temporal_literal_kind(&TypeKind::of(data_type.as_ref(), schema)) else {
+        return convert_value_for_column_type(data_type.as_ref(), value, schema, options, site);
+    };
+    // A comparison widens the zoneless column to an instant rather than
+    // narrowing the instant.
+    if !matches!(kind, TemporalLiteralKind::Timestamp { zoned: true, .. })
+        && is_canonical_timestamptz_call(&value)
+    {
+        return Ok(value);
     }
+    convert_temporal_value(kind.unrounded(), value, None, None, None, None, site)
 }
 
 /// Brings two sides of a comparison onto one scale when at least one holds
@@ -3270,7 +3555,7 @@ pub(crate) fn shifted_interval_target<DB: sql_traits::traits::DatabaseLike>(
     }
     // PostgreSQL refuses the interval's negation and a year past its range
     // in every zone, so those refusals come before the zone's.
-    let calendar_modifiers = shift.calendar_modifiers()?;
+    shift.calendar_modifiers()?;
     let operation = format!("{left} {op} {right}");
     let target = left.translate_with_warnings(schema, options, emit)?;
     if let Some(literal) = single_quoted_literal(&target)
@@ -3281,7 +3566,7 @@ pub(crate) fn shifted_interval_target<DB: sql_traits::traits::DatabaseLike>(
             &operation, year,
         ));
     }
-    let calendar = zoned_calendar(left, kind, shift.moves_calendar(), &operation, schema, options)?;
+    let offset = calendar_offset(left, kind, shift.moves_calendar(), &operation, schema, options)?;
     // An infinity shifted by a finite interval stays the same infinity.
     crate::impls::temporal_infinity::guard(
         &operation,
@@ -3291,44 +3576,19 @@ pub(crate) fn shifted_interval_target<DB: sql_traits::traits::DatabaseLike>(
         schema,
         options,
         |target| {
-            Ok(match calendar {
-                ZonedCalendar::Clock(offset) => {
-                    let modifiers: Vec<Expr> = shift
-                        .modifiers_on_clock(offset)?
-                        .iter()
-                        .map(|modifier| string_literal(modifier))
-                        .collect();
-                    shifted_by_modifiers(target, &modifiers)
-                }
-                ZonedCalendar::Registered(clock) => {
-                    let literals = |modifiers: Vec<String>| -> Vec<Expr> {
-                        modifiers.iter().map(|modifier| string_literal(modifier)).collect()
-                    };
-                    let mut local = vec![clock.local_clock(target)];
-                    local.extend(literals(calendar_modifiers));
-                    local.push(string_literal("subsec"));
-                    let instant = clock.instant(simple_function_expr("datetime", local, None));
-                    shifted_by_modifiers(instant, &literals(shift.time_modifiers()?))
-                }
-            })
+            let modifiers: Vec<Expr> = shift
+                .modifiers_on_clock(offset)?
+                .iter()
+                .map(|modifier| string_literal(modifier))
+                .collect();
+            Ok(shifted_by_modifiers(target, &modifiers))
         },
     )
 }
 
-/// How the months and days of an interval reach a date or timestamp.
-#[derive(Clone, Copy)]
-pub(crate) enum ZonedCalendar<'o> {
-    /// SQLite's date modifiers on the clock this many seconds east of UTC,
-    /// zero for a date, a `timestamp`, and a `timestamptz` in UTC.
-    Clock(i32),
-    /// The wall clock of a zone whose UTC offset changes, through the
-    /// functions the replica registers.
-    Registered(RegisteredClock<'o>),
-}
-
-/// The calendar PostgreSQL adds the months and days of an interval to
-/// `target` on, `kind` being its temporal type and `operation` the arithmetic
-/// as written.
+/// The seconds east of UTC of the clock PostgreSQL adds the months and days of
+/// an interval to `target` on, zero for a date and a `timestamp`, `kind` being
+/// its temporal type and `operation` the arithmetic as written.
 ///
 /// A `timestamptz` counts them on the request's zone, and so does an operand
 /// whose type is not settled, which could be one. An interval without months
@@ -3336,26 +3596,25 @@ pub(crate) enum ZonedCalendar<'o> {
 ///
 /// # Errors
 ///
-/// Refuses a zone that does not resolve, a zone whose offset changes when no
-/// functions are registered for it, and an operand whose type is not settled
-/// outside UTC.
-pub(crate) fn zoned_calendar<'o, DB: sql_traits::traits::DatabaseLike>(
+/// Refuses a zone that does not resolve, a zone whose offset changes, and an
+/// operand whose type is not settled outside UTC.
+pub(crate) fn calendar_offset<DB: sql_traits::traits::DatabaseLike>(
     target: &Expr,
     kind: Option<TemporalKind>,
     moves_calendar: bool,
     operation: &str,
     schema: &DB,
-    options: &'o crate::options::TranslationContext<'_, DB>,
-) -> Result<ZonedCalendar<'o>, crate::errors::Error> {
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<i32, crate::errors::Error> {
     match kind {
-        _ if !moves_calendar => return Ok(ZonedCalendar::Clock(0)),
+        _ if !moves_calendar => return Ok(0),
         Some(TemporalKind::Date | TemporalKind::Timestamp | TemporalKind::Time { .. }) => {
-            return Ok(ZonedCalendar::Clock(0));
+            return Ok(0);
         }
         Some(TemporalKind::TimestampTz) => {}
         None => {
             return match options.request_zone(schema) {
-                Ok(RequestZone::Fixed(0)) => Ok(ZonedCalendar::Clock(0)),
+                Ok(RequestZone::Fixed(0)) => Ok(0),
                 Ok(_) | Err(_) => {
                     Err(crate::errors::Error::forward_refusal(format!(
                         "`{operation}` adds days or months to an operand whose type this \
@@ -3369,10 +3628,7 @@ pub(crate) fn zoned_calendar<'o, DB: sql_traits::traits::DatabaseLike>(
             };
         }
     }
-    Ok(match zone_clock(operation, "add days or months on the calendar of", schema, options)? {
-        ZoneClock::Offset(offset) => ZonedCalendar::Clock(offset),
-        ZoneClock::Registered(clock) => ZonedCalendar::Registered(clock),
-    })
+    fixed_zone_offset(operation, "add days or months on the calendar of", schema, options)
 }
 
 /// The display spelling of a comparison operator, in PostgreSQL's spelling.
@@ -3495,7 +3751,7 @@ fn is_document_merge<DB: sql_traits::traits::DatabaseLike>(
 
 /// Translate a binary operation expression.
 #[allow(clippy::too_many_lines)]
-fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     right: &Expr,
@@ -3509,56 +3765,6 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         return crate::impls::translator_impls::blob_operator::translate(
             &resolved, left, right, schema, options, emit,
         );
-    }
-    if matches!(
-        op,
-        BinaryOperator::Eq
-            | BinaryOperator::NotEq
-            | BinaryOperator::Lt
-            | BinaryOperator::LtEq
-            | BinaryOperator::Gt
-            | BinaryOperator::GtEq
-    ) {
-        let literal_and_operand = if single_quoted_literal(right).is_some() {
-            Some((right, left, false))
-        } else if single_quoted_literal(left).is_some() {
-            Some((left, right, true))
-        } else {
-            None
-        };
-        if let Some((literal, operand, literal_first)) = literal_and_operand
-            && !matches!(operand, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-            && let Some(kind) =
-                crate::impls::temporal_arithmetic::temporal_kind_of(operand, schema, options)
-        {
-            use crate::impls::{
-                temporal_arithmetic::TemporalKind, temporal_literals::TemporalLiteralKind,
-            };
-            let kind = match kind {
-                TemporalKind::Date => TemporalLiteralKind::Date,
-                TemporalKind::Timestamp | TemporalKind::TimestampTz => {
-                    TemporalLiteralKind::Timestamp {
-                        zoned: kind == TemporalKind::TimestampTz,
-                        precision: None,
-                    }
-                }
-                TemporalKind::Time { zoned } => {
-                    TemporalLiteralKind::Time { zoned, precision: None }
-                }
-            };
-            let literal = crate::impls::shared_helpers::normalize_temporal_literal_expr(
-                kind,
-                literal.translate_with_warnings(schema, options, emit)?,
-                Some(crate::impls::shared_helpers::ZoneSite { schema, options }),
-            )?;
-            let operand = operand.translate_with_warnings(schema, options, emit)?;
-            let (left, right) = if literal_first { (literal, operand) } else { (operand, literal) };
-            return Ok(Expr::BinaryOp {
-                left: Box::new(left),
-                op: op.clone(),
-                right: Box::new(right),
-            });
-        }
     }
     // Interval arithmetic answers before the NUMERIC rules, which would read
     // a scaled factor beside an interval as minor units of a NUMERIC result.
@@ -3681,6 +3887,34 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                 right: Box::new(right.translate_with_warnings(schema, options, emit)?),
             });
         }
+        if is_comparison(op)
+            && let (Some(held), None) | (None, Some(held)) = scales
+            && held > 0
+            && let Some(places) =
+                numeric_scale(if scales.0.is_none() { left } else { right }, schema, options)
+                    .ok()
+                    .flatten()
+        {
+            let scale = held.max(places);
+            if u64::from(scale) > MAX_NUMERIC_PRECISION {
+                return Err(crate::errors::Error::forward_refusal(format!(
+                    "`{left} {op} {right}` compares numbers at scale {scale}, and a SQLite INTEGER \
+                     holds at most {MAX_NUMERIC_PRECISION} digits. Round the finer side."
+                )));
+            }
+            let mut at_scale = |side: &Expr, held: Option<u32>| {
+                let translated = side.translate_with_warnings(schema, options, emit)?;
+                Ok::<_, crate::errors::Error>(Box::new(match held {
+                    Some(held) => rescale_minor_units(translated, held, scale),
+                    None => scale_parameter(translated, scale),
+                }))
+            };
+            return Ok(Expr::BinaryOp {
+                left: at_scale(left, scales.0)?,
+                op: op.clone(),
+                right: at_scale(right, scales.1)?,
+            });
+        }
         if let (Some(left_scale), Some(right_scale)) = scales
             && (left_scale > 0 || right_scale > 0)
             && let Some(combined) = translate_numeric_arithmetic(
@@ -3780,13 +4014,13 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             let tr = right.translate_with_warnings(schema, options, emit)?;
             return Ok(Expr::BinaryOp {
                 left: Box::new(if right_is_col {
-                    convert_beside_column_expr(right, tl, left, schema, options)?
+                    convert_beside_column_expr(right, tl, schema, options)?
                 } else {
                     tl
                 }),
                 op: op.clone(),
                 right: Box::new(if left_is_col {
-                    convert_beside_column_expr(left, tr, right, schema, options)?
+                    convert_beside_column_expr(left, tr, schema, options)?
                 } else {
                     tr
                 }),
@@ -3798,9 +4032,16 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     if *op == BinaryOperator::AtAt {
         if let (Expr::Function(tsvector_func), Expr::Function(tsquery_func)) = (left, right)
             && is_to_tsvector(tsvector_func)
-            && is_to_tsquery(tsquery_func)
+            && let Some(reader) = tsquery_reader(tsquery_func)
         {
-            return translate_fts_expression(tsvector_func, tsquery_func, schema, options, emit);
+            return translate_fts_expression(
+                tsvector_func,
+                tsquery_func,
+                reader,
+                schema,
+                options,
+                emit,
+            );
         }
         return Err(crate::errors::Error::forward_refusal(
             "The @@ operator is supported only for to_tsvector(...) @@ to_tsquery(...) \
@@ -4039,6 +4280,21 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         }
     }
 
+    if *op == BinaryOperator::StringConcat {
+        let left_text = crate::impls::float_text::float_as_text(left, schema, options, emit)?;
+        let right_text = crate::impls::float_text::float_as_text(right, schema, options, emit)?;
+        if left_text.is_some() || right_text.is_some() {
+            let mut rendered = |side: &Expr, text: Option<Expr>| {
+                text.map_or_else(|| side.translate_with_warnings(schema, options, emit), Ok)
+            };
+            return Ok(Expr::BinaryOp {
+                left: Box::new(rendered(left, left_text)?),
+                op: BinaryOperator::StringConcat,
+                right: Box::new(rendered(right, right_text)?),
+            });
+        }
+    }
+
     // `||` over a value held as minor units renders the decimal PostgreSQL
     // renders, since the stored integer would concatenate as its own count:
     // `100.00 || 'x'` answered `10000x`. Two numeric operands are refused,
@@ -4184,10 +4440,9 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                 .to_string()));
         }
         // Array containment (@> / <@). When both operands resolve to arrays
-        // under the JSON representation, rewrite via NOT EXISTS / json_each
-        // anti-join. For jsonb operands the refusal names jsonb so the message
-        // does not mislead array callers who forgot to set
-        // ArrayRepresentation::Json.
+        // under the JSON representation, rewrite over json_each. For jsonb
+        // operands the refusal names jsonb so the message does not mislead
+        // array callers who forgot to set ArrayRepresentation::Json.
         BinaryOperator::AtArrow => {
             if let Some(contained) = collected_containment(left, right, schema, options, emit)? {
                 return Ok(contained);
@@ -4461,6 +4716,20 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         }
     }
 
+    if is_comparison(op)
+        && matches!(unnest(left), Expr::Tuple(_))
+        && let Expr::Subquery(query) = unnest(right)
+    {
+        let translated_left = left.translate_with_warnings(schema, options, emit)?;
+        let rows = Box::new(query.translate_with_warnings(schema, options, emit)?);
+        let translated_right = Expr::Subquery(widened_rows(left, query, rows, schema, options)?);
+        return Ok(Expr::BinaryOp {
+            left: Box::new(translated_left),
+            op: op.clone(),
+            right: Box::new(translated_right),
+        });
+    }
+
     // A date or a timestamp compared with another kind takes the other's
     // text: a date the midnight of a timestamp, either the instant its wall
     // clock names in the request's zone beside a timestamptz.
@@ -4525,7 +4794,7 @@ fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                             translated
                         };
                         let Some(zoned) = zoned else { return Ok(local) };
-                        if zoned.instant_reads_twice() && !is_replayable(side, options) {
+                        if !is_replayable(side, options) {
                             return Err(reject_duplicated_operand(&operation, side));
                         }
                         Ok(zoned.instant(local))
@@ -4672,8 +4941,10 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
             }
             return self.translate_with_warnings(schema, &normalized, emit);
         }
-        let translated = self.translate_unfinished(schema, options, emit)?;
-        crate::impls::jsonb::finish(self, translated, schema, options)
+        let typed = crate::impls::scope_context::typed_beside_operands(self, schema, options);
+        let expression = typed.as_ref().unwrap_or(self);
+        let translated = expression.translate_unfinished(schema, options, emit)?;
+        crate::impls::jsonb::finish(expression, translated, schema, options)
     }
 }
 
@@ -4772,9 +5043,7 @@ impl TranslateUnfinished for Expr {
                                 .map(|item| {
                                     let v = scale_or_translate(item, scale, schema, options, emit)?;
                                     if scale.is_none() {
-                                        convert_beside_column_expr(
-                                            operand, v, item, schema, options,
-                                        )
+                                        convert_beside_column_expr(operand, v, schema, options)
                                     } else {
                                         Ok(v)
                                     }
@@ -4816,8 +5085,8 @@ impl TranslateUnfinished for Expr {
                     let high_v = scale_or_translate(high, scale, schema, options, emit)?;
                     let (low_v, high_v) = if scale.is_none() {
                         (
-                            convert_beside_column_expr(operand, low_v, low, schema, options)?,
-                            convert_beside_column_expr(operand, high_v, high, schema, options)?,
+                            convert_beside_column_expr(operand, low_v, schema, options)?,
+                            convert_beside_column_expr(operand, high_v, schema, options)?,
                         )
                     } else {
                         (low_v, high_v)
@@ -5027,6 +5296,16 @@ impl TranslateUnfinished for Expr {
                     if type_kind == TypeKind::Boolean {
                         return translate_boolean_cast(expr, schema, options, emit);
                     }
+                    // PostgreSQL's catalog writes a null and a quoted number
+                    // this way.
+                    if crate::impls::scope_context::is_null_literal(self) {
+                        return Ok(Expr::Value(Value::Null.with_empty_span()));
+                    }
+                    if numeric_literal_value(self)
+                        .is_some_and(|number| !number.is_nan() && !number.is_infinite())
+                    {
+                        return Ok(crate::impls::scope_context::typed_operand(expr, data_type));
+                    }
                     if let Some(scaled) = scaled_numeric(
                         crate::impls::type_kind::written_type(data_type, schema).as_ref(),
                         schema,
@@ -5203,6 +5482,12 @@ impl TranslateUnfinished for Expr {
                             op: BinaryOperator::Divide,
                             right: Box::new(number_literal(&10_i128.pow(scale).to_string())),
                         })));
+                    }
+                    if matches!(translated_type, sqlparser::ast::DataType::Text)
+                        && let Some(text) =
+                            crate::impls::float_text::float_as_text(expr, schema, options, emit)?
+                    {
+                        return Ok(text);
                     }
                     // A boolean rendered as text reads `true` or `false` in
                     // PostgreSQL, and the translated integer would give `1`.
@@ -5526,16 +5811,20 @@ impl TranslateUnfinished for Expr {
                 )? {
                     return Ok(membership);
                 }
-                match helper_membership(subquery, schema, options, emit)? {
-                    Some(set) => {
-                        Expr::In {
-                            expr: Box::new(operand.translate_with_warnings(schema, options, emit)?),
-                            target: InTarget::Subquery(Box::new(set)),
-                            negated: *negated,
-                            global: *global,
-                        }
-                    }
-                    None => translate_expr_recursive::<Forward, DB>(self, schema, options, emit)?,
+                let rows = match helper_membership(subquery, schema, options, emit)? {
+                    Some(set) => set,
+                    None => subquery.translate_with_warnings(schema, options, emit)?,
+                };
+                let rows = widened_rows(operand, subquery, Box::new(rows), schema, options)?;
+                let typed = crate::impls::scope_context::typed_beside_rows(
+                    operand, subquery, schema, options,
+                );
+                let operand = typed.as_ref().unwrap_or(operand);
+                Expr::In {
+                    expr: Box::new(operand.translate_with_warnings(schema, options, emit)?),
+                    target: InTarget::Subquery(rows),
+                    negated: *negated,
+                    global: *global,
                 }
             }
             Expr::In { target: InTarget::Table { .. }, .. } => {

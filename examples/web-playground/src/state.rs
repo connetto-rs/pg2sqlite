@@ -89,9 +89,10 @@ pub struct WebOptions {
     /// The server's `TimeZone`, which a `timestamptz` read and a temporal
     /// default answer from.
     pub time_zone: String,
-    /// The role whose grants decide what reaches the replica. Empty
-    /// translates without one.
-    pub acting_role: String,
+    /// The SQLite function answering the role the replica acts as, whose
+    /// grants decide what it reads and writes. Empty translates without
+    /// grants.
+    pub role_function: String,
     /// Whether the replica registers the `jsonb`, case folding and regex
     /// functions, which the translation then calls.
     pub replica_functions: bool,
@@ -107,7 +108,7 @@ impl Default for WebOptions {
             rls_audit_table_name: String::new(),
             session_variables: Vec::new(),
             time_zone: request::DEFAULT_TIME_ZONE.to_string(),
-            acting_role: String::new(),
+            role_function: String::new(),
             replica_functions: true,
         }
     }
@@ -131,10 +132,16 @@ impl WebOptions {
                     ..Self::default()
                 }
             }
-            Preset::ActingRole => {
-                Self { acting_role: request::PLAYGROUND_ROLE.to_string(), ..Self::default() }
+            Preset::RoleFunction => {
+                Self { role_function: "acting_role".to_string(), ..Self::default() }
             }
         }
+    }
+
+    /// The function answering the acting role, `None` when the setting is
+    /// empty.
+    pub fn role_function(&self) -> Option<&str> {
+        Some(self.role_function.trim()).filter(|name| !name.is_empty())
     }
 
     pub fn to_options(&self) -> Pg2SqliteOptions {
@@ -181,9 +188,8 @@ impl WebOptions {
         // needing it is refused and the options panel names the zone.
         let (deployment, _) = request::deployment(&self.time_zone, settings);
         opts = opts.with_deployment(deployment);
-        let acting_role = self.acting_role.trim();
-        if !acting_role.is_empty() {
-            opts = opts.with_acting_role(acting_role);
+        if let Some(function) = self.role_function() {
+            opts = opts.with_runtime_role_function(function);
         }
         for (setting, function) in functions {
             opts = opts.with_session_variable(SessionVariableMapping::new(setting, function));

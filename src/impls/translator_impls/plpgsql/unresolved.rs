@@ -50,7 +50,7 @@ use crate::{
         derived_writes::{Body, parsed_body},
         object_name::{last_ident, resolve_translation_table},
         query_builder::single_expr_query,
-        session_variable::acting_role,
+        session_variable::first_served,
         translator_impls::{
             create_trigger::body_schema,
             definer::definer_owner,
@@ -219,7 +219,7 @@ fn denying<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Block, Error> {
-    if acting_role(schema, options)?.is_none() {
+    if first_served(schema, options)?.is_none() {
         return Ok(block);
     }
     let Ok(sites) = block.sites(signature, |_| true) else { return Ok(block) };
@@ -477,6 +477,8 @@ impl BodyNames {
 struct Names {
     relations: BTreeSet<String>,
     written: BTreeSet<String>,
+    /// Those of `written` it inserts or merges into.
+    inserted: BTreeSet<String>,
     calls: Vec<sqlparser::ast::Function>,
 }
 
@@ -492,9 +494,15 @@ impl Visitor for Names {
         match statement {
             Statement::Merge(Merge { table: TableFactor::Table { name, .. }, .. }) => {
                 self.written.insert(folded(name));
+                self.inserted.insert(folded(name));
             }
             Statement::Truncate(truncate) => {
                 self.written.extend(truncate.table_names.iter().map(|target| folded(&target.name)));
+            }
+            Statement::Insert(_) => {
+                let target = primary_write_target(statement).map(folded);
+                self.inserted.extend(target.clone());
+                self.written.extend(target);
             }
             _ => self.written.extend(primary_write_target(statement).map(folded)),
         }
@@ -562,6 +570,26 @@ impl ReadBodies {
         let names = Rc::new(BodyNames::of(function, schema, &trigger));
         read.push((reading, Rc::clone(&names)));
         names
+    }
+}
+
+/// Whether the body of `function` in `schema` inserts into `table`, folded. One
+/// whose names are not all known before it runs answers `false`, since
+/// translation refuses it and the replica never runs it. `bodies` holds what
+/// each body read before names.
+pub(crate) fn inserts_into<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    table: &str,
+    schema: &DB,
+    bodies: &mut ReadBodies,
+) -> bool {
+    if in_pg_catalog(function) {
+        return false;
+    }
+    let name = crate::impls::object_name::target_object_name(&function.target_name());
+    match bodies.of_function(function, &name, schema).as_ref() {
+        BodyNames::Known(names) => names.inserted.contains(table),
+        BodyNames::Unknown => false,
     }
 }
 

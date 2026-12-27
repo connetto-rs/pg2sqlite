@@ -17,18 +17,18 @@ use sql_traits::{
 use sql_values::postgres::{CastValue, PgNumeric, PgValue, number_constant};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, CastKind, ColumnOption, Cte, CteAsMaterialized,
-    DataType, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, FromTable, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
-    GroupByExpr, HavingBound, Ident, InTarget, Join, JoinConstraint, JoinOperator, LimitClause,
-    ListAggOnOverflow, Measure, NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart,
-    OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource, Query, Select, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, Setting, Statement, SymbolDefinition, TableAlias,
-    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample, TableSampleBucket,
-    TableSampleKind, TableSampleQuantity, TableVersion, TableWithJoins, UnaryOperator,
-    UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor, WildcardAdditionalOptions,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, With, WithFill,
-    XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause, XmlTableColumn,
-    XmlTableColumnOption, helpers::attached_token::AttachedToken,
+    DataType, ExactNumberInfo, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, FromTable,
+    Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList,
+    FunctionArguments, GroupByExpr, HavingBound, Ident, InTarget, Join, JoinConstraint,
+    JoinOperator, LimitClause, ListAggOnOverflow, Measure, NamedWindowDefinition, NamedWindowExpr,
+    ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource,
+    Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Setting, Statement,
+    SymbolDefinition, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample,
+    TableSampleBucket, TableSampleKind, TableSampleQuantity, TableVersion, TableWithJoins,
+    UnaryOperator, UpdateTableFromKind, Value, ValueWithSpan, Values, Visitor,
+    WildcardAdditionalOptions, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec,
+    WindowType, With, WithFill, XmlNamespaceDefinition, XmlPassingArgument, XmlPassingClause,
+    XmlTableColumn, XmlTableColumnOption, helpers::attached_token::AttachedToken,
 };
 use sqlparser_expr_eval::syntax::unnest;
 
@@ -920,12 +920,13 @@ pub(crate) fn query_outputs<T, DB: sql_traits::traits::DatabaseLike>(
     Ok(Some(read))
 }
 
-/// Reads the first output column of `query`, the value a scalar subquery
-/// answers, or [`None`] when the statement records no scope for it or that
+/// Reads the output column of `query` at `position`, or [`None`] when the
+/// statement records no scope for it, a `*` hides which output that is, or the
 /// output has no inspectable definition. `combine` settles the arms of a set
 /// operation and the rows of a `VALUES` list, as [`combined_in_scope`] does.
-pub(crate) fn first_query_output<T, DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn query_output<T, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
+    position: usize,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     read_column: impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
@@ -937,9 +938,12 @@ pub(crate) fn first_query_output<T, DB: sql_traits::traits::DatabaseLike>(
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, Error> {
     with_output_scope(query, schema, options, |scope| {
-        let Some(QueryOutput::Column { definition, .. }) =
-            scope.and_then(|scope| scope.outputs().next())
-        else {
+        let output = scope
+            .iter()
+            .flat_map(ColumnQueryScope::outputs)
+            .take_while(|output| matches!(output, QueryOutput::Column { .. }))
+            .nth(position);
+        let Some(QueryOutput::Column { definition, .. }) = output else {
             return Ok(None);
         };
         let value = evaluate_definition(
@@ -1397,12 +1401,23 @@ pub(crate) fn numeric_scale<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<u32>, crate::errors::Error> {
-    let evaluation = crate::impls::scope_context::expression_evaluation(expr, schema, options)?;
-    Ok(match evaluation.numeric_scale_range().high {
-        core::ops::Bound::Included(scale) => Some(scale),
-        core::ops::Bound::Excluded(scale) => scale.checked_sub(1),
-        core::ops::Bound::Unbounded => None,
-    })
+    let read = |expr: &Expr| -> Result<Option<u32>, crate::errors::Error> {
+        let evaluation = crate::impls::scope_context::expression_evaluation(expr, schema, options)?;
+        Ok(match evaluation.numeric_scale_range().high {
+            core::ops::Bound::Included(scale) => Some(scale),
+            core::ops::Bound::Excluded(scale) => scale.checked_sub(1),
+            core::ops::Bound::Unbounded => None,
+        })
+    };
+    let scale = read(expr)?;
+    if scale.is_some() {
+        return Ok(scale);
+    }
+    // A quoted number leaves the construct holding it without a scale.
+    match crate::impls::scope_context::typed_in_arithmetic(expr, schema, options) {
+        Some(typed) => read(&typed),
+        None => Ok(None),
+    }
 }
 
 /// The minor-unit storage scale, leaving plain decimal expressions unscaled.
@@ -1451,7 +1466,7 @@ pub(crate) fn scale_of<DB: sql_traits::traits::DatabaseLike>(
             };
             declared.ok().flatten().unwrap_or(false)
         }
-        _ => true,
+        _ => numeric_literal_value(expr).is_none(),
     };
     stored.then_some(scale)
 }
@@ -1594,9 +1609,13 @@ pub(crate) fn rescale_minor_units(value: Expr, from: u32, to: u32) -> Expr {
     }))
 }
 
-/// Reads a numeric token or quoted numeric input.
+/// Reads a numeric token or quoted numeric input, written as a `numeric` of no
+/// declared scale or on its own.
 pub(crate) fn numeric_literal_value(expr: &Expr) -> Option<PgNumeric> {
     let (negated, value) = match unnest(expr) {
+        Expr::Cast { data_type: DataType::Numeric(ExactNumberInfo::None), expr, .. } => {
+            return numeric_literal_value(expr);
+        }
         Expr::Value(value) => (false, &value.value),
         Expr::UnaryOp { op: op @ (UnaryOperator::Minus | UnaryOperator::Plus), expr } => {
             match unnest(expr) {
@@ -2454,10 +2473,8 @@ pub(crate) fn normalize_temporal_literal_expr<DB: sql_traits::traits::DatabaseLi
     site: Option<ZoneSite<'_, '_, DB>>,
 ) -> Result<Expr, Error> {
     use crate::impls::{
-        expr_helpers::concat,
-        function_helpers::single_quoted_literal,
         temporal_literals::{TemporalLiteralKind, normalize_temporal_literal},
-        zone_clock::{offset_now, zoned_wall_clock},
+        zone_clock::{OffsetForm, zoned_wall_clock},
     };
     let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), span }) = &expr else {
         return Ok(expr);
@@ -2481,11 +2498,7 @@ pub(crate) fn normalize_temporal_literal_expr<DB: sql_traits::traits::DatabaseLi
         return Ok(literal(normalized));
     };
     let zoned = zoned_wall_clock(&operation, "read the UTC offset of", site.schema, site.options)?;
-    let offset = offset_now(zoned);
-    Ok(match single_quoted_literal(&offset) {
-        Some(offset) => literal(format!("{normalized}{offset}")),
-        None => concat(literal(normalized), offset),
-    })
+    Ok(literal(format!("{normalized}{}", zoned.offset(OffsetForm::Stored))))
 }
 
 /// `text`, already in the form a column of `kind` holds, rounded to the
@@ -2530,7 +2543,7 @@ pub(crate) fn convert_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     mut expr: Expr,
     source: Option<crate::impls::timezone::TimestampAwareness>,
-    zone: Option<crate::impls::zone_clock::ZonedWallClock<'_>>,
+    zone: Option<crate::impls::zone_clock::ZonedWallClock>,
     written: Option<&Expr>,
     operation: Option<&str>,
     site: Option<ZoneSite<'_, '_, DB>>,
@@ -2586,9 +2599,8 @@ pub(crate) fn convert_temporal_value<DB: sql_traits::traits::DatabaseLike>(
         let source_expr = expr.clone();
         let value = guarded(expr, &source_expr, &|expr| {
             Ok(match zone {
-                Some(zoned @ ZonedWallClock::Zone(_)) => {
-                    if zoned.instant_reads_twice()
-                        && let (Some(written), Some(options)) = (written, options)
+                Some(zoned @ ZonedWallClock::Offset(_)) => {
+                    if let (Some(written), Some(options)) = (written, options)
                         && !is_replayable(written, options)
                     {
                         return Err(reject_duplicated_operand(
@@ -2626,9 +2638,9 @@ pub(crate) fn convert_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     }
     let source_expr = instant.clone();
     guarded(instant, &source_expr, &|instant| {
-        if let Some(ZonedWallClock::Zone(clock)) = zone {
+        if let Some(ZonedWallClock::Offset(offset)) = zone {
             return zoned_temporal_value(
-                kind, instant, is_text, clock, written, operation, options,
+                kind, instant, is_text, offset, written, operation, options,
             );
         }
         Ok(utc_temporal_value(kind, instant, is_text))
@@ -2728,9 +2740,10 @@ fn utc_temporal_value(
     }
 }
 
-/// [`convert_temporal_value`] of an instant, read from the wall clock of the
-/// request's zone `clock`. `is_text` says whether `instant` is the replica's
-/// own text, which the slicing builders read, or any SQLite time value.
+/// [`convert_temporal_value`] of an instant, read from the wall clock
+/// `offset` seconds east of UTC. `is_text` says whether `instant` is the
+/// replica's own text, which the slicing builders read, or any SQLite time
+/// value.
 ///
 /// # Errors
 ///
@@ -2739,18 +2752,20 @@ fn zoned_temporal_value<DB: sql_traits::traits::DatabaseLike>(
     kind: crate::impls::temporal_literals::TemporalLiteralKind,
     instant: Expr,
     is_text: bool,
-    clock: crate::impls::zone_clock::ZoneClock<'_>,
+    offset: i32,
     written: Option<&Expr>,
     operation: Option<&str>,
     options: Option<&crate::options::TranslationContext<'_, DB>>,
 ) -> Result<Expr, Error> {
     use crate::impls::{
-        datetime_helpers::{round_instant, round_time_of_instant, time_of_day},
+        datetime_helpers::{
+            local_timestamp_text, round_instant, round_time_of_instant, time_of_day,
+        },
         expr_helpers::concat,
         function_helpers::{simple_function_expr, string_literal},
         replay::{is_replayable, reject_duplicated_operand},
         temporal_literals::TemporalLiteralKind,
-        zone_clock::{OffsetForm, ZoneClock, ZonedWallClock, offset_text},
+        zone_clock::{OffsetForm, offset_text, shift_modifier},
     };
     // A form naming the operand more than once refuses one it cannot replay.
     // The replica's own text was checked before it got here.
@@ -2763,56 +2778,45 @@ fn zoned_temporal_value<DB: sql_traits::traits::DatabaseLike>(
         }
         Ok(())
     };
-    // A zone's function parses `now` only once SQLite computes it.
+    // The wall clock is sliced from a text, which `now` is only once SQLite
+    // computes it.
     let base = if is_text {
         instant.clone()
     } else {
         simple_function_expr("datetime", vec![instant.clone()], None)
     };
-    let local = clock.local(base.clone());
-    let precision = kind.rounding_precision();
-    Ok(match (kind, precision, clock) {
-        (TemporalLiteralKind::Date, _, ZoneClock::Offset(offset)) if !is_text => {
-            shifted("date", vec![instant], offset)
-        }
-        (TemporalLiteralKind::Date, _, _) => simple_function_expr("date", vec![local], None),
-        (TemporalLiteralKind::Timestamp { .. }, _, _) if is_text => round_column_text(kind, local),
-        (TemporalLiteralKind::Timestamp { .. }, Some(precision), _) => {
+    let local = local_timestamp_text(base, shift_modifier(offset).as_deref());
+    Ok(match (kind, kind.rounding_precision()) {
+        (TemporalLiteralKind::Date, _) if !is_text => shifted("date", vec![instant], offset),
+        (TemporalLiteralKind::Date, _) => simple_function_expr("date", vec![local], None),
+        (TemporalLiteralKind::Timestamp { .. }, _) if is_text => round_column_text(kind, local),
+        (TemporalLiteralKind::Timestamp { .. }, Some(precision)) => {
             replay_guard()?;
             round_instant(&local, precision)
         }
-        (TemporalLiteralKind::Timestamp { .. }, None, _) => {
-            if clock.reads_twice() {
-                replay_guard()?;
-            }
+        (TemporalLiteralKind::Timestamp { .. }, None) => {
+            replay_guard()?;
             local
         }
-        (TemporalLiteralKind::Time { zoned: false, .. }, None, ZoneClock::Offset(offset))
-            if !is_text =>
-        {
+        (TemporalLiteralKind::Time { zoned: false, .. }, None) if !is_text => {
             shifted("time", vec![instant], offset)
         }
-        (TemporalLiteralKind::Time { zoned: true, .. }, None, ZoneClock::Offset(offset))
-            if !is_text =>
-        {
+        (TemporalLiteralKind::Time { zoned: true, .. }, None) if !is_text => {
             concat(
                 shifted("strftime", vec![string_literal("%H:%M:%S"), instant], offset),
                 string_literal(&offset_text(offset, OffsetForm::Stored)),
             )
         }
-        (TemporalLiteralKind::Time { zoned, .. }, precision, _) => {
+        (TemporalLiteralKind::Time { zoned, .. }, precision) => {
             let time = match precision {
                 Some(precision) if !is_text => {
                     replay_guard()?;
                     round_time_of_instant(&local, precision, false)
                 }
-                _ => time_of_day(local.clone()),
+                _ => time_of_day(local),
             };
             let time = if zoned {
-                if matches!(clock, ZoneClock::Registered(_)) {
-                    replay_guard()?;
-                }
-                concat(time, ZonedWallClock::Zone(clock).offset(local, base, OffsetForm::Stored))
+                concat(time, string_literal(&offset_text(offset, OffsetForm::Stored)))
             } else {
                 time
             };
@@ -3287,7 +3291,10 @@ pub(crate) fn translate_on_conflict_do_update<
     let selection = do_update
         .selection
         .as_ref()
-        .map(|expr| D::translate_expr(expr, schema, options, emit))
+        .map(|expr| {
+            D::translate_expr(expr, schema, options, emit)
+                .map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
     Ok(sqlparser::ast::DoUpdate { assignments, selection })
 }
@@ -3686,7 +3693,9 @@ pub(crate) fn translate_delete_core<
     let selection = delete
         .selection
         .as_ref()
-        .map(|e| D::translate_expr(e, schema, options, emit))
+        .map(|e| {
+            D::translate_expr(e, schema, options, emit).map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
     let from = map_from_table(&delete.from, |table| {
         translate_table_with_joins::<D, DB>(table, schema, options, emit)
@@ -4940,7 +4949,10 @@ pub(crate) fn translate_update<
     let selection = update
         .selection
         .as_ref()
-        .map(|expr| D::translate_expr(expr, schema, options, emit))
+        .map(|expr| {
+            D::translate_expr(expr, schema, options, emit)
+                .map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
 
     let from = update
@@ -5214,7 +5226,10 @@ fn translate_select_with_from<D: TranslationDirection<DB>, DB: sql_traits::trait
     let selection = select
         .selection
         .as_ref()
-        .map(|expr| D::translate_expr(expr, schema, options, emit))
+        .map(|expr| {
+            D::translate_expr(expr, schema, options, emit)
+                .map(crate::impls::expr_helpers::filtering)
+        })
         .transpose()?;
     let having = select
         .having
@@ -6031,7 +6046,9 @@ pub(crate) fn translate_join_constraint<
 ) -> Result<JoinConstraint, Error> {
     Ok(match constraint {
         JoinConstraint::On(expr) => {
-            JoinConstraint::On(D::translate_expr(expr, schema, options, emit)?)
+            JoinConstraint::On(crate::impls::expr_helpers::filtering(D::translate_expr(
+                expr, schema, options, emit,
+            )?))
         }
         JoinConstraint::Using(idents) => JoinConstraint::Using(idents.clone()),
         JoinConstraint::Natural => JoinConstraint::Natural,

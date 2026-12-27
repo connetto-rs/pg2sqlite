@@ -8,16 +8,22 @@ use sql_traits::{
     errors::LookupError,
     prelude::SqlparserDialect,
     structs::{IdentifierCase, TargetName, View, WrittenRelation},
-    traits::{DatabaseLike, Relation, TableLike, ViewLike},
-    utils::walk::walk_mut,
+    traits::{DatabaseLike, Relation, RoleLike, TableLike, ViewLike},
+    utils::walk::{Walk, WalkMut, walk_mut},
 };
 use sqlparser::ast::{
-    CreateTableOptions, CreateView, Cte, Expr, Ident, ObjectName, ObjectNamePart, Query,
-    SelectItem, SetExpr, SqlOption, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
-    Value, VisitorMut, WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
+    CreateTableOptions, CreateView, Cte, Expr, FromTable, Ident, ObjectName, ObjectNamePart, Query,
+    SelectItem, SetExpr, SqlOption, Statement, TableAlias, TableAliasColumnDef, TableFactor,
+    TableWithJoins, Value, VisitorMut, WildcardAdditionalOptions, With,
+    helpers::attached_token::AttachedToken,
 };
 
-use super::{cte::unused_cte_name, view_table::ViewForm, view_writes::output_names};
+use super::{
+    cte::unused_cte_name,
+    definer::ActionOwner,
+    view_table::{self, ViewShape},
+    view_writes::{output_names, resolve_view, unreadable_columns},
+};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -29,9 +35,12 @@ use crate::{
             sqlite_unqualified_object_name,
         },
         privileges::has_backing_table,
-        query_builder::{make_query, make_simple_select, plain_table_with_joins},
+        query_builder::{
+            make_query, make_simple_select, plain_table_factor, plain_table_with_joins,
+        },
         relation_scope::RelationScopes,
         scoped_relations::relation_occurrences,
+        session_variable::served_roles,
     },
     traits::translator::TranslatorWithContext,
 };
@@ -51,6 +60,10 @@ impl TranslatorWithContext for CreateView {
 
         if self.or_alter {
             return Err(Error::forward_refusal("CREATE OR ALTER VIEW is not supported in SQLite"));
+        }
+
+        if let Some(name) = crate::impls::object_name::last_ident(&self.name) {
+            crate::impls::privileges::statement_refusals::refuse_search_name(name)?;
         }
 
         if self.secure {
@@ -81,7 +94,10 @@ impl TranslatorWithContext for CreateView {
 
         let source = Source::declared(self, options.written_schema().unwrap_or(schema), schema)?;
         let temporary = source.temporary;
-        let query = body(&source, schema, options, false, emit)?.query;
+        let owner = source.unread_owner(schema, options)?;
+        let running_as = owner.map(|owner| options.with_running_as(owner));
+        let query =
+            body(&source, schema, running_as.as_ref().unwrap_or(options), false, emit)?.query;
         let name = if temporary {
             sqlite_unqualified_object_name(&self.name)
         } else {
@@ -148,6 +164,47 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
             security_barrier,
         })
     }
+
+    /// The definition of `view`, called `name`, as the schema stores it, read
+    /// from the temporary schema when `temporary`.
+    fn stored(view: &'a DB::View, name: &'a dyn core::fmt::Display, temporary: bool) -> Self {
+        Self {
+            name,
+            query: view.definition(),
+            stored: Some(view),
+            temporary,
+            security_invoker: view.is_security_invoker(),
+            security_barrier: view.is_security_barrier(),
+        }
+    }
+
+    /// The owner of a view no acting role may read or write, the role
+    /// PostgreSQL then evaluates it as whenever a body reads it. `None` for a
+    /// view an acting role reaches itself, and for one reading as its caller.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a lookup failure.
+    fn unread_owner(
+        &self,
+        schema: &'a DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) -> Result<Option<ActionOwner<'a, DB>>, Error> {
+        let Some(view) = self.stored.filter(|_| !self.security_invoker && !self.temporary) else {
+            return Ok(None);
+        };
+        let roles = served_roles(schema, options)?;
+        if roles.is_empty() {
+            return Ok(None);
+        }
+        for role in roles {
+            if view_table::reaches(&view.privileges(role, schema)?) {
+                return Ok(None);
+            }
+        }
+        let owner = view.owner(schema)?.and_then(|name| schema.role(name));
+        Ok(Some(owner.map_or(ActionOwner::Undeclared, ActionOwner::Declared)))
+    }
 }
 
 /// A view's body as SQLite reads it.
@@ -210,6 +267,22 @@ pub(super) fn checked_body<DB: sql_traits::traits::DatabaseLike>(
     Ok(body.unfiltered.then_some(body.query))
 }
 
+/// [`checked_body`] of `view` as the schema stores it.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+pub(super) fn stored_checked_body<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Query>, Error> {
+    let name = view.view_name();
+    let source = Source::stored(view, &name, view.is_temporary());
+    let body = body(&source, schema, options, true, &mut |_| {})?;
+    Ok(body.unfiltered.then_some(body.query))
+}
+
 /// [`checked_body`] for `view`, a view another view writes through, as a
 /// relation that view's body reads in its place under the names of its
 /// outputs. `None` where the view itself serves, or where the replica holds
@@ -223,21 +296,171 @@ fn checked_rows<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
-    if view.is_security_invoker() || ViewForm::of(view, schema, options)? != ViewForm::View {
+    if view.is_security_invoker() {
         return Ok(None);
     }
-    let name = view.view_name();
-    let source = Source {
-        name: &name,
-        query: view.definition(),
-        stored: Some(view),
-        temporary: view.is_temporary(),
-        security_invoker: false,
-        security_barrier: view.is_security_barrier(),
-    };
-    let body = body(&source, schema, options, true, &mut |_| {})?;
-    if !body.unfiltered {
+    view_rows(view, view.is_temporary(), schema, options, true)
+}
+
+/// The rows of `view` as a relation a body running with its owner's rights
+/// reads in place of the view, when an acting role the replica serves may not
+/// `SELECT` some column of it, or when the view answers the role the body runs
+/// as differently. SQLite tells its authorizer the name of a view a body reads
+/// and not whose rights the body runs with, so the refusal of the role would
+/// refuse that body too, and the replica's view answers the acting role.
+/// `None` where the view itself serves, or where the replica holds it in
+/// another form.
+///
+/// `temporary` says whether the body lives in the temporary schema.
+///
+/// # Errors
+///
+/// Fails as translating the view does, and refuses a view held as a table
+/// alone for the acting roles a runtime role function answers.
+fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    temporary: bool,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Box<Query>>, Error> {
+    if view.is_temporary() {
         return Ok(None);
+    }
+    let declaring = options.declaring();
+    let running_as = options.running_as().map(|owner| declaring.with_running_as(owner));
+    let reading = running_as.as_ref().unwrap_or(&declaring);
+    for role in served_roles(schema, options)? {
+        if !unreadable_columns(view, role, schema)?.is_empty() {
+            if let ViewShape::Table(_) = ViewShape::of(view, schema, &declaring)? {
+                return Err(Error::forward_refusal(format!(
+                    "a body running with its owner's rights reads view {name}, which the replica \
+                     holds as a table of the rows the server delivers, and the acting role '{}' \
+                     may not SELECT every column of it. SQLite would refuse that role the body \
+                     too. Grant SELECT on {name} to every acting role, or have the body read \
+                     what {name} reads.",
+                    role.name(),
+                    name = view.stored_view_name()
+                )));
+            }
+            let rows = view_rows(view, temporary, schema, reading, false)?;
+            return Ok(rows.map(Box::new));
+        }
+    }
+    if running_as.is_none() {
+        return Ok(None);
+    }
+    let rows = view_rows(view, temporary, schema, reading, false)?;
+    let shown = view_rows(view, temporary, schema, &declaring, false)?;
+    Ok(if rows == shown { None } else { rows.map(Box::new) })
+}
+
+/// Points each read `statement`, translated to run with its owner's rights,
+/// makes of a view an acting role may not read at the rows of that view. The
+/// relation an `UPDATE` or a `DELETE` writes keeps its name.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+pub(super) fn read_refused_views_in_statement<DB: sql_traits::traits::DatabaseLike>(
+    statement: &mut Statement,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), Error> {
+    let nameless = || plain_table_factor(ObjectName(Vec::new()));
+    let target = written_target(statement).map(|target| core::mem::replace(target, nameless()));
+    let read = read_refused_views(statement, schema, options);
+    if let Some(target) = target
+        && let Some(place) = written_target(statement)
+    {
+        *place = target;
+    }
+    read
+}
+
+/// The relation `statement` updates or deletes from.
+fn written_target(statement: &mut Statement) -> Option<&mut TableFactor> {
+    let table = match statement {
+        Statement::Update(update) => &mut update.table,
+        Statement::Delete(delete) => {
+            match &mut delete.from {
+                FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
+                    tables.first_mut()?
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(&mut table.relation)
+}
+
+/// [`read_refused_views_in_statement`] for `node`, which writes no relation.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+pub(super) fn read_refused_views<N: Walk + WalkMut, DB: sql_traits::traits::DatabaseLike>(
+    node: &mut N,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), Error> {
+    let mut owned_rows = BTreeMap::new();
+    for name in relation_occurrences(&*node) {
+        if !name.0.is_empty()
+            && !owned_rows.contains_key(&name)
+            && let Some(view) = resolve_view(&name, schema)?
+            && let Some(rows) = refused_view_rows(view, false, schema, options)?
+        {
+            owned_rows.insert(name, rows);
+        }
+    }
+    if !owned_rows.is_empty() {
+        read_rows(node, owned_rows);
+    }
+    Ok(())
+}
+
+/// Points each read `node` makes of a relation `rows` names at its rows there.
+pub(super) fn read_rows<N: WalkMut>(node: &mut N, rows: BTreeMap<ObjectName, Box<Query>>) {
+    let _: ControlFlow<()> = walk_mut(
+        node,
+        &mut BoundReads {
+            replacements: BTreeMap::new(),
+            owned_rows: rows,
+            scopes: RelationScopes::default(),
+        },
+    );
+}
+
+/// The rows of `view` as a relation named by its outputs, read in a body
+/// living in the temporary schema when `temporary`. Where `checked` says so,
+/// they are [`checked_body`]'s, `None` where that is the view's own. `None`
+/// too where the replica holds the view in another form.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+pub(super) fn view_rows<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    temporary: bool,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    checked: bool,
+) -> Result<Option<Query>, Error> {
+    let split = match ViewShape::of(view, schema, options)? {
+        ViewShape::View => None,
+        ViewShape::Split(roles) => Some(roles),
+        ViewShape::Table(_) | ViewShape::Off => return Ok(None),
+    };
+    let name = view.view_name();
+    let source = Source::stored(view, &name, temporary);
+    let computing = split.as_ref().map(|roles| roles.computing(options));
+    let mut body =
+        body(&source, schema, computing.as_ref().unwrap_or(options), checked, &mut |_| {})?;
+    if checked && !body.unfiltered {
+        return Ok(None);
+    }
+    if let Some(roles) = split {
+        body.query = roles.rows(view, body.query, schema, options)?;
     }
     let Some(columns) = output_names(view, schema)?.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
@@ -381,19 +604,28 @@ fn retarget_reads<DB: sql_traits::traits::DatabaseLike>(
                 }
             }
         }
+        if !source.security_invoker
+            && let Some(view) = resolve_view(&qualified, schema)?
+            && let Some(rows) = refused_view_rows(view, source.temporary, schema, options)?
+        {
+            owned_rows.insert(translated, rows);
+            continue;
+        }
         if translated != replacement {
             replacements.insert(translated, replacement);
         }
     }
     let mut unfiltered = false;
-    if let Some(TableFactor::Table { name, alias, args: None, .. }) = written_factor(query)
-        && let Some(backing) = backings.remove(name)
+    if checked
+        && let Some(TableFactor::Table { name, alias, args: None, .. }) = written_factor(query)
     {
         if alias.is_none() {
             *alias = own_alias(name);
         }
-        *name = backing;
-        unfiltered = true;
+        if let Some(backing) = backings.remove(name) {
+            *name = backing;
+            unfiltered = true;
+        }
     }
     if !replacements.is_empty() || !owned_rows.is_empty() {
         let _: ControlFlow<()> = walk_mut(
@@ -408,9 +640,9 @@ fn retarget_reads<DB: sql_traits::traits::DatabaseLike>(
         && let WrittenRelation::View { view: inner, .. } = base.relation
         && let Some(rows) = checked_rows(inner, schema, options)?
         && let Some(factor) = written_factor(query)
-        && let TableFactor::Table { name, alias, .. } = factor
+        && let TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } = factor
     {
-        let alias = alias.take().or_else(|| own_alias(name));
+        let alias = alias.take();
         *factor =
             TableFactor::Derived { lateral: false, subquery: Box::new(rows), alias, sample: None };
         unfiltered = true;
@@ -437,8 +669,9 @@ fn own_alias(name: &ObjectName) -> Option<TableAlias> {
 
 struct BoundReads {
     replacements: BTreeMap<ObjectName, ObjectName>,
-    /// The rows the view's owner reads of a table whose policies bind it,
-    /// each standing for the table as a derived table.
+    /// The rows the owner reads of a table whose policies bind it, or of a
+    /// view an acting role may not read, each standing for the relation as a
+    /// derived table.
     owned_rows: BTreeMap<ObjectName, Box<Query>>,
     scopes: RelationScopes,
 }

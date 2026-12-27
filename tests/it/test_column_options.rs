@@ -8,7 +8,7 @@ use diesel::{Connection, connection::SimpleConnection};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::helpers::{
-    catalogs::BothCatalogs,
+    catalogs::{BothCatalogs, translate_on_server},
     deployment::{utc_request, utc_script},
     translate as translate_helpers,
 };
@@ -28,13 +28,10 @@ fn translate_with_options(sql: &str, options: &Pg2SqliteOptions) -> String {
 
 #[test]
 fn default_uuid_generate_v4_function() {
-    let result = BothCatalogs::default()
-        .sql(
-            r#"CREATE EXTENSION "uuid-ossp"; CREATE TABLE t (id TEXT DEFAULT uuid_generate_v4());"#,
-        )
-        .unwrap()
-        .translate(&Pg2SqliteOptions::default())
-        .map(pg2sqlite::script::Script::into_vec);
+    let result = translate_on_server(
+        r#"CREATE EXTENSION "uuid-ossp"; CREATE TABLE t (id TEXT DEFAULT uuid_generate_v4());"#,
+        &Pg2SqliteOptions::default(),
+    );
     assert!(result.is_ok(), "uuid_generate_v4() default should be supported: {result:?}");
 }
 

@@ -19,10 +19,7 @@
 //! reads the keys the source declares, so it still holds for a key the
 //! emitted table no longer carries.
 
-use sql_traits::{
-    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, IndexLike, RoleLike, TableLike},
-    utils::identifier_resolution::identifiers_match,
-};
+use sql_traits::traits::{ColumnLike, DatabaseLike, ForeignKeyLike, RoleLike, TableLike};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, ObjectName, ObjectType, OnConflictAction, OnInsert,
     ReferentialAction, Statement, TableFactor, TableObject, TriggerEvent,
@@ -35,9 +32,10 @@ use crate::{
     impls::{
         derived_writes::trigger_writes,
         object_name::{
-            last_ident, last_ident_value_or_display, resolve_key_parent, resolve_translation_table,
+            index_named, last_ident_value_or_display, resolve_key_parent, resolve_translation_table,
         },
         privileges::RoleTable,
+        role_set::RoleSet,
         session_variable,
     },
     options::TranslationContext,
@@ -80,6 +78,44 @@ pub(crate) fn row_write(statement: &Statement) -> Option<(&ObjectName, Write<'_>
     }
 }
 
+/// The roles the replica makes `statement` for, a write of a trigger body,
+/// where some of the roles running the body receive no row of its table and
+/// the server alone makes the write for them. `None` where the replica makes
+/// the write for all of them.
+///
+/// # Errors
+///
+/// Refuses a write as [`OffReplica::refuse_reaching_effects`] does, and fails
+/// as [`OffReplica::of`] does.
+pub(crate) fn writing_roles<DB: sql_traits::traits::DatabaseLike>(
+    statement: &Statement,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, Error> {
+    if options.get_runtime_role_function().is_none() {
+        return Ok(None);
+    }
+    let Some((name, write)) = row_write(statement) else { return Ok(None) };
+    let Some(table) = resolve_translation_table(schema, name)? else { return Ok(None) };
+    let roles = session_variable::served_roles(schema, options)?;
+    let mut receiving = RoleSet::empty(roles.len());
+    for (position, role) in roles.iter().enumerate() {
+        if RoleTable::in_batch(table, Some(*role), schema, options)?.reads_any() {
+            receiving.insert(position);
+        }
+    }
+    let running = options.firing_roles().cloned().unwrap_or_else(|| receiving.every());
+    let missing = running.without(&receiving);
+    if missing.is_none() || receiving.is_none() {
+        return Ok(None);
+    }
+    for position in missing.held() {
+        OffReplica { table, role: roles[position] }
+            .refuse_reaching_effects(&write, schema, options)?;
+    }
+    Ok(Some(receiving))
+}
+
 /// Whether the `DROP` of `name`, an object of `object_type`, leaves with a
 /// table left off the replica, being that table or an index on it. `written`
 /// is the schema the statement was written against, which still holds a
@@ -99,18 +135,7 @@ pub(crate) fn drop_leaves_with_table<DB: sql_traits::traits::DatabaseLike>(
     let table = match object_type {
         ObjectType::Table => name,
         ObjectType::Index => {
-            let Some(written_name) = last_ident(name) else { return Ok(false) };
-            let index = written.indexes().find(|index| {
-                index.name().is_some_and(|stored| {
-                    identifiers_match(
-                        stored,
-                        index.name_is_quoted(),
-                        &written_name.value,
-                        written_name.quote_style.is_some(),
-                    )
-                })
-            });
-            let Some(index) = index else { return Ok(false) };
+            let Some(index) = index_named(name, written) else { return Ok(false) };
             index_table = crate::impls::object_name::stored_table_name(
                 sql_traits::traits::TableIndexLike::table(index, written),
             );
@@ -121,7 +146,7 @@ pub(crate) fn drop_leaves_with_table<DB: sql_traits::traits::DatabaseLike>(
     Ok(OffReplica::of(table, schema, options)?.is_some())
 }
 
-/// A table the acting role holds no privilege on, with the role.
+/// A table no role the translation serves reads, with the first of them.
 pub(crate) struct OffReplica<'s, DB: sql_traits::traits::DatabaseLike> {
     table: &'s Table<DB>,
     role: &'s Role<DB>,
@@ -141,7 +166,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        let Some(role) = session_variable::first_served(schema, options)? else { return Ok(None) };
         let Some(table) = resolve_translation_table(schema, name)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
     }
@@ -157,7 +182,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        let Some(role) = session_variable::first_served(schema, options)? else { return Ok(None) };
         let Some(table) = resolve_key_parent(schema, target)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
     }
@@ -172,18 +197,19 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> OffReplica<'s, DB> {
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let Some(role) = session_variable::acting_role(schema, options)? else { return Ok(None) };
+        let Some(role) = session_variable::first_served(schema, options)? else { return Ok(None) };
         Self::unread(table, role, schema, options)
     }
 
-    /// `table` when `role` holds no privilege on it.
+    /// `table` when no role the translation serves reads it, `role` being the
+    /// first of them.
     fn unread(
         table: &'s Table<DB>,
         role: &'s Role<DB>,
         schema: &'s DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<Self>, Error> {
-        let hidden = !RoleTable::in_batch(table, Some(role), schema, options)?.reads_any();
+        let hidden = !RoleTable::acting(table, schema, options)?.reads_any();
         Ok(hidden.then_some(Self { table, role }))
     }
 

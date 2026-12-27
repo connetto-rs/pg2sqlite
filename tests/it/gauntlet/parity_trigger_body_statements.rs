@@ -218,6 +218,47 @@ fn found_after_key_checked_writes_notes_the_same_rows() {
     run_found(FOUND_AROUND_KEY_CHECKS);
 }
 
+const FOUND_AFTER_CALLS: &str = "
+CREATE FUNCTION same_id(value INTEGER) RETURNS INTEGER LANGUAGE sql STABLE AS $$ SELECT value + 0 $$;
+CREATE FUNCTION note_reads() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    selected INTEGER;
+    shared BOOLEAN;
+    counted BOOLEAN;
+    summed BOOLEAN;
+    declared BOOLEAN;
+BEGIN
+    SELECT parents.id INTO selected FROM parents
+        WHERE parents.id = NEW.parent
+          AND (SELECT count(*) FROM children WHERE children.parent = parents.id) <> 1
+        LIMIT 1;
+    shared := FOUND;
+    PERFORM count(*) FROM parents WHERE id = NEW.parent HAVING count(*) > 0;
+    counted := FOUND;
+    PERFORM sum(id) FROM parents WHERE id = NEW.parent;
+    summed := FOUND;
+    PERFORM 1 FROM parents WHERE same_id(id) = NEW.parent;
+    declared := FOUND;
+    INSERT INTO audit (child, outcome) VALUES (
+        NEW.id,
+        CASE WHEN shared THEN 'shared' ELSE 'alone' END
+            || CASE WHEN counted THEN ' counted' ELSE ' none' END
+            || CASE WHEN summed THEN ' summed' ELSE ' none' END
+            || CASE WHEN declared THEN ' declared' ELSE ' none' END
+    );
+    RETURN NULL;
+END $$;
+CREATE TRIGGER children_note_reads AFTER INSERT ON children
+    FOR EACH ROW EXECUTE FUNCTION note_reads();
+";
+
+/// `FOUND` after reads calling an aggregate or a `STABLE` function tells
+/// whether the read returned a row, an aggregate over no rows included.
+#[test]
+fn found_after_reads_calling_functions_notes_the_same_rows() {
+    run_found(FOUND_AFTER_CALLS);
+}
+
 mod lock_schema {
     diesel::table! {
         organizations (id) {

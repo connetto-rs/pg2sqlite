@@ -62,8 +62,8 @@ pub struct Script<S = Statement> {
     /// The source-ordered initialization of the newly created database files,
     /// with a prevalidated selection per newly created file.
     ///
-    /// Under an acting role, the main file records the writes the role may
-    /// not run once the last statement changing a relation or a grant ran,
+    /// The main file records the writes and reads each acting role may not
+    /// run once the last statement changing a relation or a grant ran,
     /// and `pg2sqlite_runtime::statement_refusals::Authorizer` refuses them
     /// while SQLite prepares them, before any row.
     pub files: InitializationPlan<S>,
@@ -82,6 +82,13 @@ pub struct Script<S = Statement> {
     /// a table carrying such a trigger run inside a transaction. The script's
     /// own translated `COMMIT`s already run them.
     pub before_commit: Vec<S>,
+    /// The query answering one row while a check is queued and no row
+    /// otherwise, `None` when [`before_commit`](Self::before_commit) is empty.
+    ///
+    /// A transaction for which it answers no row may skip `before_commit`,
+    /// whose preparation compiles the body of every deferred check in the
+    /// schema.
+    pub pending_checks: Option<S>,
     /// The helpers the script's statements call as table-valued functions,
     /// connection state every connection registers before running any part.
     pub functions: Vec<HelperFunction<S>>,
@@ -149,6 +156,7 @@ impl<S> Script<S> {
                 .connection
                 .map(|statements| statements.into_iter().map(&mut f).collect()),
             before_commit: self.before_commit.into_iter().map(&mut f).collect(),
+            pending_checks: self.pending_checks.map(&mut f),
             functions: self
                 .functions
                 .into_iter()

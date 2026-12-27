@@ -1,10 +1,12 @@
 //! Shared test helpers for pg2sqlite integration tests.
 
+pub mod acting;
 pub mod case_fold_functions;
 pub mod catalogs;
 pub mod deployment;
 pub mod emitted_corpus;
 pub mod jsonb_functions;
+pub mod parity;
 pub mod postgres;
 pub mod raising;
 pub mod raw_query;
@@ -13,7 +15,6 @@ pub mod rls;
 pub mod run_translated;
 pub mod statistical_aggregates;
 pub mod translate;
-pub mod zone_functions;
 
 #[allow(dead_code, reason = "used by the sqlitegis test binary alone")]
 #[cfg(feature = "sqlitegis")]
@@ -566,23 +567,6 @@ pub fn translate_default_joined(pg: &str) -> Result<String, String> {
 
 pub fn translate_default_joined_parserdb(pg: &str) -> Result<String, String> {
     translate_default_statements_parserdb(pg).map(|stmts| stmts.join("\n"))
-}
-
-/// Translates `pg` with default options and returns the emitted statements
-/// joined with newlines, or the translation error message when translation
-/// is refused.
-#[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
-pub fn translate_default_or_err(pg: &str) -> String {
-    match BothCatalogs::default()
-        .sql(pg)
-        .unwrap()
-        .translate(&jsonb_functions::with_functions(Pg2SqliteOptions::default()))
-    {
-        Err(e) => e.to_string(),
-        Ok(script) => {
-            script.into_vec().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
-        }
-    }
 }
 
 /// Translates `{prefix}\n{pg}` with default options and returns the emitted

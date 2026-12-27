@@ -94,6 +94,8 @@ fn test_drop_trigger_translation() -> Result<(), Box<dyn std::error::Error>> {
         AFTER INSERT ON users
         FOR EACH ROW EXECUTE FUNCTION log_changes();
 
+        INSERT INTO users (name) VALUES ('Ada');
+
         DROP TRIGGER log_user_changes ON users;
     ";
 

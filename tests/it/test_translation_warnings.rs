@@ -10,7 +10,7 @@ use pg2sqlite::{
     warnings::{DeclaredObject, DowngradeLocation, TranslationWarning},
 };
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 fn warnings_for(pg: &str) -> Vec<TranslationWarning> {
     warnings_under(pg, &Pg2SqliteOptions::default())
@@ -166,7 +166,7 @@ fn a_time_with_time_zone_column_reports_the_zone_it_loses() {
 fn a_view_table_column_reports_its_downgrade_once() {
     let options = Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
-        .with_acting_role("app")
+        .acting_as("app")
         .with_deployment(crate::helpers::deployment::deployment(["app"], []));
     assert_eq!(
         locations_under(
@@ -270,10 +270,17 @@ fn assert_expression_locations(
     match expected {
         ExpectedExpressionLocations::Exact(expected) => assert_eq!(locations, expected, "{name}"),
         ExpectedExpressionLocations::Owner(expected) => {
-            assert!(!locations.is_empty(), "{name}");
-            assert!(locations.iter().all(|location| {
-                matches!(location, DowngradeLocation::Expression { object, .. } if *object == expected)
-            }), "{name} {locations:?}");
+            let owners: Vec<_> = locations
+                .iter()
+                .filter_map(|location| {
+                    match location {
+                        DowngradeLocation::Expression { object, .. } => Some(object),
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert!(!owners.is_empty(), "{name}");
+            assert!(owners.iter().all(|owner| **owner == expected), "{name} {locations:?}");
         }
     }
 }

@@ -23,17 +23,15 @@ use zerocopy::IntoBytes;
 
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, raw_query},
+    helpers::{catalogs::translate_on_server, raw_query},
 };
 
 /// Translates `sql` with default options, applies every emitted statement to
 /// a fresh in-memory database, and returns it.
 fn translated_database(sql: &str) -> QueryResult<SqliteConnection> {
-    let options = Pg2SqliteOptions::default();
-    let translated =
-        BothCatalogs::default().sql(sql).unwrap().translate(&options).unwrap().into_vec();
+    let translated = translate_on_server(sql, &Pg2SqliteOptions::default()).unwrap();
     let mut connection = helpers::vec_connection();
-    for stmt in &translated {
+    for stmt in translated.iter() {
         connection.batch_execute(&stmt.to_string())?;
     }
     Ok(connection)

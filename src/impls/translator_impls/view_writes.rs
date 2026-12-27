@@ -14,7 +14,7 @@
 
 use core::ops::ControlFlow;
 
-use pg2sqlite_runtime::write_guard::{WriteCommand, permission_denied};
+use pg2sqlite_runtime::{statement_refusals::Command, write_guard::permission_denied};
 use sql_traits::{
     structs::{
         ColumnBinding, ColumnScope, ExpressionContext, ExpressionScope, IdentifierCase,
@@ -303,6 +303,7 @@ fn landing<'s, DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The privileges a write needs on one relation, by the columns it names.
+#[derive(Clone)]
 struct Needs<C> {
     /// The columns an insert fills.
     insert: Vec<C>,
@@ -348,12 +349,10 @@ enum Checked<'s, DB: sql_traits::traits::DatabaseLike> {
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Checked<'_, DB> {
-    /// PostgreSQL's `42501` message when `role` lacks what the write needs,
-    /// `acting` being the acting role.
+    /// PostgreSQL's `42501` message when `role` lacks what the write needs.
     fn refusal(
         &self,
         role: &Role<DB>,
-        acting: &Role<DB>,
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Option<String>, Error> {
@@ -366,14 +365,10 @@ impl<DB: sql_traits::traits::DatabaseLike> Checked<'_, DB> {
                     |position| held.update.on_column(position),
                     held.delete,
                 ))
-                .then(|| format!("permission denied for view {}", view.stored_view_name()))
+                .then(|| view_permission_denied(*view))
             }
             Self::Table(table, needs) => {
-                let held = if core::ptr::eq(role, acting) {
-                    RoleTable::acting(*table, schema, options)?
-                } else {
-                    RoleTable::kept(*table, role, schema, options)?
-                };
+                let held = RoleTable::kept(*table, role, schema, options)?;
                 (!needs.held_by(
                     |column| held.inserts(column),
                     held.inserts_any(),
@@ -386,9 +381,38 @@ impl<DB: sql_traits::traits::DatabaseLike> Checked<'_, DB> {
     }
 }
 
+/// PostgreSQL's refusal of a role lacking a privilege on `view`.
+pub(crate) fn view_permission_denied<V: ViewLike>(view: &V) -> String {
+    format!("permission denied for view {}", view.stored_view_name())
+}
+
+/// The output columns of `view` that `role` may not `SELECT`, `None` alone
+/// when it may select none.
+///
+/// # Errors
+///
+/// Returns the lookup errors reading the view runs into.
+pub(crate) fn unreadable_columns<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    role: &Role<DB>,
+    schema: &DB,
+) -> Result<Vec<Option<String>>, Error> {
+    let select = view.privileges(role, schema)?.select;
+    if !select.on_any_column() {
+        return Ok(vec![None]);
+    }
+    Ok(output_names(view, schema)?
+        .into_iter()
+        .enumerate()
+        .filter(|(position, name)| name.is_some() && !select.on_column(*position))
+        .map(|(_, name)| name)
+        .collect())
+}
+
 /// PostgreSQL's `42501` message refusing `statement`, a write of the acting
-/// role naming a view, as [`view_refusal`] answers it. `None` where the
-/// statement names no view, or a column the view does not have.
+/// role naming a view, as [`view_refusal`] answers it. `None` where the view's
+/// triggers refuse it to some of the roles the translation serves, and where
+/// the statement names no view, or a column the view does not have.
 ///
 /// # Errors
 ///
@@ -403,64 +427,83 @@ pub(crate) fn unheld_view_privilege<DB: sql_traits::traits::DatabaseLike>(
     let Some(needs) = view_needs(statement, &output_names(view, schema)?) else {
         return Ok(None);
     };
-    view_refusal(view, event, needs, schema, options)
+    let mut first = None;
+    for role in session_variable::served_roles(schema, options)? {
+        match view_refusal(view, role, event, needs.clone(), schema, options)? {
+            Some(message) => first = first.or(Some(message)),
+            None => return Ok(None),
+        }
+    }
+    Ok(first)
 }
 
-/// What the acting role may not write through `view`, each command it may
+/// What `acting` may not write through `view`, each command it may
 /// not run as a whole and each output column it may not update, with
 /// PostgreSQL's `42501` message, as [`view_refusal`] answers each. An insert
-/// is listed only when it is refused whichever columns it fills.
+/// is listed only when it is refused whichever columns it fills, and an update
+/// refused with one message on every column is listed as a whole.
 ///
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
 pub(crate) fn view_write_refusals<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
+    acting: &Role<DB>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
-) -> Result<Vec<(WriteCommand, Option<String>, String)>, Error> {
+) -> Result<Vec<(Command, Option<String>, String)>, Error> {
     let none =
         || Needs { insert: Vec::new(), insert_any: false, update: Vec::new(), delete: false };
     let mut refusals = Vec::new();
     for (event, command, needs) in [
-        (Event::Insert, WriteCommand::Insert, Needs { insert_any: true, ..none() }),
-        (Event::Delete, WriteCommand::Delete, Needs { delete: true, ..none() }),
+        (Event::Insert, Command::Insert, Needs { insert_any: true, ..none() }),
+        (Event::Delete, Command::Delete, Needs { delete: true, ..none() }),
     ] {
-        if let Some(message) = view_refusal(view, event, needs, schema, options)? {
+        if let Some(message) = view_refusal(view, acting, event, needs, schema, options)? {
             refusals.push((command, None, message));
         }
     }
-    for (position, name) in output_names(view, schema)?.into_iter().enumerate() {
+    let names = output_names(view, schema)?;
+    let outputs = names.len();
+    let mut updates = Vec::new();
+    for (position, name) in names.into_iter().enumerate() {
         let Some(name) = name else { continue };
         let needs = Needs { update: vec![position], ..none() };
-        if let Some(message) = view_refusal(view, Event::Update, needs, schema, options)? {
-            refusals.push((WriteCommand::Update, Some(name), message));
+        if let Some(message) = view_refusal(view, acting, Event::Update, needs, schema, options)? {
+            updates.push((Command::Update, Some(name), message));
         }
     }
+    let alike = updates.windows(2).all(|pair| pair[0].2 == pair[1].2);
+    if alike && updates.len() == outputs {
+        updates.truncate(1);
+        for (_, column, _) in &mut updates {
+            *column = None;
+        }
+    }
+    refusals.append(&mut updates);
     Ok(refusals)
 }
 
 /// PostgreSQL's `42501` message refusing a write of `event` on `view` that
 /// needs `needs` on it, for a privilege lacking on the view or on a relation
 /// the write lands on through it, which PostgreSQL makes before reading a
-/// row. The acting role needs the privileges on the view, and each view's
-/// owner, or the role writing a `security_invoker` view, needs them on the
-/// relation that view writes. `None` where no acting role is named, where the
-/// view's writes land past the replica, and where the rewrite refuses the
-/// write first.
+/// row. `acting` needs the privileges on the view, and each view's owner, or
+/// the role writing a `security_invoker` view, needs them on the relation
+/// that view writes. `None` where the view's writes land past the replica,
+/// and where the rewrite refuses the write first.
 ///
 /// # Errors
 ///
 /// Returns the lookup errors resolving the views runs into.
 fn view_refusal<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
+    acting: &Role<DB>,
     event: Event,
     needs: Needs<usize>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    let Some(acting) = session_variable::acting_role(schema, options)? else { return Ok(None) };
-    if super::view_table::writes_past_replica(view, schema, options)? {
+    if super::view_table::writes_past_replica_as(view, acting, schema, options)? {
         return Ok(None);
     }
     // The rewrite refuses a view it cannot write through before any
@@ -516,7 +559,7 @@ fn view_refusal<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     for (role, relation) in &checked {
-        if let Some(refusal) = relation.refusal(*role, acting, schema, options)? {
+        if let Some(refusal) = relation.refusal(*role, schema, options)? {
             return Ok(Some(refusal));
         }
     }
@@ -680,6 +723,81 @@ pub(super) fn written_relation<DB: sql_traits::traits::DatabaseLike>(
             )
         }
     })
+}
+
+/// A view output whose value some view computes, so no write reaches it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ComputedOutput {
+    /// How many views below the written one the computing view stands.
+    pub(super) depth: usize,
+    /// The output's position in the computing view.
+    pub(super) column: usize,
+    /// The output's name in the computing view, `None` for one PostgreSQL
+    /// names by itself.
+    pub(super) name: Option<String>,
+    /// The computing view.
+    pub(super) view: String,
+}
+
+/// What PostgreSQL refuses to write through a view and the views below it.
+pub(super) struct Unwritable {
+    /// For each output of the view, the one that computes it.
+    pub(super) computed: Vec<Option<ComputedOutput>>,
+    /// The first view on the way down computing every output it has, which
+    /// takes no insert or update at all.
+    pub(super) closed: Option<String>,
+}
+
+/// What a write of `event` on `view`, whose `width` outputs PostgreSQL
+/// rewrites onto the relation the view reads, cannot reach. An `INSTEAD OF`
+/// trigger of a view below takes every column of the write.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the views runs into.
+pub(super) fn unwritable<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    width: usize,
+    event: Event,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Unwritable, Error> {
+    let mut found = Unwritable { computed: vec![None; width], closed: None };
+    let mut reached: Vec<Option<usize>> = (0..width).map(Some).collect();
+    let mut current = view;
+    for depth in 0.. {
+        if depth > 0 && instead_of_takes(current, event, options) {
+            break;
+        }
+        let Some(base) = current.updatable_base(schema)? else { break };
+        let (passed, below): (Vec<Option<usize>>, _) = match base.relation {
+            WrittenRelation::Table { columns, .. }
+            | WrittenRelation::ForeignTable { columns, .. } => {
+                (columns.iter().enumerate().map(|(at, column)| column.map(|_| at)).collect(), None)
+            }
+            WrittenRelation::View { view: inner, columns, .. } => (columns, Some(inner)),
+        };
+        if passed.iter().all(Option::is_none) {
+            found.closed = Some(current.stored_view_name().into_owned());
+            break;
+        }
+        let names = output_names(current, schema)?;
+        for (output, position) in found.computed.iter_mut().zip(&mut reached) {
+            let Some(column) = *position else { continue };
+            *position = passed.get(column).copied().flatten();
+            if position.is_none() {
+                *output = Some(ComputedOutput {
+                    depth,
+                    column,
+                    name: names.get(column).cloned().flatten(),
+                    view: current.stored_view_name().into_owned(),
+                });
+            }
+        }
+        let Some(inner) = below else { break };
+        current = inner;
+    }
+    Ok(found)
 }
 
 impl Landing<'_> {

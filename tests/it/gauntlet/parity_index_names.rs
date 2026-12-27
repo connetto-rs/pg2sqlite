@@ -7,7 +7,7 @@ use pg2sqlite::prelude::Pg2SqliteOptions;
 use super::harness::execute_ddl;
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+    helpers::{catalogs::BothCatalogs, postgres as postgres_harness, replay},
 };
 
 const SOURCE: &str = r#"
@@ -61,6 +61,7 @@ mod catalogue {
     diesel::table! {
         pg_indexes (indexname) {
             schemaname -> Text,
+            tablename -> Text,
             indexname -> Text,
         }
     }
@@ -70,6 +71,7 @@ mod catalogue {
             #[sql_name = "type"]
             kind -> Text,
             name -> Text,
+            tbl_name -> Text,
         }
     }
 }
@@ -129,4 +131,111 @@ fn unnamed_indexes_take_postgresql_names() {
 
     assert_eq!(sqlite_names(&mut sqlite), postgres_names(postgres.connection()));
     assert!(has_companion(&mut sqlite), "missing {COMPANION}");
+}
+
+mod temporary_catalogue {
+    diesel::table! {
+        temp.sqlite_master (name) {
+            #[sql_name = "type"]
+            kind -> Text,
+            name -> Text,
+            tbl_name -> Text,
+        }
+    }
+}
+
+/// The tables whose index is named `shared_name`, each with whether the index
+/// is temporary.
+fn postgres_shared_indexes(connection: &mut PgConnection) -> Vec<(String, bool)> {
+    use catalogue::pg_indexes;
+    pg_indexes::table
+        .filter(pg_indexes::indexname.eq("shared_name"))
+        .select((pg_indexes::tablename, pg_indexes::schemaname.like("pg_temp%")))
+        .order(pg_indexes::tablename)
+        .load(connection)
+        .expect("read pg_indexes")
+}
+
+/// [`postgres_shared_indexes`] on the replica.
+fn sqlite_shared_indexes(connection: &mut SqliteConnection) -> Vec<(String, bool)> {
+    use catalogue::sqlite_master;
+    use temporary_catalogue::sqlite_master as temporary;
+    let permanent: Vec<String> = sqlite_master::table
+        .filter(sqlite_master::kind.eq("index"))
+        .filter(sqlite_master::name.eq("shared_name"))
+        .select(sqlite_master::tbl_name)
+        .load(connection)
+        .expect("read sqlite_master");
+    let temporary: Vec<String> = temporary::table
+        .filter(temporary::kind.eq("index"))
+        .filter(temporary::name.eq("shared_name"))
+        .select(temporary::tbl_name)
+        .load(connection)
+        .expect("read temp.sqlite_master");
+    permanent
+        .into_iter()
+        .map(|table| (table, false))
+        .chain(temporary.into_iter().map(|table| (table, true)))
+        .collect()
+}
+
+/// Asserts the indexes `statements` leave named `shared_name` hang off the
+/// same tables on PostgreSQL, on the connection creating the replica and on a
+/// later one.
+fn assert_shared_indexes_agree(statements: &str) {
+    let source = format!(
+        "CREATE TABLE lasting (id INTEGER, tag INTEGER);
+         CREATE TEMP TABLE passing (id INTEGER, tag INTEGER);
+         {statements}"
+    );
+    let mut postgres = postgres_harness::fresh_database();
+    postgres_harness::apply(postgres.connection(), &source)
+        .unwrap_or_else(|error| panic!("PostgreSQL refused {source}: {error}"));
+    let expected = postgres_shared_indexes(postgres.connection());
+
+    let script = replay::script(&source);
+    let files = tempfile::TempDir::new().expect("files");
+    {
+        let mut creating = replay::open(&files);
+        replay::run(&mut creating, script.iter());
+        assert_eq!(sqlite_shared_indexes(&mut creating), expected, "{source}");
+    }
+    let mut reopened = replay::open(&files);
+    replay::run(&mut reopened, script.connect().expect("connection program"));
+    assert_eq!(sqlite_shared_indexes(&mut reopened), expected, "reopened, {source}");
+}
+
+/// An index lives in its table's schema, so a permanent and a temporary one
+/// may share a name, and a bare `DROP INDEX` drops the temporary one first.
+#[test]
+fn indexes_sharing_a_name_live_with_their_tables() {
+    const PERMANENT: &str = "CREATE UNIQUE INDEX shared_name ON lasting(id);";
+    const TEMPORARY: &str = "CREATE UNIQUE INDEX shared_name ON passing(tag);";
+    for (first, second) in [(PERMANENT, TEMPORARY), (TEMPORARY, PERMANENT)] {
+        for drops in [
+            "",
+            "DROP INDEX public.shared_name;",
+            "DROP INDEX pg_temp.shared_name;",
+            "DROP INDEX shared_name;",
+            "DROP INDEX shared_name; DROP INDEX shared_name;",
+            "DROP INDEX public.shared_name; DROP INDEX shared_name;",
+        ] {
+            assert_shared_indexes_agree(&format!("{first} {second} {drops}"));
+        }
+    }
+}
+
+/// An index and a table of another schema may share a name.
+#[test]
+fn an_index_shares_its_name_with_a_table_of_another_schema() {
+    for statements in [
+        "CREATE TEMP TABLE shared_name (id INTEGER);
+         CREATE INDEX shared_name ON lasting(id);
+         CREATE INDEX other ON shared_name(id);",
+        "CREATE TABLE shared_name (id INTEGER);
+         CREATE INDEX shared_name ON passing(id);
+         CREATE INDEX other ON public.shared_name(id);",
+    ] {
+        assert_shared_indexes_agree(statements);
+    }
 }

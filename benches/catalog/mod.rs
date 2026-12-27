@@ -3,7 +3,15 @@
 
 use std::io::Read as _;
 
-use pg_diesel::{PgDieselDatabase, database::PgCatalogRows};
+use pg_diesel::{
+    PgDieselDatabase,
+    database::{CATALOG_ROWS_FORMAT_VERSION, PgCatalogRows},
+};
+
+const _: () = assert!(
+    CATALOG_ROWS_FORMAT_VERSION == 12,
+    "write the committed catalogs again as tests/it/test_committed_catalogs.rs says, then set their format here"
+);
 
 /// The catalog `committed` holds, assembled with no server.
 ///
