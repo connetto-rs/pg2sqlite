@@ -98,3 +98,95 @@ fn a_non_deterministic_variable_is_evaluated_once() {
     assert_eq!(totals.len(), 2, "both rows should survive: {totals:?}");
     assert_eq!(totals[0], totals[1], "one assignment, so one value: {totals:?}");
 }
+
+/// The largest program SQLite compiles for an insert into `t`, whose trigger
+/// counts the rows of `log` where `condition` holds.
+fn largest_program(declaration: &str, condition: &str) -> usize {
+    let statements = BothCatalogs::default()
+        .sql(&format!(
+            "CREATE TABLE t (id UUID PRIMARY KEY, n INTEGER, hits INTEGER);
+             CREATE TABLE log (id UUID PRIMARY KEY, n INTEGER, hits INTEGER);
+             CREATE FUNCTION f() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             DECLARE {declaration}
+             BEGIN
+                 UPDATE log SET hits = 1 WHERE {condition};
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();"
+        ))
+        .expect("fixture parses")
+        .translate_to_sql(
+            &Pg2SqliteOptions::default()
+                .with_uuid_representation(pg2sqlite::prelude::UuidRepresentation::Blob),
+        )
+        .expect("fixture translates")
+        .into_vec();
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    for statement in &statements {
+        connection.batch_execute(statement).expect("emitted statement runs");
+    }
+    let rows = crate::helpers::raw_query::query(
+        &mut connection,
+        "EXPLAIN INSERT INTO t VALUES (zeroblob(16), 1, 0)",
+        [],
+    )
+    .expect("explain");
+    let mut sizes = vec![0];
+    for row in &rows {
+        if row.get::<i64>(0) == 0 {
+            sizes.push(0);
+        }
+        *sizes.last_mut().expect("a program") += 1;
+    }
+    sizes.into_iter().max().expect("a program")
+}
+
+/// SQLite compiles each subquery apart, so a variable holding a key would
+/// otherwise cost every statement reading it.
+#[test]
+fn a_variable_holding_a_key_costs_no_more_than_the_column() {
+    let column = largest_program("v_unread INTEGER := 0;", "id = NEW.id AND n = NEW.n");
+    for declaration in [
+        "v_id UUID := NEW.id; v_n INTEGER := NEW.n;",
+        "v_key UUID := NEW.id; v_id UUID := v_key; v_n INTEGER := NEW.n;",
+    ] {
+        assert_eq!(largest_program(declaration, "id = v_id AND n = v_n"), column, "{declaration}");
+    }
+}
+
+/// A SQLite column compares text under its own collation from the left of a
+/// comparison, which the variable holding it does not have.
+#[test]
+fn a_text_variable_compares_under_the_collation_of_the_column_beside_it() {
+    let statements = BothCatalogs::default()
+        .sql(
+            "CREATE COLLATION \"NOCASE\"
+                 (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+             CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT COLLATE \"NOCASE\", met INTEGER);
+             CREATE FUNCTION f() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             DECLARE v_name TEXT := NEW.name;
+             BEGIN
+                 UPDATE people SET met = 1 WHERE v_name = people.name;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();",
+        )
+        .expect("fixture parses")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("fixture translates")
+        .into_vec();
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    for statement in &statements {
+        connection.batch_execute(statement).expect("emitted statement runs");
+    }
+    connection
+        .batch_execute("INSERT INTO people VALUES (1, 'ada', 0); INSERT INTO t VALUES (1, 'ADA');")
+        .expect("trigger fires");
+    let met = crate::helpers::raw_query::query(&mut connection, "SELECT met FROM people", [])
+        .expect("probe runs")[0]
+        .get::<i64>(0);
+    assert_eq!(met, 1);
+}

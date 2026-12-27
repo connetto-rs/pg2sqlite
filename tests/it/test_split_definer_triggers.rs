@@ -374,6 +374,116 @@ fn a_value_updated_from_a_table_some_role_lacks_is_left_to_the_server_for_it() {
     }
 }
 
+/// Conditions that hold where `limits` has no row of seat count 5, and so for
+/// `bob` alone.
+const ABSENT: [&str; 16] = [
+    "NOT EXISTS (SELECT 1 FROM public.limits l)",
+    "NOT (EXISTS (SELECT 1 FROM public.limits l LIMIT 1))",
+    "NOT (NEW.id < 0 OR EXISTS (SELECT 1 FROM public.limits l))",
+    "5 NOT IN (SELECT l.seats FROM public.limits l)",
+    "NOT 5 IN (SELECT l.seats FROM public.limits l)",
+    "NOT 5 = ANY (SELECT l.seats FROM public.limits l)",
+    "5 <> ALL (SELECT l.seats FROM public.limits l)",
+    "(SELECT count(*) FROM public.limits l) = 0",
+    "0 = (SELECT count(*) FROM public.limits l)",
+    "(SELECT l.seats FROM public.limits l WHERE l.org = NEW.org) IS NULL",
+    "NOT (SELECT l.seats FROM public.limits l WHERE l.org = NEW.org) IS NOT NULL",
+    "coalesce((SELECT l.seats FROM public.limits l WHERE l.org = NEW.org), 0) = 0",
+    "NEW.id IN (SELECT n.id FROM (SELECT NEW.id AS id) n
+       LEFT JOIN (SELECT 1 AS one) o ON EXISTS (SELECT 1 FROM public.limits l)
+       WHERE o.one IS NULL)",
+    "0 < (SELECT v.place FROM (SELECT 0 AS place FROM public.limits l UNION ALL SELECT 1) v
+       ORDER BY v.place LIMIT 1)",
+    "NOT EXISTS (SELECT 1 FROM (SELECT l.seats FROM public.limits l) t)",
+    "EXISTS (SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM public.limits l))",
+];
+
+/// Conditions that hold only where `limits` has a row.
+const PRESENT: [&str; 10] = [
+    "EXISTS (SELECT 1 FROM public.limits l LIMIT 1)",
+    "NOT NOT EXISTS (SELECT 1 FROM public.limits l)",
+    "NEW.id > 0 AND 5 IN (SELECT l.seats FROM public.limits l)",
+    "5 = ANY (SELECT l.seats FROM public.limits l)",
+    "NOT 6 <> ALL (SELECT 6 FROM public.limits l)",
+    "(SELECT l.seats FROM public.limits l WHERE l.org = NEW.org) = 5",
+    "5 = ((SELECT l.seats FROM public.limits l WHERE l.org = NEW.org))",
+    "NOT (SELECT l.seats FROM public.limits l WHERE l.org = NEW.org) = 6",
+    "(SELECT l.seats FROM public.limits l WHERE l.org = NEW.org) IS NOT NULL",
+    "NOT EXISTS (SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM public.limits l))",
+];
+
+/// Asserts a `guard()` running `body` changes no mark of 5 on the replica of
+/// `bob`, which holds no limit, and that the replica of `alice`, which holds
+/// the limit, writes as the server does. The trigger is left to the server for
+/// `bob` unless it `stays`.
+fn unread_limits_change_nothing(body: &str, prepared: &str, stays: bool) {
+    let batch = seats(body, &format!("{prepared}{GUARD}"));
+    let reasons = left(&batch, "seats_guard");
+    if stays {
+        assert_eq!(reasons, Vec::<String>::new(), "{body}");
+    } else {
+        let [reason] = reasons.as_slice() else { panic!("one report for {body}: {reasons:?}") };
+        assert!(reason.contains("'bob'") && !reason.contains("'alice'"), "{body}: {reason}");
+    }
+    let script = batch.translate(&delivering()).unwrap_or_else(|error| panic!("{error}"));
+    let served = if stays { "5,1" } else { "5" };
+    for (role, expected) in [("bob", "5"), ("alice", served)] {
+        let mut connection = hosting(&script);
+        if role == "alice" {
+            deliver(&mut connection, "INSERT INTO limits_rls VALUES (1, 5)");
+        }
+        deliver(&mut connection, "INSERT INTO marks VALUES (5)");
+        run_as(&mut connection, role, "INSERT INTO seats VALUES (1, 1, 's')").expect(body);
+        assert_eq!(marked(&mut connection), expected, "{role}: {body}");
+    }
+}
+
+#[test]
+fn a_row_written_for_want_of_rows_some_role_lacks_is_left_to_the_server_for_it() {
+    for condition in ABSENT {
+        let body = format!("INSERT INTO public.marks SELECT NEW.id WHERE {condition};");
+        unread_limits_change_nothing(&body, "", false);
+    }
+    for source in [
+        "SELECT NEW.id EXCEPT SELECT NEW.id FROM public.limits l",
+        "SELECT n.id FROM (SELECT NEW.id AS id) n
+           JOIN (SELECT 1 AS one) o ON NOT EXISTS (SELECT 1 FROM public.limits l)",
+        "WITH held AS (SELECT l.org FROM public.limits l)
+           SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM held h)",
+        "WITH free AS (SELECT NEW.id AS id WHERE NOT EXISTS (SELECT 1 FROM public.limits l))
+           SELECT f.id FROM free f",
+    ] {
+        unread_limits_change_nothing(&format!("INSERT INTO public.marks {source};"), "", false);
+    }
+    let view = "CREATE VIEW held AS SELECT org FROM limits; GRANT SELECT ON held TO checker;";
+    let body = "INSERT INTO public.marks SELECT NEW.id
+                  WHERE NOT EXISTS (SELECT 1 FROM public.held h);";
+    unread_limits_change_nothing(body, view, false);
+}
+
+#[test]
+fn a_row_changed_for_want_of_rows_some_role_lacks_is_left_to_the_server_for_it() {
+    let prepared = "CREATE UNIQUE INDEX marks_seat ON marks (seat);
+        GRANT UPDATE, DELETE ON marks TO checker;";
+    for body in [
+        "DELETE FROM public.marks WHERE seat NOT IN (SELECT l.seats FROM public.limits l);",
+        "UPDATE public.marks SET seat = 9
+           WHERE NOT EXISTS (SELECT 1 FROM public.limits l WHERE l.seats = marks.seat);",
+        "INSERT INTO public.marks VALUES (5) ON CONFLICT (seat) DO UPDATE SET seat = 9
+           WHERE NOT EXISTS (SELECT 1 FROM public.limits l);",
+    ] {
+        unread_limits_change_nothing(body, prepared, false);
+    }
+}
+
+#[test]
+fn a_row_written_only_for_rows_found_keeps_the_trigger() {
+    for condition in PRESENT {
+        let body = format!("INSERT INTO public.marks SELECT NEW.id WHERE {condition};");
+        unread_limits_change_nothing(&body, "", true);
+    }
+}
+
 #[test]
 fn a_value_written_where_the_role_receives_no_row_keeps_the_trigger() {
     let batch = seats(
@@ -533,4 +643,27 @@ fn a_trigger_left_to_the_server_for_every_role_firing_it_is_left_off() {
     let checked = seats(CHECK, &format!("REVOKE INSERT ON seats FROM bob; {GUARD}"));
     let mut connection = limited(&checked);
     refused_as(&mut connection, "alice", "INSERT INTO seats VALUES (1, 2, 'a')", "no limit");
+}
+
+#[test]
+fn a_stamp_beside_a_split_trigger_is_computed_before_the_row_is_stored() {
+    let stamp = "ALTER TABLE seats ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY seats_all ON seats TO alice, bob USING (true);
+        CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.label := 'stamped'; RETURN NEW; END $$;
+        CREATE TRIGGER seats_stamp BEFORE INSERT ON seats FOR EACH ROW EXECUTE FUNCTION stamp();";
+    let batch = seats(CHECK, &format!("{stamp}{GUARD}"));
+    assert_eq!(left(&batch, "seats_guard").len(), 1, "bob leaves the guard to the server");
+    let mut connection = limited(&batch);
+    for (role, id) in [("alice", 1), ("bob", 2)] {
+        run_as(&mut connection, role, &format!("INSERT INTO seats VALUES ({id}, 1, 'mine')"))
+            .expect("the organization has a limit");
+        let label: String =
+            query_value(&mut connection, &format!("SELECT label FROM seats WHERE id = {id}"), [])
+                .expect("read the row");
+        assert_eq!(label, "stamped", "{role}");
+    }
+    let past = execute(&mut connection, "INSERT INTO seats_rls VALUES (3, 1, 'mine')", [])
+        .expect_err("the row holds no stamp");
+    assert!(past.to_string().contains("seats_stamp"), "{past}");
 }

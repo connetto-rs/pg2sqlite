@@ -372,7 +372,7 @@ fn stored_reads<DB: sql_traits::traits::DatabaseLike>(
             through: through.to_vec(),
             definer: None,
             decides: true,
-            valued: false,
+            alters: false,
             target: None,
         }];
     }
@@ -387,7 +387,7 @@ fn stored_reads<DB: sql_traits::traits::DatabaseLike>(
                 through: through.to_vec(),
                 definer: None,
                 decides: true,
-                valued: false,
+                alters: false,
                 target: None,
             }
         })
@@ -470,7 +470,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
             through: Vec::new(),
             definer: None,
             decides: true,
-            valued: false,
+            alters: false,
             target: None,
         }];
         // A key into rows no acting role reads in full keeps only its
@@ -487,7 +487,7 @@ fn table_readers<DB: sql_traits::traits::DatabaseLike>(
                 through: Vec::new(),
                 definer: None,
                 decides: true,
-                valued: false,
+                alters: false,
                 target: None,
             });
         }
@@ -528,7 +528,7 @@ fn expression_reads<DB: sql_traits::traits::DatabaseLike>(
                 through: Vec::new(),
                 definer: None,
                 decides: true,
-                valued: false,
+                alters: false,
                 target: None,
             }
         })
