@@ -95,15 +95,15 @@ fn a_search_reads_its_text_as_postgresql_does() {
     let mut mismatches = Vec::new();
     for query in [
         // The searches of the issue.
-        "to_tsquery('english', 'quick <-> brown')",
-        "phraseto_tsquery('english', 'quick brown')",
-        "to_tsquery('english', '')",
-        "to_tsquery('english', '!quick')",
-        "to_tsquery('english', 'fox & (quick | hen)')",
-        "to_tsquery('english', 'quick:A')",
-        "plainto_tsquery('english', 'it''s quick-fox')",
+        "to_tsquery('simple', 'quick <-> brown')",
+        "phraseto_tsquery('simple', 'quick brown')",
+        "to_tsquery('simple', '')",
+        "to_tsquery('simple', '!quick')",
+        "to_tsquery('simple', 'fox & (quick | hen)')",
+        "to_tsquery('simple', 'quick:A')",
+        "plainto_tsquery('simple', 'it''s quick-fox')",
         // Operators and groups.
-        "to_tsquery('quick')",
+        "to_tsquery('simple', 'quick')",
         "to_tsquery('simple', 'quick & fox')",
         "to_tsquery('simple', 'quick&fox|hen')",
         "to_tsquery('simple', 'hen | quick & fox <-> jumps')",

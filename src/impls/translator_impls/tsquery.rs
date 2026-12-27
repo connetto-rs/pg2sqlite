@@ -3,6 +3,7 @@
 
 use core::mem;
 
+use super::text_search::Configuration;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 
@@ -34,7 +35,7 @@ pub(super) enum SearchError {
     )]
     Distance,
     #[error("FTS5 finds words next to each other alone, so <{0}> has no counterpart")]
-    Gap(u16),
+    Gap(usize),
     #[error("FTS5 takes a prefix only as the last word of a phrase")]
     PrefixInsidePhrase,
     #[error(
@@ -54,6 +55,8 @@ pub(super) struct Search {
     pub(super) negated: bool,
     /// A word PostgreSQL keeps whole and FTS5 splits, as `quick-fox`.
     pub(super) split_word: Option<String>,
+    /// A prefix some stop word starts with, as `th:*`.
+    pub(super) stop_prefix: Option<String>,
     /// Whether the search looks for words in a row.
     pub(super) has_phrase: bool,
 }
@@ -64,6 +67,10 @@ struct Phrase {
     words: Vec<String>,
     /// Whether the last word is a prefix.
     prefix: bool,
+    /// The stop words left out ahead of it.
+    before: usize,
+    /// The stop words left out behind it.
+    after: usize,
 }
 
 impl Phrase {
@@ -175,16 +182,19 @@ fn without(found: Option<Query>, excluded: Option<Query>) -> Option<Query> {
 enum Operand {
     /// Text holding no word, which PostgreSQL leaves out of the search.
     Empty,
+    /// This many stop words in a row, which PostgreSQL leaves out of the search
+    /// and still counts inside a phrase.
+    Stop(usize),
     /// Any of these phrases, which may still be part of a longer one.
     Phrases(Vec<Phrase>),
     Rows(Rows),
 }
 
 impl Operand {
-    /// `None` for a text holding no word.
+    /// `None` for a text holding no word to search.
     fn rows(self) -> Option<Rows> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::Stop(_) => None,
             Self::Phrases(phrases) => Some(Rows::of(&phrases)),
             Self::Rows(rows) => Some(rows),
         }
@@ -204,6 +214,7 @@ impl Operand {
                 left.extend(right);
                 Self::Phrases(left)
             }
+            (Self::Stop(_), other) | (other, Self::Stop(_)) => other,
             (left, right) => left.combine(right, Rows::or),
         }
     }
@@ -217,8 +228,22 @@ impl Operand {
 
     /// The phrases of `self` each followed by one of `next`.
     fn followed_by(self, next: Self) -> Result<Self, SearchError> {
-        let (Self::Phrases(starts), Self::Phrases(ends)) = (self, next) else {
-            return Err(SearchError::NotAPhrase);
+        let (starts, ends) = match (self, next) {
+            (Self::Phrases(starts), Self::Phrases(ends)) => (starts, ends),
+            (Self::Stop(left), Self::Stop(right)) => return Ok(Self::Stop(left + right)),
+            (Self::Stop(left_out), Self::Phrases(mut ends)) => {
+                for end in &mut ends {
+                    end.before += left_out;
+                }
+                return Ok(Self::Phrases(ends));
+            }
+            (Self::Phrases(mut starts), Self::Stop(left_out)) => {
+                for start in &mut starts {
+                    start.after += left_out;
+                }
+                return Ok(Self::Phrases(starts));
+            }
+            _ => return Err(SearchError::NotAPhrase),
         };
         if starts.iter().any(|start| start.prefix) {
             return Err(SearchError::PrefixInsidePhrase);
@@ -226,12 +251,21 @@ impl Operand {
         if starts.len() * ends.len() > MAX_PHRASES {
             return Err(SearchError::TooManyPhrases);
         }
-        let phrases = starts.iter().flat_map(|start| {
-            ends.iter().map(|end| {
-                Phrase { words: [&*start.words, &*end.words].concat(), prefix: end.prefix }
-            })
+        let pairs = starts.iter().flat_map(|start| ends.iter().map(move |end| (start, end)));
+        let phrases = pairs.map(|(start, end)| {
+            match start.after + end.before {
+                0 => {
+                    Ok(Phrase {
+                        words: [&*start.words, &*end.words].concat(),
+                        prefix: end.prefix,
+                        before: start.before,
+                        after: end.after,
+                    })
+                }
+                left_out => Err(SearchError::Gap(left_out + 1)),
+            }
         });
-        Ok(Self::Phrases(phrases.collect()))
+        phrases.collect::<Result<_, _>>().map(Self::Phrases)
     }
 }
 
@@ -255,19 +289,25 @@ impl Operator {
     }
 }
 
-/// Reads `text` as `reader` does.
+/// Reads `text` as `reader` does in `configuration`.
 ///
 /// # Errors
 ///
 /// Returns PostgreSQL's error for a text it rejects, and what FTS5 lacks for a
 /// search it cannot run.
-pub(super) fn read(reader: Reader, text: &str) -> Result<Search, SearchError> {
+pub(super) fn read(
+    reader: Reader,
+    configuration: Configuration,
+    text: &str,
+) -> Result<Search, SearchError> {
     let mut parser = Parser {
+        configuration,
         text,
         rest: text,
         operands: Vec::new(),
         operators: Vec::new(),
         split_word: None,
+        stop_prefix: None,
         has_phrase: false,
     };
     let found = match reader {
@@ -283,16 +323,19 @@ pub(super) fn read(reader: Reader, text: &str) -> Result<Search, SearchError> {
         query: rows.query.map(|query| query.text),
         negated: rows.negated,
         split_word: parser.split_word,
+        stop_prefix: parser.stop_prefix,
         has_phrase: parser.has_phrase,
     })
 }
 
 struct Parser<'t> {
+    configuration: Configuration,
     text: &'t str,
     rest: &'t str,
     operands: Vec<Operand>,
     operators: Vec<Operator>,
     split_word: Option<String>,
+    stop_prefix: Option<String>,
     has_phrase: bool,
 }
 
@@ -354,6 +397,12 @@ impl Parser<'_> {
             if let Operand::Phrases(phrases) = lexeme {
                 for phrase in phrases {
                     phrase.prefix = prefix;
+                    if let Some(word) = phrase.words.last()
+                        && prefix
+                        && self.configuration.leaves_out_a_word_from(word)
+                    {
+                        self.stop_prefix.get_or_insert_with(|| word.clone());
+                    }
                 }
             }
         }
@@ -492,17 +541,20 @@ impl Parser<'_> {
             Operator::And => self.pop().and(right),
             Operator::Or => self.pop().or(right),
             Operator::Phrase(1) => {
-                self.has_phrase = true;
-                self.pop().followed_by(right)?
+                let left = self.pop();
+                self.has_phrase |=
+                    ![&left, &right].iter().any(|side| matches!(side, Operand::Stop(_)));
+                left.followed_by(right)?
             }
-            Operator::Phrase(distance) => return Err(SearchError::Gap(distance)),
+            Operator::Phrase(distance) => return Err(SearchError::Gap(distance.into())),
         };
         self.operands.push(applied);
         Ok(())
     }
 
     fn in_a_row(&mut self, words: Vec<Operand>) -> Result<Operand, SearchError> {
-        self.has_phrase |= words.len() > 1;
+        self.has_phrase |=
+            words.iter().filter(|word| !matches!(word, Operand::Stop(_))).count() > 1;
         let mut words = words.into_iter();
         let first = words.next().unwrap_or(Operand::Empty);
         words.try_fold(first, Operand::followed_by)
@@ -543,8 +595,17 @@ impl Parser<'_> {
         if words.len() > 1 {
             self.split_word.get_or_insert(whole);
         }
-        if !words.is_empty() {
-            found.push(Operand::Phrases(vec![Phrase { words: mem::take(words), prefix: false }]));
+        match words.as_slice() {
+            [] => {}
+            [word] if self.configuration.leaves_out(word) => {
+                words.clear();
+                found.push(Operand::Stop(1));
+            }
+            _ => {
+                let words = mem::take(words);
+                let phrase = Phrase { words, prefix: false, before: 0, after: 0 };
+                found.push(Operand::Phrases(vec![phrase]));
+            }
         }
     }
 }

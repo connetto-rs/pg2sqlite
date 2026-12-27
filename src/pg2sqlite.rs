@@ -74,8 +74,8 @@ fn register_fts_index<'k, DB: crate::catalog::Catalog>(
     if !matches!(method, Some(IndexType::GIN | IndexType::GiST)) {
         return;
     }
-    if let Ok(columns) = fts_index_columns(method, keys, schema) {
-        context.add_fts_index(table, name, columns, created);
+    if let Ok(held) = fts_index_columns(method, keys, schema) {
+        context.add_fts_index(table, name, held, created);
     }
 }
 

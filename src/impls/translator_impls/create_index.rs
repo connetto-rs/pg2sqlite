@@ -39,6 +39,7 @@ use crate::{
             nulls_not_distinct::{companion_index, index_column},
             postgis,
             rls::{generated_key_column, generated_table_column, resolve_trigger_table_name},
+            text_search::{Configuration, literal_configuration},
             unbound_rows::Marker,
         },
         type_kind::TypeKind,
@@ -52,23 +53,6 @@ fn plain_argument_expr(arg: &FunctionArg) -> Option<&Expr> {
     }
 }
 
-/// Whether `config` is the literal name of a text search configuration, cast
-/// to `regconfig` as a server's catalog spells it or bare.
-fn names_configuration(config: &Expr) -> bool {
-    match config {
-        Expr::Value(value) => matches!(value.value, Value::SingleQuotedString(_)),
-        Expr::Cast { expr, data_type: DataType::Custom(name, modifiers), .. } => {
-            modifiers.is_empty()
-                && last_ident_value_or_display(name).eq_ignore_ascii_case("regconfig")
-                && matches!(
-                    &**expr,
-                    Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_))
-                )
-        }
-        _ => false,
-    }
-}
-
 fn tsvector_document(function: &Function) -> Option<&Expr> {
     let FunctionArguments::List(arguments) = &function.args else { return None };
     if !arguments.clauses.is_empty() {
@@ -76,7 +60,9 @@ fn tsvector_document(function: &Function) -> Option<&Expr> {
     }
     match arguments.args.as_slice() {
         [document] => plain_argument_expr(document),
-        [config, document] if plain_argument_expr(config).is_some_and(names_configuration) => {
+        [config, document]
+            if plain_argument_expr(config).and_then(literal_configuration).is_some() =>
+        {
             plain_argument_expr(document)
         }
         _ => None,
@@ -118,12 +104,13 @@ fn is_reproducible_fts_document<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
-/// Returns the columns in a `to_tsvector` document that FTS5 can reproduce.
+/// Returns a `to_tsvector` call FTS5 can reproduce, with the columns in its
+/// document.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
-    expr: &Expr,
+fn analyze_fts_expression<'e, DB: sql_traits::traits::DatabaseLike>(
+    expr: &'e Expr,
     schema: &DB,
-) -> Option<Vec<String>> {
+) -> Option<(&'e Function, Vec<String>)> {
     match expr {
         Expr::Function(function) => {
             if postgres_catalog_function_name(&function.name)
@@ -136,7 +123,9 @@ fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
                 return None;
             }
             match extract_columns_from_expr(document) {
-                ColumnReferences::Complete(columns) if !columns.is_empty() => Some(columns),
+                ColumnReferences::Complete(columns) if !columns.is_empty() => {
+                    Some((function, columns))
+                }
                 ColumnReferences::Complete(_) | ColumnReferences::Unknown => None,
             }
         }
@@ -145,8 +134,8 @@ fn analyze_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
-/// The columns the FTS5 index standing for an index over `keys` holds, each
-/// once, in the order written.
+/// The configuration of the FTS5 index standing for an index over `keys`, and
+/// the columns it holds, each once, in the order written.
 ///
 /// # Errors
 ///
@@ -155,25 +144,35 @@ pub(crate) fn fts_index_columns<'k, DB: sql_traits::traits::DatabaseLike>(
     method: Option<&IndexType>,
     keys: impl IntoIterator<Item = &'k Expr>,
     schema: &DB,
-) -> Result<Vec<String>, String> {
+) -> Result<(Configuration, Vec<String>), String> {
     let index_type = match method {
         Some(IndexType::GIN) => "GIN",
         Some(IndexType::GiST) => "GiST",
         _ => "Index",
     };
     let mut columns: Vec<String> = Vec::new();
+    let mut read_in = None;
     for key in keys {
-        let Some(document) = analyze_fts_expression(key, schema) else {
+        let Some((vector, document)) = analyze_fts_expression(key, schema) else {
             return Err(format!(
                 "{index_type} index on expression '{key}' is not supported. Only to_tsvector() \
                  expressions can be translated to FTS5. For spatial data, consider SpatiaLite."
             ));
         };
+        let configuration = Configuration::of(vector, schema)?;
+        if *read_in.get_or_insert(configuration) != configuration {
+            return Err(format!(
+                "{index_type} index on expression '{key}' reads its text in another \
+                 configuration than the key before it, and an FTS5 table has one tokenizer. \
+                 Give each configuration its own index."
+            ));
+        }
         columns.extend(document);
     }
+    let configuration = read_in.ok_or_else(|| format!("{index_type} index has no key."))?;
     let mut seen = alloc::collections::BTreeSet::new();
     columns.retain(|column| seen.insert(column.clone()));
-    Ok(columns)
+    Ok((configuration, columns))
 }
 
 /// The index of `schema` that `name` names, when an FTS5 table stands for it.
@@ -490,7 +489,7 @@ fn create_fts5_virtual_table(
     name: ObjectName,
     content_table: &str,
     key: &FtsKey<'_>,
-    columns: &[String],
+    (configuration, columns): (Configuration, &[String]),
 ) -> Statement {
     let content = match key {
         FtsKey::Rowid(column) => {
@@ -502,6 +501,7 @@ fn create_fts5_virtual_table(
         .iter()
         .map(|column| quoted_ident(column).to_string())
         .chain(content)
+        .chain([format!("tokenize='{}'", configuration.tokenizer())])
         .map(|value| VirtualTableModuleArgument { value, span: Span::empty() })
         .collect();
 
@@ -589,7 +589,7 @@ fn create_fts5_triggers(
 fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
     index_name: &str,
     table_name: &ObjectName,
-    columns: &[String],
+    (configuration, columns): (Configuration, &[String]),
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
@@ -637,7 +637,7 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
         fts_table.clone(),
         &trigger_table_name,
         &key,
-        columns,
+        (configuration, columns),
     ));
     statements.extend(create_fts5_triggers(&storage, (database, &fts_name), &key, columns));
 
@@ -829,7 +829,7 @@ fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let keys = index.columns.iter().map(|key| &key.column.expr);
-    let columns =
+    let (configuration, columns) =
         fts_index_columns(index.using.as_ref(), keys, schema).map_err(Error::forward_refusal)?;
     let name = index.name.as_ref().ok_or_else(|| {
         Error::forward_refusal(format!(
@@ -838,7 +838,13 @@ fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
         ))
     })?;
     let name = last_ident_value_or_display(name);
-    let statements = create_fts5_statements(&name, &index.table_name, &columns, schema, options)?;
+    let statements = create_fts5_statements(
+        &name,
+        &index.table_name,
+        (configuration, &columns),
+        schema,
+        options,
+    )?;
     if let Some(predicate) = &index.predicate {
         emit(crate::warnings::TranslationWarning::LossyDrop {
             construct: "partial full-text index predicate".to_string(),
