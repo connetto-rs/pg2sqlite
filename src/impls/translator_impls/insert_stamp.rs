@@ -31,7 +31,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     AssignmentTarget, BinaryOperator, CreateTrigger, Expr, FunctionArguments, Insert, SetExpr,
-    Statement, TableFactor, TableObject, TriggerEvent, TriggerPeriod, UnaryOperator, Value,
+    Statement, TableObject, TriggerEvent, TriggerPeriod, UnaryOperator, Value,
 };
 
 use super::{
@@ -572,10 +572,7 @@ fn is_steady<DB: sql_traits::traits::DatabaseLike>(
                     return Ok(false);
                 }
             }
-            Statement::Insert(_)
-            | Statement::Merge(_)
-            | Statement::Copy { .. }
-            | Statement::Query(_)
+            Statement::Insert(_) | Statement::Copy { .. } | Statement::Query(_)
                 if !in_force && names_relation(statement, &key.name) =>
             {
                 return Ok(false);
@@ -594,12 +591,6 @@ fn names_relation(statement: &Statement, relation: &str) -> bool {
             source: sqlparser::ast::CopySource::Table { table_name: name, .. },
             ..
         } => Some(name),
-        Statement::Merge(merge) => {
-            match &merge.table {
-                TableFactor::Table { name, .. } => Some(name),
-                _ => None,
-            }
-        }
         _ => None,
     };
     target.is_some_and(|name| folded(name) == relation)

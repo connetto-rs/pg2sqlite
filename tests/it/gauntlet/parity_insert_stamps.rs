@@ -380,7 +380,13 @@ fn a_view_whose_owner_may_only_update_keeps_the_guard() {
 
 #[test]
 fn a_value_read_twice_keeps_the_rewrite() {
-    for value in ["NEW.tag || '!'", "NEW.tag || NEW.id", "gen_random_uuid()::text"] {
+    for value in [
+        "NEW.tag || '!'",
+        "NEW.tag || NEW.id",
+        "gen_random_uuid()::text",
+        "CASE WHEN NEW.tag = 'first' THEN 'second' ELSE 'first' END",
+        "coalesce(NEW.note || '?', NEW.tag || '!')",
+    ] {
         let stamp = format!(
             "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN NEW.tag := {value}; RETURN NEW; END $$;"
@@ -401,6 +407,9 @@ fn a_value_computed_from_the_other_columns_is_stamped() {
         "coalesce(NEW.tag, 'x' || NEW.note)",
         "CASE WHEN NEW.note = 'A' THEN 'first' ELSE 'stamped' END",
         "CASE WHEN NEW.note = 'A' THEN 'first' ELSE NEW.tag END",
+        "CASE WHEN NEW.tag IS NULL THEN 'first' ELSE NEW.tag END",
+        "CASE WHEN NOT (NEW.tag IS NULL) THEN 'x' || NEW.note END",
+        "coalesce(NULL, NEW.tag, 'first')",
     ] {
         let stamp = format!(
             "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -437,5 +446,59 @@ fn a_key_the_trigger_sets_is_stored() {
         BEGIN NEW.id := coalesce(NEW.id, 7); RETURN NEW; END $$;";
     let mut engines =
         Engines::new(&format!("{TABLE}{stamp}{}", STAMPED.replace(" OF tag", "")), options());
+    engines.agree("INSERT INTO items VALUES (1, 'mine', NULL)");
+}
+
+/// A function assigning `assignments` to a row of `items`, and its trigger.
+fn assigning(assignments: &str) -> String {
+    format!(
+        "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN {assignments} RETURN NEW; END $$;{STAMPED}"
+    )
+}
+
+#[test]
+fn two_columns_are_stamped_together() {
+    let stamp = assigning("NEW.tag := 'stamped'; NEW.note := coalesce(NEW.note, 'none');");
+    let mut engines = stamped_engines(&format!("{TABLE}{stamp}"));
+    engines.agree("INSERT INTO items VALUES (1, 'mine', NULL), (2, NULL, 'b')");
+    engines.agree("INSERT INTO items (id) VALUES (3)");
+    engines
+        .sqlite
+        .batch_execute("INSERT INTO items_rls VALUES (4, 'stamped', NULL)")
+        .expect_err("the row lacks the second value");
+}
+
+#[test]
+fn a_column_assigned_from_another_assigned_one_keeps_the_rewrite() {
+    let stamp = assigning("NEW.tag := 'x' || NEW.note; NEW.note := 'stamped';");
+    let mut engines = Engines::new(&format!("{TABLE}{stamp}"), options());
+    engines.agree("INSERT INTO items VALUES (1, 'mine', 'a'), (2, NULL, NULL)");
+}
+
+#[test]
+fn a_column_a_later_trigger_assigns_is_read_before_it() {
+    let last = "CREATE FUNCTION last() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.note := 'last'; RETURN NEW; END $$;
+        CREATE TRIGGER items_z_last BEFORE INSERT ON items
+            FOR EACH ROW EXECUTE FUNCTION last();";
+    let stamp = assigning("NEW.tag := 'x' || NEW.note;");
+    let mut engines = Engines::new(&format!("{TABLE}{stamp}{last}"), options());
+    engines.agree("INSERT INTO items VALUES (1, 'mine', 'a'), (2, NULL, NULL)");
+}
+
+#[test]
+fn a_row_written_to_another_table_first_keeps_the_guard() {
+    let other = "CREATE TABLE seen (tag TEXT PRIMARY KEY); INSERT INTO seen VALUES ('a');";
+    let mut engines = stamped_engines(&format!("{TABLE}{other}{STAMP}{STAMPED}"));
+    engines.agree("INSERT INTO items VALUES (1, 'mine', NULL)");
+}
+
+#[test]
+fn a_view_that_inserts_no_item_keeps_the_guard() {
+    let views = "CREATE TABLE seen (tag TEXT PRIMARY KEY);
+        CREATE VIEW seen_tags AS SELECT tag FROM seen;
+        CREATE VIEW item_count WITH (security_invoker = true) AS SELECT count(*) AS held FROM items;";
+    let mut engines = stamped_engines(&format!("{TABLE}{views}{STAMP}{STAMPED}"));
     engines.agree("INSERT INTO items VALUES (1, 'mine', NULL)");
 }
