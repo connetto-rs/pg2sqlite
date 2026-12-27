@@ -10,7 +10,7 @@ use crate::{
         raw_query::{execute, query_value},
     },
     support::transaction::transaction,
-    test_runtime_role::{authorize, batch, count, deliver, hosting, options},
+    test_runtime_role::{authorize, batch, count, deliver, hosting, options, refusal},
 };
 
 /// `members`, every row of which `alice` reads and `bob` his own, and
@@ -231,6 +231,21 @@ fn a_column_is_filled_and_judged_for_the_roles_the_trigger_runs_for() {
     for role in ["alice", "bob"] {
         refused_as(&mut connection, role, "UPDATE seats SET label = NULL WHERE id = 1", null);
     }
+}
+
+#[test]
+fn a_returned_column_filled_for_some_roles_is_refused() {
+    let returning = |column: &str| {
+        let insert = format!(
+            "INSERT INTO limits VALUES (1, 5);
+             INSERT INTO seats (id, org) VALUES (1, 1) RETURNING {column};"
+        );
+        SEATS.replace("BODY", FILLING) + FILL + &insert
+    };
+    let refused = refusal(&returning("label"), &delivering());
+    assert!(refused.contains("RETURNING reads label"), "{refused}");
+    assert!(refused.contains("seats_guard"), "{refused}");
+    batch(&returning("id")).translate(&delivering()).unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[test]

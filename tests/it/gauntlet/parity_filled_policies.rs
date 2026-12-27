@@ -141,6 +141,16 @@ impl Engines {
         );
     }
 
+    /// Has both engines take the next writes as rows the server delivers, or
+    /// as their own. The replica's options are
+    /// [`parity_insert_stamps::options`](super::parity_insert_stamps::options).
+    pub(super) fn deliver(&mut self, delivered: bool) {
+        let role = if delivered { "replica" } else { "origin" };
+        let session = format!("RESET ROLE; SET session_replication_role = {role}; SET ROLE app");
+        apply(self.postgres.connection(), &session).expect("set the replication role");
+        super::parity_insert_stamps::delivering(&mut self.sqlite, delivered);
+    }
+
     /// The refusal translating `dml` ends in, `None` where it translates.
     pub(super) fn refusal(&self, dml: &str) -> Option<String> {
         self.translated(dml).err().map(|error| error.to_string())

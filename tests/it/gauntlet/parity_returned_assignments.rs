@@ -5,7 +5,10 @@
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
-use super::{harness::execute_ddl, parity_assigned_keys::batch, parity_filled_policies::Engines};
+use super::{
+    harness::execute_ddl, parity_assigned_keys::batch, parity_filled_policies::Engines,
+    parity_insert_stamps,
+};
 use crate::{helpers, helpers::catalogs::BothCatalogs};
 
 const COLUMNS: &str = "tag TEXT, note TEXT";
@@ -81,12 +84,45 @@ fn a_value_kept_from_the_old_row_is_returned() {
 }
 
 #[test]
+fn a_kept_value_is_returned_beside_what_does_not_read_it() {
+    let beside = format!("{STAMP}; NEW.note := 'n'");
+    for fills in [&[STAMP, "NEW.note := NEW.id || '!'"][..], &[beside.as_str()]] {
+        let mut engines = engines(COLUMNS, "INSERT OR UPDATE", fills, "");
+        engines.return_alike("INSERT INTO items VALUES (1, 'a'), (2, NULL) RETURNING *");
+        engines.return_alike("UPDATE items SET tag = 'b' RETURNING *");
+        engines.return_alike("UPDATE items SET tag = 'c' RETURNING *");
+    }
+}
+
+/// Fills the tag of a row whose note asks for it.
+const CONDITIONAL: &str = "CREATE FUNCTION fill() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN NEW.tag := 'filled'; RETURN NEW; END $$;
+     CREATE TRIGGER fill BEFORE INSERT OR UPDATE ON items
+         FOR EACH ROW WHEN (NEW.note = 'fill') EXECUTE FUNCTION fill();";
+
+#[test]
+fn a_delivered_row_returns_as_the_server_sent_it() {
+    for (fills, rest) in
+        [(&[STAMP][..], ""), (&["NEW.tag := NEW.tag || '*'"], ""), (&[], CONDITIONAL)]
+    {
+        for secured in ["", SECURED] {
+            let events = "INSERT OR UPDATE OF tag";
+            let schema = batch("INT", COLUMNS, events, fills, &format!("{rest}{secured}"));
+            let mut engines = Engines::new(&schema, parity_insert_stamps::options());
+            for (delivered, id) in [(false, 1), (true, 2)] {
+                engines.deliver(delivered);
+                engines.return_alike(&format!(
+                    "INSERT INTO items VALUES ({id}, 'a', 'fill'), ({id}0, 'b', 'n') RETURNING *"
+                ));
+                engines.return_alike("UPDATE items SET tag = 'c' RETURNING *");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_condition_decides_which_rows_return_the_value() {
-    let trigger = "CREATE FUNCTION fill() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN NEW.tag := 'filled'; RETURN NEW; END $$;
-         CREATE TRIGGER fill BEFORE INSERT OR UPDATE ON items
-             FOR EACH ROW WHEN (NEW.note = 'fill') EXECUTE FUNCTION fill();";
-    let mut engines = engines(COLUMNS, "INSERT", &[], trigger);
+    let mut engines = engines(COLUMNS, "INSERT", &[], CONDITIONAL);
     engines.return_alike("INSERT INTO items VALUES (1, 'a', 'fill'), (2, 'b', 'n') RETURNING *");
     engines.return_alike("UPDATE items SET tag = 'c' RETURNING *");
     engines.return_alike("UPDATE items SET note = 'fill' WHERE id = 2 RETURNING *");
@@ -109,13 +145,18 @@ fn a_value_neither_row_decides_is_refused() {
     let upsert = "INSERT INTO items (id, tag) VALUES (1, 'a')
         ON CONFLICT (id) DO UPDATE SET tag = excluded.tag";
     let starred = "NEW.tag := NEW.tag || '*'";
+    let copied = format!("{STAMP}; NEW.note := NEW.tag");
     for (fills, dml, column) in [
         (&["NEW.tag := (SELECT max(i.tag) FROM items i)"][..], insert, "tag"),
         (&["NEW.tag := random()::text"][..], insert, "tag"),
         (&["IF TG_OP = 'UPDATE' THEN NEW.note := OLD.tag; END IF"][..], update, "note"),
         (&["IF TG_OP = 'UPDATE' THEN NEW.tag := OLD.tag || NEW.tag; END IF"][..], update, "tag"),
         (&["NEW.note := NEW.tag", STAMP][..], update, "tag"),
+        (&[copied.as_str()][..], update, "tag"),
+        (&[STAMP][..], "UPDATE items SET tag = random()::text", "tag"),
+        (&[STAMP][..], "UPDATE items SET (tag, note) = ('a', 'b')", "tag"),
         (&[starred][..], upsert, "tag"),
+        (&["IF TG_OP = 'UPDATE' THEN NEW.note := 'n'; END IF"][..], upsert, "note"),
     ] {
         let engines = engines(COLUMNS, "INSERT OR UPDATE", fills, "");
         for returning in ["*", column, &format!("(SELECT items.{column})")] {
@@ -132,15 +173,25 @@ fn a_value_neither_row_decides_is_refused() {
     }
 }
 
+#[test]
+fn a_kept_value_is_refused_beside_another_relation() {
+    let engines = engines(COLUMNS, "UPDATE", &[STAMP], "CREATE TABLE other (id INT PRIMARY KEY);");
+    let update = "UPDATE items SET tag = 'a' FROM other WHERE other.id = items.id RETURNING";
+    let refusal = engines.refusal(&format!("{update} items.tag")).expect("refused");
+    assert!(refusal.contains("RETURNING reads tag"), "{refusal}");
+    assert_eq!(engines.refusal(&format!("{update} items.note")), None);
+}
+
 /// SQLite computes a generated column it returns from the row as written.
 #[test]
 fn a_column_generated_from_an_assigned_one_is_refused() {
-    let columns = "tag TEXT, note TEXT GENERATED ALWAYS AS (tag || '!') STORED";
+    let columns = "tag TEXT, note TEXT GENERATED ALWAYS AS (tag || '!') STORED,
+        kept TEXT, beside TEXT GENERATED ALWAYS AS (kept || '!') STORED";
     let engines = engines(columns, "INSERT", &["NEW.tag := NEW.tag || '*'"], "");
     let insert = "INSERT INTO items (id, tag) VALUES (1, 'a') RETURNING";
     let refusal = engines.refusal(&format!("{insert} note")).expect("refused");
     assert!(refusal.contains("RETURNING reads note"), "{refusal}");
-    assert_eq!(engines.refusal(&format!("{insert} id, tag")), None);
+    assert_eq!(engines.refusal(&format!("{insert} id, tag, beside")), None);
 }
 
 /// The view of a policy returns `NULL` for a default the insert left out.
