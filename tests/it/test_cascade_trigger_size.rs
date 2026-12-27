@@ -1,6 +1,12 @@
 //! The size of the triggers running the foreign key actions of one table.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicI32, Ordering},
+    },
+};
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2SqliteOptions;
@@ -12,6 +18,12 @@ use crate::helpers::{
 diesel::define_sql_function! {
     /// Whether the connection applies rows the server delivers.
     fn cascade_delivery() -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
+    /// Opens a marked write for `1`, closes one for `-1` and answers how many
+    /// are open.
+    fn cascade_mark(step: diesel::sql_types::Integer) -> diesel::sql_types::Integer;
 }
 
 /// `parents`, whose rows a policy may hide, referenced by `children` tables
@@ -54,21 +66,41 @@ fn schema(children: usize) -> String {
     )
 }
 
-fn replica(children: usize) -> SqliteConnection {
-    let options = Pg2SqliteOptions::default()
+fn options() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default()
         .with_deployment(deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("cascade_delivery")
         .with_delivery_function("cascade_delivery")
-        .acting_as("app");
+        .acting_as("app")
+}
+
+fn replica(children: usize) -> SqliteConnection {
+    replica_under(children, &options(), Arc::default())
+}
+
+/// A replica translated under `options`, `opened` counting the marked writes
+/// it opens.
+fn replica_under(
+    children: usize,
+    options: &Pg2SqliteOptions,
+    opened: Arc<AtomicI32>,
+) -> SqliteConnection {
     let script = BothCatalogs::default()
         .sql(&schema(children))
         .expect("parse")
-        .translate_to_sql(&options)
+        .translate_to_sql(options)
         .expect("translate");
     let mut connection = SqliteConnection::establish(":memory:").expect("open an in-memory SQLite");
     cascade_delivery_utils::register_nondeterministic_impl(&mut connection, || false)
         .expect("register the delivery function");
+    let mut depth = 0;
+    cascade_mark_utils::register_nondeterministic_impl(&mut connection, move |step: i32| {
+        opened.fetch_add(i32::from(step == 1), Ordering::Relaxed);
+        depth += step;
+        depth
+    })
+    .expect("register the marking function");
     script.register_functions(&mut connection).expect("register the helper functions");
     for statement in script.into_vec() {
         connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
@@ -149,5 +181,51 @@ fn a_referencing_table_adds_its_own_write_to_the_cascade_triggers() {
         assert_eq!(many.keys().collect::<Vec<_>>(), [trigger], "{statement}");
         let added = (many[trigger] - few[trigger]) / 20;
         assert!(added <= most, "{trigger} grows by {added} opcodes per referencing table");
+    }
+}
+
+/// Marking is a program of its own work for SQLite, and cascades following one
+/// another need it once.
+#[test]
+fn cascades_following_one_another_share_one_mark() {
+    let marking = options().with_server_derived_write_function("cascade_mark");
+    let marks = |children: usize, write: &str| {
+        let opened = Arc::new(AtomicI32::new(0));
+        let mut connection = replica_under(children, &marking, Arc::clone(&opened));
+        connection
+            .batch_execute(
+                "CREATE TABLE seen (depth INTEGER);
+                 INSERT INTO parents_rls VALUES (1, 1, 0, NULL);",
+            )
+            .expect("parents");
+        for child in 0..children {
+            connection
+                .batch_execute(&format!(
+                    "INSERT INTO child_{child}_rls VALUES (1, 1, 1, 0);
+                     CREATE TRIGGER seen_update_{child} AFTER UPDATE ON child_{child}_rls
+                     BEGIN INSERT INTO seen VALUES (cascade_mark(0)); END;
+                     CREATE TRIGGER seen_delete_{child} AFTER DELETE ON child_{child}_rls
+                     BEGIN INSERT INTO seen VALUES (cascade_mark(0)); END;"
+                ))
+                .expect("children");
+        }
+        opened.store(0, Ordering::Relaxed);
+        connection.batch_execute(write).expect("write the parent");
+        let seen = query(
+            &mut connection,
+            "SELECT count(*), min(depth), max(depth), cascade_mark(0) FROM seen",
+            [],
+        )
+        .expect("read the depths");
+        let seen: Vec<i64> = (0..4).map(|column| seen[0].get(column)).collect();
+        let written = i64::try_from(children).expect("a small count");
+        assert_eq!(seen, [written, 1, 1, 0], "{write}");
+        opened.load(Ordering::Relaxed)
+    };
+    for write in [
+        "UPDATE parents_rls SET tenant = 3, stamped = 'x' WHERE id = 1",
+        "DELETE FROM parents_rls WHERE id = 1",
+    ] {
+        assert_eq!(marks(150, write), marks(2, write), "{write}");
     }
 }

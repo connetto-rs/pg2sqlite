@@ -108,7 +108,7 @@ WHERE to_tsvector('english', b.title) @@ to_tsquery('needle');
     let joined =
         statements.iter().map(|statement| statement.to_string()).collect::<Vec<_>>().join("\n");
     assert!(
-        joined.contains("b_fts MATCH 'needle'") && !joined.contains("a_fts"),
+        joined.contains("b_title_fts_fts MATCH 'needle'") && !joined.contains("a_fts"),
         "the rewrite should use the relation named by the document, got:\n{joined}"
     );
     let mut connection =
@@ -118,6 +118,54 @@ WHERE to_tsvector('english', b.title) @@ to_tsquery('needle');
             .batch_execute(&statement.to_string())
             .unwrap_or_else(|error| panic!("SQLite rejected emitted SQL: {error}\n{statement}"));
     }
+}
+
+#[test]
+fn a_search_over_columns_of_two_indexes_is_refused() {
+    let error = BothCatalogs::default()
+        .sql(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+             CREATE INDEX docs_title ON docs USING GIN (to_tsvector('english', title));
+             CREATE INDEX docs_body ON docs USING GIN (to_tsvector('english', body));
+             SELECT id FROM docs
+             WHERE to_tsvector('english', title || ' ' || body) @@ to_tsquery('test');",
+        )
+        .expect("parse")
+        .translate(&opts())
+        .expect_err("no index holds the words of both columns")
+        .to_string();
+    assert!(error.contains("`title, body`") && error.contains("not declared"), "{error}");
+}
+
+/// A search reads the narrowest index created by then, so one written between
+/// two indexes runs.
+#[test]
+fn a_search_reads_an_index_created_before_it() {
+    let search = "SELECT id FROM docs WHERE to_tsvector('english', title) @@ to_tsquery('test');";
+    let statements = BothCatalogs::default()
+        .sql(&format!(
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+             CREATE INDEX docs_whole ON docs
+                 USING GIN (to_tsvector('english', title || ' ' || body));
+             {search}
+             CREATE INDEX docs_title ON docs USING GIN (to_tsvector('english', title));
+             {search}"
+        ))
+        .expect("parse")
+        .translate_to_sql(&opts())
+        .expect("translate")
+        .into_vec();
+    let mut connection =
+        diesel::sqlite::SqliteConnection::establish(":memory:").expect("in-memory SQLite");
+    for statement in &statements {
+        connection
+            .batch_execute(statement)
+            .unwrap_or_else(|error| panic!("SQLite rejected emitted SQL: {error}\n{statement}"));
+    }
+    let searches: Vec<&String> =
+        statements.iter().filter(|statement| statement.contains(" MATCH ")).collect();
+    let [first, second] = searches.as_slice() else { panic!("two searches: {searches:?}") };
+    assert!(first.contains("docs_whole_fts") && second.contains("docs_title_fts"), "{searches:?}");
 }
 
 #[test]
