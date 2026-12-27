@@ -1226,7 +1226,7 @@ fn referencing_side<DB: sql_traits::traits::DatabaseLike>(
     let Some(unheld) = unheld.filter(|unheld| unheld.is_checked(key.table, options)) else {
         return Ok(Vec::new());
     };
-    let parts = Parts::of(key, written, written, true, options)?;
+    let parts = Parts::of(key, written, schema, true, options)?;
     let names = key.names();
     let queues = key.constraint.deferral(written) == ConstraintDeferral::InitiallyDeferred;
     let missing = parts.missing_referenced();
@@ -1327,7 +1327,7 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
             &target_object_name(&key.constraint.referenced_table_name()),
             options,
         )?;
-    let parts = Parts::of(key, written, written, parent_backed, options)?;
+    let parts = Parts::of(key, written, schema, parent_backed, options)?;
     let derived = options.get_server_derived_write_function();
     let mut statements = Vec::new();
     let mut queued = Vec::new();
@@ -1698,8 +1698,9 @@ struct Parts {
 }
 
 impl Parts {
-    /// The parts of `key`, its columns read from `written`, its referenced
-    /// rows held in a backing table when `parent_backed`.
+    /// The parts of `key`, its columns read from `written`, its referencing
+    /// rows held in a backing table when `replica` has one, its referenced
+    /// rows when `parent_backed`.
     fn of<DB: sql_traits::traits::DatabaseLike>(
         key: &Key<'_, DB>,
         written: &DB,
