@@ -2,12 +2,13 @@
 //! roles, held by one script whose connections answer the role they act as.
 
 use diesel::SqliteConnection;
-use pg2sqlite::prelude::Pg2SqliteOptions;
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 use sql_traits::structs::Deployment;
 
 use crate::{
     helpers::{
         acting::ActingAs,
+        deployment::{deployment, scalar},
         raw_query::{execute, query_value},
     },
     test_runtime_role::{
@@ -484,4 +485,46 @@ fn a_trigger_body_performing_a_helper_one_role_lacks_is_refused() {
         &options(),
     );
     assert!(error.contains("'bob' gets: permission denied for function mark"), "{error}");
+}
+
+/// PostgreSQL finds the function a view names when the view is created, and
+/// the one a statement names when the statement runs.
+#[test]
+fn a_statement_needs_usage_for_a_call_a_view_makes_without_it() {
+    let schema = "CREATE SCHEMA authz;
+         CREATE FUNCTION authz.lowest() RETURNS INT LANGUAGE sql STABLE AS $$ SELECT 2 $$;
+         CREATE VIEW lowest AS SELECT authz.lowest() AS id;
+         GRANT SELECT ON lowest TO alice, bob;";
+    batch(schema).translate(&options()).expect("the view translates");
+    let error = refusal(&format!("{schema} SELECT authz.lowest();"), &options());
+    assert!(error.contains("called by alice, which lacks USAGE on its schema"), "{error}");
+}
+
+/// PostgreSQL may keep the value of the `IMMUTABLE` call while the setting
+/// changes, however deep the read, and answers the same calls outside it.
+#[test]
+fn a_session_read_two_calls_below_an_immutable_function_is_refused() {
+    let helpers = "
+        CREATE FUNCTION floor_text() RETURNS TEXT LANGUAGE sql STABLE
+            AS $$ SELECT current_setting('app.floor', true) $$;
+        CREATE FUNCTION open() RETURNS BOOLEAN LANGUAGE sql STABLE
+            AS $$ SELECT floor_text() IS NULL $$;
+        CREATE TABLE notes (id INT PRIMARY KEY);
+        ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+        GRANT SELECT ON notes TO alice, bob;
+        CREATE POLICY own ON notes USING (open());";
+    let options = options()
+        .with_deployment(deployment(["alice", "bob"], [scalar("app.floor", "text")]))
+        .with_session_variable(SessionVariableMapping::new("app.floor", "app_floor"));
+    batch(helpers).translate(&options).expect("the stable calls translate");
+    let error = refusal(
+        &format!(
+            "{helpers}
+             CREATE FUNCTION stays_open() RETURNS BOOLEAN LANGUAGE sql IMMUTABLE
+                 AS $$ SELECT open() $$;
+             CREATE POLICY pinned ON notes USING (stays_open());"
+        ),
+        &options,
+    );
+    assert!(error.contains("stays_open") && error.contains("IMMUTABLE"), "{error}");
 }
