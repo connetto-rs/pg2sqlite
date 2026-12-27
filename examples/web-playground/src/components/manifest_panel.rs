@@ -182,7 +182,6 @@ const fn helper_label(kind: HelperKind) -> &'static str {
         HelperKind::ReentryMarker => "trigger reentry marker",
         HelperKind::ForwardingMarker => "row-level security insert forwarding marker",
         HelperKind::TriggerRecords => "rows an AFTER UPDATE trigger reads",
-        HelperKind::DeferredFirings => "deferred constraint trigger firings",
         HelperKind::DeferredChecks => "deferred checks run before commit",
         HelperKind::DeferredBarriers => "barrier failing a commit with firings queued",
         HelperKind::DefinerFrames => "SECURITY DEFINER owners running",

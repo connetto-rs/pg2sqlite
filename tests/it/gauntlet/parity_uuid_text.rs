@@ -165,6 +165,21 @@ fn sqlite_message(parent: Option<Uuid>) -> String {
 }
 
 #[test]
+fn a_trigger_encodes_the_uuid_of_its_row_once() {
+    let translated = BothCatalogs::default()
+        .sql(GUARDED)
+        .expect("parse")
+        .translate_to_sql(&options())
+        .expect("translate")
+        .into_vec();
+    let trigger = translated
+        .iter()
+        .find(|statement| statement.starts_with("CREATE TRIGGER"))
+        .expect("the guard is a trigger");
+    assert_eq!(trigger.matches("hex(").count(), 1, "{trigger}");
+}
+
+#[test]
 fn a_raise_argument_prints_a_blob_uuid_as_postgresql_does() {
     let leading_zero = Uuid::from([
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,

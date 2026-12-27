@@ -1003,6 +1003,29 @@ pub(crate) fn run_as_firing_owner<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
+    let (statements, guarded) =
+        backed_for_firing_owner(function, owner, statements, guard, schema, options)?;
+    Ok(if guarded {
+        framed(&string_literal(owner.name()), statements, Some(guard))
+    } else {
+        statements
+    })
+}
+
+/// [`run_as_firing_owner`] without the frame, for statements whose own writes
+/// belong to the write that fired the trigger, with whether that frame is due.
+///
+/// # Errors
+///
+/// Fails as [`run_as_firing_owner`] does.
+pub(crate) fn backed_for_firing_owner<DB: sql_traits::traits::DatabaseLike>(
+    function: &ObjectName,
+    owner: ActionOwner<'_, DB>,
+    statements: Vec<Statement>,
+    guard: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(Vec<Statement>, bool), Error> {
     let refusal = |table: &DB::Table| {
         format!(
             "trigger function '{function}' runs as '{}', the owner of a SECURITY DEFINER \
@@ -1031,16 +1054,27 @@ pub(crate) fn run_as_firing_owner<DB: sql_traits::traits::DatabaseLike>(
                 &mut raised,
                 guard.clone(),
             )?;
-            return Ok(vec![raised]);
+            return Ok((vec![raised], false));
         }
     }
-    let refusal = |table: &DB::Table| Some(refusal(table));
-    let (statements, guarded) = backed(owner, statements, &refusal, schema, options)?;
-    Ok(if guarded {
-        framed(&string_literal(owner.name()), statements, Some(guard))
-    } else {
-        statements
-    })
+    backed(owner, statements, &|table: &DB::Table| Some(refusal(table)), schema, options)
+}
+
+/// [`run_as_owner`] without the frame, for statements whose own writes belong
+/// to the write that fired the trigger.
+///
+/// # Errors
+///
+/// Fails as [`run_as_owner`] does.
+pub(crate) fn backed_for_definer<DB: sql_traits::traits::DatabaseLike>(
+    function: &DB::Function,
+    owner: ActionOwner<'_, DB>,
+    statements: Vec<Statement>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let refusal = |table: &DB::Table| Some(binding_refusal::<DB>(function, table, owner));
+    Ok(backed(owner, statements, &refusal, schema, options)?.0)
 }
 
 /// `statements` with a frame of `owner` on [`STACK`] around those that raise

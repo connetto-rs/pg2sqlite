@@ -28,7 +28,7 @@ use crate::{
         object_name::last_ident,
         query_builder::single_expr_query,
         shared_helpers::function_argument_exprs,
-        translator_impls::json_value::{is_uuid_blob, uuid_text},
+        translator_impls::json_value::{is_uuid_blob, trigger_row_uuid_text, uuid_text},
     },
     options::TranslationContext,
     prelude::Pg2SqliteOptions,
@@ -296,6 +296,15 @@ fn text_of_uuid<DB: sql_traits::traits::DatabaseLike>(
     let translated = expr.translate_with_warnings(schema, options, emit)?;
     if !is_uuid_blob(expr, schema, options) {
         return Ok(translated);
+    }
+    let reads_trigger_row = matches!(
+        &translated,
+        Expr::CompoundIdentifier(parts)
+            if parts.len() == 2
+                && options.trigger_row(&Expr::Identifier(parts[0].clone())).is_some()
+    );
+    if reads_trigger_row && options.allows_subqueries() {
+        return trigger_row_uuid_text(&translated);
     }
     bind_once("The text of a uuid", [expr], [translated], options, |[value]| uuid_text(value))
 }

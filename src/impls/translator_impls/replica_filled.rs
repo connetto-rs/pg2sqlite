@@ -21,8 +21,8 @@ use sql_traits::{
     traits::{CheckConstraintLike, ColumnLike, TableLike},
 };
 use sqlparser::ast::{
-    CheckConstraint, ColumnDef, ColumnOption, CreateTable, CreateTrigger, DropTrigger, Expr, Ident,
-    ObjectType, Statement, TableConstraint, TriggerPeriod,
+    ColumnDef, ColumnOption, CreateTable, CreateTrigger, DropTrigger, Ident, ObjectType, Statement,
+    TriggerPeriod,
 };
 
 #[cfg(not(feature = "std"))]
@@ -35,8 +35,10 @@ use crate::{
         expr_helpers::is_null,
         object_name::{declared_column_ident, reads_column},
         translator_impls::{
-            check_triggers::{Enforced, Judged, TriggerConstraint},
-            clock_check::{constraint_name, read_through_new},
+            check_triggers::{
+                CheckedTable, Enforced, Judged, Slot, TriggerConstraint, check_slots, without,
+            },
+            clock_check::constraint_name,
             column_option::warn_no_inherit_dropped,
             plpgsql::fold,
             reentry::MaintainedEvent,
@@ -46,7 +48,6 @@ use crate::{
         },
     },
     options::TranslationContext,
-    traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
 
@@ -128,42 +129,15 @@ impl Filled {
         create_table: &'t CreateTable,
         (stored, relation): (Option<&DB::Table>, &str),
         held_checks: &mut [Option<&DB::CheckConstraint>],
-        written: &DB,
-        options: &TranslationContext<'_, DB>,
+        checked: &CheckedTable<'_, '_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<(Cow<'t, CreateTable>, Vec<TriggerConstraint>), Error> {
         if stored.is_none() || (self.columns.is_empty() && !self.after_policies) {
             return Ok((Cow::Borrowed(create_table), Vec::new()));
         }
-        let columns: Vec<&Ident> = create_table.columns.iter().map(|column| &column.name).collect();
-        let reads = |expression: &Expr| -> Vec<Ident> {
-            columns
-                .iter()
-                .filter(|column| reads_column(expression, column))
-                .map(|column| (*column).clone())
-                .collect()
-        };
-        let dropping = options.is_remove_unsupported_check_constraints_enabled();
-        let subquery_free = options.without_subqueries();
-        let check_options = subquery_free.with_catalog_expression();
-        let mut taken = Vec::new();
-        let mut take = |slot: Slot, check: &CheckConstraint| {
-            if check.enforced != Some(false) && self.judges_stored(&reads(&check.expr)) {
-                taken.push(slot);
-            }
-        };
-        for (column_index, column) in create_table.columns.iter().enumerate() {
-            for (option_index, option) in column.options.iter().enumerate() {
-                if let ColumnOption::Check(check) = &option.option {
-                    take(Slot::Column(column_index, option_index), check);
-                }
-            }
-        }
-        for (index, constraint) in create_table.constraints.iter().enumerate() {
-            if let TableConstraint::Check(check) = constraint {
-                take(Slot::Table(index), check);
-            }
-        }
+        let dropping = checked.options.is_remove_unsupported_check_constraints_enabled();
+        let taken =
+            check_slots(create_table, |check| self.judges_stored(&checked.reads(&check.expr)));
         let not_null = self.not_null(create_table);
         if taken.is_empty() && not_null.is_empty() {
             return Ok((Cow::Borrowed(create_table), Vec::new()));
@@ -173,20 +147,18 @@ impl Filled {
         let mut slots = taken;
         for held in held_checks {
             let Some(check) = *held else { continue };
-            let expression = check.expression(written);
-            let reads = reads(expression);
+            let expression = check.expression(checked.written);
+            let reads = checked.reads(expression);
             if !check.is_enforced() || !self.judges_stored(&reads) {
                 continue;
             }
-            let mut condition =
-                match expression.translate_with_warnings(written, &check_options, emit) {
-                    Ok(condition) => condition,
-                    Err(_) if dropping => continue,
-                    Err(error) => return Err(error),
-                };
-            let name = constraint_name(check, written)?;
+            let condition = match checked.condition(expression, emit) {
+                Ok(condition) => condition,
+                Err(_) if dropping => continue,
+                Err(error) => return Err(error),
+            };
+            let name = constraint_name(check, checked.written)?;
             warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", check.no_inherit(), emit);
-            read_through_new(&mut condition, &columns);
             constraints.push(TriggerConstraint {
                 message: crate::write_guard::check_violation(relation, &name),
                 name,
@@ -455,29 +427,6 @@ pub(crate) fn fire_fills_first(translated: &mut [Vec<Statement>]) {
     for (unit, position, again) in refired.into_iter().rev() {
         translated[unit].splice(position..position, again);
     }
-}
-
-/// `create_table` without the constraints at `slots`.
-fn without(create_table: &CreateTable, mut slots: Vec<Slot>) -> CreateTable {
-    let mut kept = create_table.clone();
-    // Last first, so every earlier slot keeps its position.
-    slots.sort_unstable();
-    for slot in slots.into_iter().rev() {
-        match slot {
-            Slot::Column(column, option) => drop(kept.columns[column].options.remove(option)),
-            Slot::Table(index) => drop(kept.constraints.remove(index)),
-        }
-    }
-    kept
-}
-
-/// Where a constraint sits in its table's definition.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Slot {
-    /// The option at `.1` of the column at `.0`.
-    Column(usize, usize),
-    /// The entry at `.0` of the constraint list.
-    Table(usize),
 }
 
 /// The expression `column` is generated from, when it is generated.
