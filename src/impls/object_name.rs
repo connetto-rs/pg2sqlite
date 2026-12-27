@@ -416,6 +416,8 @@ fn normalize_relation_name_for_sqlite<DB: sql_traits::traits::DatabaseLike>(
     }
     if (parts.explicit_schema.is_some() || permanent_declaration)
         && let Some(identifier) = parts.object_part.as_ident()
+        && (schema.tables().any(TableLike::is_temporary)
+            || schema.views().any(ViewLike::is_temporary))
         && (schema.tables().any(|table| {
             identifiers_match(
                 table.table_name(),

@@ -264,12 +264,16 @@ pub(crate) fn action_owned_tables<'s, DB: sql_traits::traits::DatabaseLike>(
     let mut learned = BTreeMap::new();
     let mut tables = Vec::new();
     for table in schema.tables() {
-        if invoker_triggers(table, schema, options)?.is_empty() {
+        let key = super::trigger_slots::TableKey::from(table);
+        let cached = kept.as_ref().and_then(|kept| kept.get(&key)).copied();
+        if cached == Some(false) {
+            continue;
+        }
+        if cached.is_none() && invoker_triggers(table, schema, options)?.is_empty() {
+            learned.insert(key, false);
             continue;
         }
         let Some(owner) = action_owner(table, schema, options)? else { continue };
-        let key = super::trigger_slots::TableKey::from(table);
-        let cached = kept.as_ref().and_then(|kept| kept.get(&key)).copied();
         let receives = if let Some(receives) = cached {
             receives
         } else {
@@ -453,11 +457,13 @@ fn running_owners<'s, DB: sql_traits::traits::DatabaseLike>(
         }
     };
     let runs_in_triggers = |function: &DB::Function| {
-        returns_trigger(function, schema)
-            || function.stored_language().as_deref() == Some("plpgsql")
+        function.stored_language().as_deref() == Some("plpgsql")
+            || returns_trigger(function, schema)
     };
-    for function in schema.functions().filter(|function| runs_in_triggers(function)) {
-        if let Ok(Some(owner)) = definer_owner(function, schema) {
+    for function in schema.functions() {
+        if let Ok(Some(owner)) = definer_owner(function, schema)
+            && runs_in_triggers(function)
+        {
             add(owner);
         }
     }

@@ -121,9 +121,9 @@ impl KeyClasses {
         self.classes.get(&written).copied()
     }
 
-    /// The keys `class` binds.
-    pub(crate) fn bound(&self, class: usize) -> &BoundKeys {
-        &self.bound[class]
+    /// Gives the schema at `written` the class `class`, whose keys it binds.
+    pub(crate) fn class_as(&mut self, written: usize, class: usize) {
+        self.classes.insert(written, class);
     }
 
     /// Classes the schema at `written`, which binds `keys`.
@@ -373,8 +373,9 @@ impl<V> KeptByTriggers<V> {
     }
 }
 
-/// Whether each table receives foreign key actions past its guards, the
-/// triggers deciding whom an action's triggers run as.
+/// Whether each table with invoker triggers receives foreign key actions past
+/// its guards, `false` for a table without one, the triggers deciding whom an
+/// action's triggers run as.
 pub(crate) type KeyActionReceivers = KeptByTriggers<BTreeMap<TableKey, bool>>;
 
 impl KeyActionReceivers {
