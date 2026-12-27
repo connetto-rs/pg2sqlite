@@ -10,7 +10,7 @@ use sql_traits::{
     errors::ReturnedValuesError,
     structs::{PolicyClause, ReturnedValue, RowStatement},
 };
-use sqlparser::ast::{CreateTrigger, Expr, ObjectName};
+use sqlparser::ast::{CreateTrigger, Expr, Function, ObjectName};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -82,6 +82,91 @@ pub(crate) struct BatchCache {
     pub(crate) keys: KeptKeys,
     /// Where each schema's foreign keys sit among them.
     pub(crate) key_indexes: KeyIndexes,
+    /// What calls reading no row expand to.
+    pub(crate) expansions: KeptExpansions,
+}
+
+/// The role a call is made or a body runs as, by address.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum KeptOwner {
+    /// A declared role.
+    Declared(usize),
+    /// The owner of a table whose owner is undeclared.
+    Undeclared,
+}
+
+/// A call reading no row, with all its expansion reads.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ExpansionKey {
+    pub(crate) call: Function,
+    pub(crate) caller: Option<KeptOwner>,
+    /// The addresses of the functions whose bodies the call is expanded into,
+    /// outermost first.
+    pub(crate) expanding: Vec<usize>,
+    /// Whether a call returning a set stays as written.
+    pub(crate) keep_sets: bool,
+    pub(crate) context: ExpansionContext,
+}
+
+/// What the expansion of a call reading no row reads of the context
+/// translating it, a role, a schema and a function by its address.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ExpansionContext {
+    pub(crate) role_in_force: Option<String>,
+    pub(crate) settled: bool,
+    pub(crate) running_as: Option<KeptOwner>,
+    pub(crate) firing_roles: Option<RoleSet>,
+    pub(crate) tests_firing_roles: bool,
+    /// Whether the expression holding the call is stored with its names
+    /// already found.
+    pub(crate) stored_expression: bool,
+    /// The functions being translated in place of a call, innermost first.
+    pub(crate) translating: Vec<usize>,
+    pub(crate) written_schema: Option<usize>,
+    pub(crate) schema_is_complete: bool,
+    pub(crate) subqueries_allowed: bool,
+    pub(crate) literal_casts_normalized: Option<bool>,
+}
+
+/// What a call expands to.
+#[derive(Clone)]
+pub(crate) struct KeptExpansion {
+    /// `None` for a body reading relations.
+    pub(crate) expression: Option<Expr>,
+    /// Whether the expression leaves a call to a function whose body reads
+    /// relations as written.
+    pub(crate) left_reading: bool,
+}
+
+/// The expansions of the calls to each helper, by the addresses of the schema
+/// and the helper.
+#[derive(Default, Clone)]
+pub(crate) struct KeptExpansions(BTreeMap<(usize, usize), Vec<(ExpansionKey, KeptExpansion)>>);
+
+impl KeptExpansions {
+    /// What is kept for the call `key` to the helper at `helper` against
+    /// `schema`.
+    pub(crate) fn of(
+        &self,
+        schema: usize,
+        helper: usize,
+        key: &ExpansionKey,
+    ) -> Option<&KeptExpansion> {
+        let kept = self.0.get(&(schema, helper))?;
+        kept.iter().find_map(|(kept, expansion)| (kept == key).then_some(expansion))
+    }
+
+    /// Keeps `expansion` for the call `key` to the helper at `helper` against
+    /// `schema`, which keeps none yet.
+    pub(crate) fn keep(
+        &mut self,
+        schema: usize,
+        helper: usize,
+        key: ExpansionKey,
+        expansion: KeptExpansion,
+    ) {
+        self.0.entry((schema, helper)).or_default().push((key, expansion));
+    }
 }
 
 impl BatchCache {
@@ -121,9 +206,9 @@ impl KeyClasses {
         self.classes.get(&written).copied()
     }
 
-    /// The keys `class` binds.
-    pub(crate) fn bound(&self, class: usize) -> &BoundKeys {
-        &self.bound[class]
+    /// Gives the schema at `written` the class `class`, whose keys it binds.
+    pub(crate) fn class_as(&mut self, written: usize, class: usize) {
+        self.classes.insert(written, class);
     }
 
     /// Classes the schema at `written`, which binds `keys`.
@@ -373,8 +458,9 @@ impl<V> KeptByTriggers<V> {
     }
 }
 
-/// Whether each table receives foreign key actions past its guards, the
-/// triggers deciding whom an action's triggers run as.
+/// Whether each table with invoker triggers receives foreign key actions past
+/// its guards, `false` for a table without one, the triggers deciding whom an
+/// action's triggers run as.
 pub(crate) type KeyActionReceivers = KeptByTriggers<BTreeMap<TableKey, bool>>;
 
 impl KeyActionReceivers {

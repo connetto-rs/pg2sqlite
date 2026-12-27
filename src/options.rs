@@ -1247,6 +1247,68 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             || shared.is_some_and(|shared| shared.is_read_by(query))
     }
 
+    /// What the expansion of a call reading no row reads of this context,
+    /// `None` for one whose expansions are not kept.
+    pub(crate) fn expansion_context(&self) -> Option<crate::impls::batch_cache::ExpansionContext> {
+        use crate::impls::{batch_cache::address, translator_impls::definer::ActionOwner};
+
+        // Every field is named, so that a new one is kept or left out here.
+        let Self {
+            // The role in force is all that differs within a batch.
+            options: _,
+            // An expansion reads nothing of them that changes within a batch.
+            catalogs: _,
+            // A call reading no row names no relation, `WITH` item or trigger
+            // row.
+            scope: _,
+            outer: _,
+            with: _,
+            locked: _,
+            locks_whole_query: _,
+            withheld: _,
+            // Read by `is_stored_expression`.
+            variables: _,
+            trigger_rows: _,
+            declaration: _,
+            parameter_types,
+            schema_is_complete,
+            subqueries_allowed,
+            literal_casts_normalized,
+            written_schema,
+            // Bodies expand to no key check.
+            body_key_schema: _,
+            running_as,
+            // Rewrites the statements an expansion is written in.
+            dispatcher_owner: _,
+            inlined_body,
+            trigger_catalog: _,
+            firing_roles,
+            tests_firing_roles,
+            // Only a body reading relations reaches these.
+            inserting_into: _,
+            helper_sets: _,
+            stored_triggers: _,
+            parameter_sink,
+            settled,
+        } = self;
+        (parameter_types.is_empty() && parameter_sink.is_none()).then(|| {
+            crate::impls::batch_cache::ExpansionContext {
+                role_in_force: self.role_in_force().map(str::to_owned),
+                settled: *settled,
+                running_as: running_as.map(ActionOwner::kept),
+                firing_roles: firing_roles.cloned(),
+                tests_firing_roles: *tests_firing_roles,
+                stored_expression: self.is_stored_expression(),
+                translating: inlined_body
+                    .map_or_else(Vec::new, |body| body.chain().map(address).collect()),
+                written_schema: written_schema.map(address),
+                schema_is_complete: *schema_is_complete,
+                subqueries_allowed: *subqueries_allowed,
+                literal_casts_normalized: *literal_casts_normalized,
+            }
+        })
+    }
+
     /// The helper sets the `WITH` of the enclosing guard holds, `None` outside
     /// a guard judging the stored row.
     pub(crate) const fn shared_sets(&self) -> Option<&'a SharedSets> {

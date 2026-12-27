@@ -53,10 +53,11 @@ use sqlparser::{
     ast::{
         ArgMode, BinaryOperator, CaseWhen, CastKind, Cte, DataType, Expr, Function, FunctionArg,
         FunctionArgExpr, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
-        FunctionSecurity, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName,
+        FunctionSecurity, GroupByExpr, Ident, InTarget, JoinConstraint, JoinOperator, ObjectName,
         ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
         Statement, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins,
-        UnaryOperator, Value, Visitor, VisitorMut, With, helpers::attached_token::AttachedToken,
+        UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut, With,
+        helpers::attached_token::AttachedToken,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -68,7 +69,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        batch_cache::{Returned, address},
+        batch_cache::{ExpansionKey, KeptExpansion, Returned, address},
         bind_once::is_atomic,
         expr_helpers::is_null,
         object_name::{
@@ -507,10 +508,7 @@ fn expanded_expression<'s, DB: sql_traits::traits::DatabaseLike>(
     let returned = returned_type(&call.name, helper, schema).ok()?;
     let mut inliner =
         Inliner { schema, options, expanding: Vec::new(), keep_sets: false, left_reading: false };
-    match inliner.call(call, helper, caller).ok()? {
-        Expansion::Expression(expanded) => Some((expanded, returned)),
-        Expansion::Rows(_) => None,
-    }
+    Some((inliner.expression(call, helper, caller).ok()??, returned))
 }
 
 /// Writes each condition `body` decides as its value and drops the branches
@@ -580,6 +578,29 @@ fn calling_role<'s, DB: sql_traits::traits::DatabaseLike>(
     Ok(session_variable::acting_role(schema, options)?.map(ActionOwner::Declared))
 }
 
+/// Whether `call` names no column and holds no query and no placeholder.
+fn reads_no_row(call: &Function) -> bool {
+    if matches!(call.args, FunctionArguments::Subquery(_)) {
+        return false;
+    }
+    walk_expressions(call, |expr| {
+        match expr {
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::CompoundFieldAccess { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists { .. }
+            | Expr::In { target: InTarget::Subquery(_), .. }
+            | Expr::Function(Function { args: FunctionArguments::Subquery(_), .. })
+            | Expr::Value(ValueWithSpan { value: Value::Placeholder(_), .. }) => {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    })
+    .is_continue()
+}
+
 /// Expands calls to declared functions, the functions being expanded kept to
 /// refuse a cycle.
 struct Inliner<'s, 'o, DB: sql_traits::traits::DatabaseLike> {
@@ -607,8 +628,98 @@ enum Expansion<'s, DB: sql_traits::traits::DatabaseLike> {
 }
 
 impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
-    /// `call` to `helper`, made as `caller`, as what it expands to.
+    /// `call` to `helper`, made as `caller`, as what it expands to, the
+    /// expression a call reading no row expands to being kept for the batch.
+    /// The rows of a body reading relations are expanded anew.
     fn call(
+        &mut self,
+        call: &Function,
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+    ) -> Result<Expansion<'s, DB>, Error> {
+        let key = self.expansion_key(call, caller);
+        match key.as_ref().and_then(|key| self.kept(helper, key)) {
+            Some(KeptExpansion { expression: Some(expression), .. }) => {
+                Ok(Expansion::Expression(expression))
+            }
+            Some(_) => self.expanded_call(call, helper, caller),
+            None => self.expanded_and_kept(call, helper, caller, key),
+        }
+    }
+
+    /// The expression [`Self::call`] answers, `None` for a body reading
+    /// relations.
+    fn expression(
+        &mut self,
+        call: &Function,
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+    ) -> Result<Option<Expr>, Error> {
+        let key = self.expansion_key(call, caller);
+        if let Some(kept) = key.as_ref().and_then(|key| self.kept(helper, key)) {
+            return Ok(kept.expression);
+        }
+        Ok(match self.expanded_and_kept(call, helper, caller, key)? {
+            Expansion::Expression(expression) => Some(expression),
+            Expansion::Rows(_) => None,
+        })
+    }
+
+    /// What is kept for the call `key` to `helper`.
+    fn kept(&mut self, helper: &DB::Function, key: &ExpansionKey) -> Option<KeptExpansion> {
+        let cache = self.options.batch_cache().borrow();
+        let kept = cache.expansions.of(address(self.schema), address(helper), key)?;
+        self.left_reading |= kept.left_reading;
+        Some(kept.clone())
+    }
+
+    /// [`Self::expanded_call`], kept under `key` where there is one.
+    fn expanded_and_kept(
+        &mut self,
+        call: &Function,
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+        key: Option<ExpansionKey>,
+    ) -> Result<Expansion<'s, DB>, Error> {
+        let Some(key) = key else { return self.expanded_call(call, helper, caller) };
+        let left_before = core::mem::take(&mut self.left_reading);
+        let expansion = self.expanded_call(call, helper, caller)?;
+        let expression = match &expansion {
+            Expansion::Expression(expression) => Some(expression.clone()),
+            Expansion::Rows(_) => None,
+        };
+        let kept = KeptExpansion { expression, left_reading: self.left_reading };
+        self.options.batch_cache().borrow_mut().expansions.keep(
+            address(self.schema),
+            address(helper),
+            key,
+            kept,
+        );
+        self.left_reading |= left_before;
+        Ok(expansion)
+    }
+
+    /// What the expansion of `call`, made as `caller`, is kept by, `None` for
+    /// a call reading a row and where the batch keeps nothing.
+    fn expansion_key(
+        &self,
+        call: &Function,
+        caller: Option<ActionOwner<'s, DB>>,
+    ) -> Option<ExpansionKey> {
+        if !self.options.batch_cache().borrow().holds(address(self.schema)) || !reads_no_row(call) {
+            return None;
+        }
+        Some(ExpansionKey {
+            call: call.clone(),
+            caller: caller.map(ActionOwner::kept),
+            expanding: self.expanding.iter().map(|function| address(*function)).collect(),
+            keep_sets: self.keep_sets,
+            context: self.options.expansion_context()?,
+        })
+    }
+
+    /// [`Self::call`], expanded anew.
+    fn expanded_call(
         &mut self,
         call: &Function,
         helper: &'s DB::Function,
@@ -1115,8 +1226,8 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
         })
     }
 
-    /// What a call nested in the expression being expanded is written as,
-    /// once `expansion` expanded it, `None` leaving it as written.
+    /// What `call` to `helper`, nested in the expression being expanded and
+    /// made as `caller`, is written as, `None` leaving it as written.
     ///
     /// A body reading relations is the PostgreSQL query it runs where the
     /// expression is only checked. Where the expression is translated, the
@@ -1124,17 +1235,23 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
     /// it as the role translating the expression, and is recorded in
     /// `left_reading` for [`Self::call`] to read the `SECURITY DEFINER` body
     /// holding it as a body reading relations, translated as its owner.
-    fn place(&mut self, expansion: Expansion<'s, DB>) -> Option<Expr> {
-        match expansion {
-            Expansion::Expression(expanded) => Some(expanded),
-            Expansion::Rows(rows) if self.keep_sets => {
-                Some(Expr::Subquery(Box::new(rows.into_query(false, self.schema))))
-            }
-            Expansion::Rows(_) => {
-                self.left_reading = true;
-                None
-            }
+    fn place(
+        &mut self,
+        call: &Function,
+        helper: &'s DB::Function,
+        caller: Option<ActionOwner<'s, DB>>,
+    ) -> Result<Option<Expr>, Error> {
+        if self.keep_sets {
+            return Ok(Some(match self.call(call, helper, caller)? {
+                Expansion::Expression(expanded) => expanded,
+                Expansion::Rows(rows) => {
+                    Expr::Subquery(Box::new(rows.into_query(false, self.schema)))
+                }
+            }));
         }
+        let expanded = self.expression(call, helper, caller)?;
+        self.left_reading |= expanded.is_none();
+        Ok(expanded)
     }
 
     /// Expands every call `body` makes to a declared function, running as
@@ -1149,9 +1266,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
                     {
                         Ok(None)
                     }
-                    Some(helper) => {
-                        self.call(call, helper, role).map(|expansion| self.place(expansion))
-                    }
+                    Some(helper) => self.place(call, helper, role),
                     None => Ok(None),
                 }
             });

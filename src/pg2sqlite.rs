@@ -793,8 +793,8 @@ impl<DB: crate::catalog::Catalog> Snapshots<DB> {
 
     /// Settles [`Self::key_bindings`] once every event is known, reading the
     /// keys of a snapshot only past a statement of `statements`, the batch,
-    /// that can change them, and classing in `classes` each snapshot that
-    /// starts a run of equal keys.
+    /// that can change them, and classing in `classes` every snapshot a body
+    /// binds against, those of the declarations included.
     ///
     /// # Errors
     ///
@@ -805,27 +805,35 @@ impl<DB: crate::catalog::Catalog> Snapshots<DB> {
         classes: &mut KeyClasses,
     ) -> Result<(), crate::errors::Error> {
         let mut settled: Vec<Rc<DB>> = Vec::with_capacity(2 * self.events.len());
-        // The last settled snapshot with the class of its keys, and how many
-        // statements of the batch the last snapshot holds.
+        // The snapshot starting the last run of equal keys with their class,
+        // and how many statements of the batch the last snapshot holds.
         let mut bound: Option<(Rc<DB>, usize)> = None;
         let mut held = 0;
-        let sides = self
-            .events
-            .iter()
-            .flat_map(|event| [(event.index, &event.before), (event.index + 1, &event.after)]);
-        for (holds, snapshot) in sides {
+        let events = self.events.iter().flat_map(|event| {
+            [(event.index, &event.before, true), (event.index + 1, &event.after, true)]
+        });
+        let declarations = self.declarations.iter().map(|(index, snapshot)| {
+            let holds_statement = matches!(statements[*index], Statement::CreateView(_));
+            (index + usize::from(holds_statement), snapshot, false)
+        });
+        let mut snapshots: Vec<_> = events.chain(declarations).collect();
+        snapshots.sort_by_key(|(holds, ..)| *holds);
+        for (holds, snapshot, of_event) in snapshots {
             let since = core::mem::replace(&mut held, holds);
             let shared = match bound.take() {
-                Some(last) if statements[since..holds].iter().all(keeps_bound_keys) => last,
+                Some(last) if statements[since..holds].iter().all(keeps_bound_keys) => {
+                    classes.class_as(address(&**snapshot), last.1);
+                    last
+                }
                 last => {
-                    let keys = BoundKeys::of(&**snapshot)?;
-                    match last {
-                        Some((last, class)) if *classes.bound(class) == keys => (last, class),
-                        _ => (Rc::clone(snapshot), classes.classify(address(snapshot), keys)),
-                    }
+                    let class = classes.classify(address(&**snapshot), BoundKeys::of(&**snapshot)?);
+                    last.filter(|(_, last)| *last == class)
+                        .unwrap_or_else(|| (Rc::clone(snapshot), class))
                 }
             };
-            settled.push(Rc::clone(&shared.0));
+            if of_event {
+                settled.push(Rc::clone(&shared.0));
+            }
             bound = Some(shared);
         }
         let mut sides = settled.into_iter();
@@ -853,6 +861,9 @@ fn keeps_bound_keys(statement: &Statement) -> bool {
         | Statement::AlterRole { .. }
         | Statement::GrantRole(_)
         | Statement::Grant(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
         | Statement::Comment { .. }
         | Statement::AlterFunction(AlterFunction {
             operation: AlterFunctionOperation::OwnerTo(_) | AlterFunctionOperation::Actions { .. },
@@ -2098,6 +2109,8 @@ impl Pg2Sqlite {
         let left_to_server = if initial_schema.is_some() {
             Ok(Vec::new())
         } else {
+            // The batch cache keeps answers against the schema written.
+            let context = context.with_written_schema(&*schema);
             crate::impls::derived_writes::reads_left_to_server(&*schema, &sources, &context)
         };
         context.batch_cache().borrow_mut().forget();
@@ -2818,5 +2831,65 @@ impl Pg2Sqlite {
                 })?;
 
         stmts.iter().map(|stmt| self.reverse_translate(stmt, schema, options)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pg2Sqlite, address};
+    use crate::options::Pg2SqliteOptions;
+
+    /// Classes the keys of `sql`, a batch, and answers the class of each
+    /// schema its triggers and views bind against, those of the declarations
+    /// first.
+    fn classes(sql: &str) -> Vec<Option<usize>> {
+        let translator = Pg2Sqlite::default().sql(sql).expect("the batch parses");
+        let prepared = translator
+            .prepare_schema(&Pg2SqliteOptions::default(), None, Pg2Sqlite::local(None))
+            .expect("the batch prepares");
+        let snapshots = &prepared.snapshots;
+        let declared = snapshots.declarations.iter().map(|(_, schema)| schema);
+        let sides = snapshots.events.iter().flat_map(|event| [&event.before, &event.after]);
+        declared.chain(sides).map(|schema| prepared.key_classes.class(address(&**schema))).collect()
+    }
+
+    /// A body bound against any of them reads the captures the others keep.
+    #[test]
+    fn every_schema_bodies_bind_against_is_classed_by_its_keys() {
+        let classes = classes(
+            "CREATE TABLE parent (id INT PRIMARY KEY);
+             CREATE TABLE child (id INT PRIMARY KEY, parent_id INT REFERENCES parent (id));
+             CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RETURN NEW; END $$;
+             CREATE TRIGGER on_parent BEFORE INSERT ON parent
+               FOR EACH ROW EXECUTE FUNCTION touch();
+             INSERT INTO parent VALUES (1);
+             CREATE VIEW parents AS SELECT id FROM parent;
+             CREATE TRIGGER on_child BEFORE INSERT ON child
+               FOR EACH ROW EXECUTE FUNCTION touch();",
+        );
+        assert!(classes.len() > 3, "{classes:?}");
+        assert!(classes.iter().all(Option::is_some), "{classes:?}");
+        let declared = &classes[..3];
+        assert!(declared.iter().all(|class| *class == declared[0]), "{classes:?}");
+    }
+
+    /// A key declared between two triggers parts what binds before it from
+    /// what binds after it.
+    #[test]
+    fn a_key_declared_between_two_triggers_parts_their_classes() {
+        let classes = classes(
+            "CREATE TABLE parent (id INT PRIMARY KEY);
+             CREATE TABLE child (id INT PRIMARY KEY, parent_id INT);
+             CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RETURN NEW; END $$;
+             CREATE TRIGGER on_parent BEFORE INSERT ON parent
+               FOR EACH ROW EXECUTE FUNCTION touch();
+             ALTER TABLE child ADD FOREIGN KEY (parent_id) REFERENCES parent (id);
+             CREATE TRIGGER on_child BEFORE INSERT ON child
+               FOR EACH ROW EXECUTE FUNCTION touch();",
+        );
+        assert_eq!(classes[..2], [Some(0), Some(1)], "{classes:?}");
+        assert!(classes.iter().all(Option::is_some), "{classes:?}");
     }
 }
