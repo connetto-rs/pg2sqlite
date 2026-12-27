@@ -913,7 +913,7 @@ struct Mirrored {
 
 /// The overlay copies of the triggers on each overlaid table's storage,
 /// followed through a batch so that a trigger dropped takes its copies.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OverlayMirrors {
     /// The copies of each live trigger, by folded trigger name.
     copies: BTreeMap<String, Vec<ObjectName>>,

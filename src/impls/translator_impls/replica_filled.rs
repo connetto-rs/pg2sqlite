@@ -29,6 +29,7 @@ use sqlparser::ast::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
+    history::transactions::{Checkpoints, Outline},
     impls::{
         derived_writes::{fillers, replica_filled},
         emitted_namespace::key,
@@ -387,8 +388,9 @@ pub(crate) fn refuse_moved_row<DB: sql_traits::traits::DatabaseLike>(
 /// or when a change of the table creates it anew. The triggers created with
 /// the table enforce its constraints, which PostgreSQL judges after the
 /// policies, so they stay behind the guard.
-pub(crate) fn fire_fills_first(translated: &mut [Vec<Statement>]) {
+pub(crate) fn fire_fills_first(translated: &mut [Vec<Statement>], outline: &Outline) {
     let mut live: Vec<&CreateTrigger> = Vec::new();
+    let mut checkpoints = Checkpoints::new(outline);
     let mut refired: Vec<(usize, usize, Vec<Statement>)> = Vec::new();
     for (unit, statements) in translated.iter().enumerate() {
         let mut tables: Vec<String> = Vec::new();
@@ -445,6 +447,7 @@ pub(crate) fn fire_fills_first(translated: &mut [Vec<Statement>]) {
                 _ => {}
             }
         }
+        checkpoints.follow(unit, &mut live);
     }
     for (unit, position, again) in refired.into_iter().rev() {
         translated[unit].splice(position..position, again);

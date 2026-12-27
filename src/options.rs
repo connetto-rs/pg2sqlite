@@ -302,6 +302,13 @@ pub(crate) fn names_temporary_table<DB: sql_traits::traits::DatabaseLike>(
         .is_ok_and(|table| table.is_some_and(TableLike::is_temporary))
 }
 
+/// The part of [`PrewalkCatalogs`] that follows the statements translated.
+#[derive(Clone)]
+pub(crate) struct FollowedCatalogs {
+    table_triggers: Vec<Rc<TableTrigger>>,
+    fts_indexes: Vec<FtsIndex>,
+}
+
 /// The script-wide facts a pass before translation collects, shared by every
 /// [`TranslationContext`] derived for a query so a child costs no copying.
 #[derive(Default, Clone)]
@@ -1875,6 +1882,21 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         follow_table_triggers(&mut self.catalogs.to_mut().table_triggers, statement);
     }
 
+    /// What the statements translated so far leave, for [`Self::return_to`].
+    pub(crate) fn followed(&self) -> FollowedCatalogs {
+        FollowedCatalogs {
+            table_triggers: self.catalogs.table_triggers.clone(),
+            fts_indexes: self.catalogs.fts_indexes.clone(),
+        }
+    }
+
+    /// Puts back what held where a rollback returns to.
+    pub(crate) fn return_to(&mut self, followed: FollowedCatalogs) {
+        let catalogs = self.catalogs.to_mut();
+        catalogs.table_triggers = followed.table_triggers;
+        catalogs.fts_indexes = followed.fts_indexes;
+    }
+
     pub(crate) fn seed_table_triggers(&mut self, schema: Option<&DB>) -> Vec<Rc<TableTrigger>> {
         if let Some(schema) = schema {
             for trigger in schema.triggers() {
@@ -1892,13 +1914,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn settle_batch_triggers(
         &mut self,
         statements: &[sqlparser::ast::Statement],
+        outline: &crate::history::transactions::Outline,
         seeded: &[Rc<TableTrigger>],
     ) {
         let mut triggers = seeded.to_vec();
-        for statement in statements {
+        let mut checkpoints = crate::history::transactions::Checkpoints::new(outline);
+        for (index, statement) in statements.iter().enumerate() {
             follow_table_triggers(&mut triggers, statement);
+            checkpoints.follow(index, &mut triggers);
         }
-        self.catalogs.to_mut().batch_triggers = triggers;
+        self.catalogs.to_mut().batch_triggers = checkpoints.finish(triggers);
     }
 
     /// Records every trigger of `seeded`, the schema the batch starts from,

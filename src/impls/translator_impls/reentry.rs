@@ -360,7 +360,7 @@ fn is_temporary_marker(name: &ObjectName) -> bool {
 
 /// The marker tables the replica has, followed through a batch so that each
 /// statement creates the marker tables it names.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MarkerTables {
     /// Created by a statement of the batch, by folded marker table name.
     created: BTreeSet<TableKey>,

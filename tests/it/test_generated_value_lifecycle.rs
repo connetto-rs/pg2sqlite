@@ -402,3 +402,18 @@ FOR EACH ROW EXECUTE FUNCTION partial_failure();"
         retained_values
     );
 }
+
+#[test]
+fn a_dispatcher_rolled_back_is_created_again_with_its_trigger() {
+    let schema = loop_schema(
+        "PERFORM check_generated(candidate.id) FROM candidates candidate ORDER BY candidate.id;",
+        PER_ROW_HELPER,
+    );
+    let (tables, trigger) = schema.split_at(schema.find("CREATE TRIGGER").expect("a trigger"));
+    let (mut connection, calls) =
+        replica(&format!("{tables} BEGIN; {trigger} ROLLBACK; {trigger}"));
+    seed_candidates(&mut connection);
+    insert_input(&mut connection, 1).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_empty_store(&mut connection);
+}

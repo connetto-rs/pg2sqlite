@@ -167,6 +167,9 @@ mod parity_fts_joins;
 #[path = "gauntlet/parity_trigger_order.rs"]
 mod parity_trigger_order;
 
+#[path = "gauntlet/parity_rolled_back_triggers.rs"]
+mod parity_rolled_back_triggers;
+
 #[path = "gauntlet/parity_maintenance_reentry.rs"]
 mod parity_maintenance_reentry;
 

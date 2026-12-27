@@ -221,6 +221,22 @@ pub fn apply(connection: &mut PgConnection, script: &str) -> QueryResult<()> {
     connection.batch_execute(script)
 }
 
+/// Runs each statement of `script` alone, so its transaction statements reach
+/// as far as they are written to, where [`apply`] runs every statement of its
+/// script in one implicit transaction.
+///
+/// # Errors
+///
+/// Returns the error PostgreSQL raised.
+///
+/// # Panics
+///
+/// Panics when `script` does not parse.
+pub fn apply_each(connection: &mut PgConnection, script: &str) -> QueryResult<()> {
+    let parsed = pg2sqlite::prelude::Pg2Sqlite::default().sql(script).expect("parse");
+    parsed.source_statements().try_for_each(|statement| apply(connection, statement.text()))
+}
+
 /// Sets the session variable the policies read.
 ///
 /// # Panics

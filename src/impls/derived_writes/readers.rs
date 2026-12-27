@@ -28,6 +28,7 @@ use super::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
+    history::transactions::Outline,
     impls::{
         object_name::{last_ident, last_ident_value_or_display},
         role_set::{RoleSet, covers_every},
@@ -136,13 +137,13 @@ fn read_triggers<'a, DB: sql_traits::traits::DatabaseLike>(
 /// be read, and as [`OffReplica::of`] does.
 pub(crate) fn reads_left_to_server<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
-    statements: &[Statement],
+    (statements, outline): (&[Statement], &Outline),
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<TranslationWarning>, Error> {
     if !leaves_key_actions(options) && options.get_runtime_role_function().is_none() {
         return Ok(Vec::new());
     }
-    stale_reads(schema, &live_triggers(statements), options)
+    stale_reads(schema, &live_triggers(statements, outline), options)
 }
 
 /// Whether the replica leaves foreign key actions writing rows to the server.

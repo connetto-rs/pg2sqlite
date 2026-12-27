@@ -4,6 +4,8 @@
 //! covers it or by a transaction still open at the end of the batch, and the
 //! statements that survive are exactly the ones the batch commits.
 
+use alloc::collections::BTreeMap;
+
 use sqlparser::ast::{Ident, Statement};
 
 use super::StatementId;
@@ -32,10 +34,16 @@ pub(crate) struct Outline {
     transactions: Vec<Option<TransactionId>>,
     /// Whether an explicit transaction is open as each statement starts.
     open_before: Vec<bool>,
+    /// The statement whose end each rollback returns the batch to.
+    returns_to: BTreeMap<usize, usize>,
+    /// The statement opening the transaction the batch leaves open.
+    left_open_at: Option<usize>,
 }
 
 struct Frame {
     name: Option<Ident>,
+    /// The statement opening the transaction or declaring the savepoint.
+    opened_at: usize,
     start: usize,
 }
 
@@ -50,6 +58,7 @@ impl Outline {
         let mut pending: Vec<usize> = Vec::new();
         let mut open: Option<TransactionId> = None;
         let mut next = 0;
+        let mut returns_to = BTreeMap::new();
 
         for (index, statement) in statements.iter().enumerate() {
             open_before.push(open.is_some());
@@ -62,11 +71,15 @@ impl Outline {
                     outcomes[index] = Outcome::Control;
                     open = Some(TransactionId(next));
                     next += 1;
-                    frames.push(Frame { name: None, start: 0 });
+                    frames.push(Frame { name: None, opened_at: index, start: 0 });
                 }
                 Statement::Savepoint { name } => {
                     outcomes[index] = Outcome::Control;
-                    frames.push(Frame { name: Some(name.clone()), start: pending.len() });
+                    frames.push(Frame {
+                        name: Some(name.clone()),
+                        opened_at: index,
+                        start: pending.len(),
+                    });
                 }
                 Statement::ReleaseSavepoint { name } => {
                     outcomes[index] = Outcome::Control;
@@ -81,6 +94,7 @@ impl Outline {
                         for undone in pending.drain(start..) {
                             outcomes[undone] = Outcome::Undone;
                         }
+                        returns_to.insert(index, frames[position].opened_at);
                         frames.truncate(position + 1);
                     }
                 }
@@ -89,6 +103,9 @@ impl Outline {
                     let outcome = if matches!(statement, Statement::Commit { .. }) {
                         Outcome::Committed
                     } else {
+                        if let Some(transaction) = frames.first() {
+                            returns_to.insert(index, transaction.opened_at);
+                        }
                         Outcome::Undone
                     };
                     for finished in pending.drain(..) {
@@ -99,7 +116,7 @@ impl Outline {
                     if *chain {
                         open = Some(TransactionId(next));
                         next += 1;
-                        frames.push(Frame { name: None, start: 0 });
+                        frames.push(Frame { name: None, opened_at: index, start: 0 });
                     }
                 }
                 _ => {
@@ -113,7 +130,24 @@ impl Outline {
         for unfinished in pending {
             outcomes[unfinished] = Outcome::Undone;
         }
-        Self { outcomes, transactions, open_before }
+        let left_open_at = frames.first().map(|transaction| transaction.opened_at);
+        Self { outcomes, transactions, open_before, returns_to, left_open_at }
+    }
+
+    /// Whether statement `index` of the batch rolls back earlier ones.
+    pub(crate) fn rolls_back(&self, index: usize) -> bool {
+        self.returns_to.contains_key(&index)
+    }
+
+    /// Whether statement `index` never commits.
+    pub(crate) fn undoes(&self, index: usize) -> bool {
+        self.outcomes[index] == Outcome::Undone
+    }
+
+    /// Whether the batch returns to the end of statement `index`.
+    fn is_returned_to(&self, index: usize) -> bool {
+        self.left_open_at == Some(index)
+            || self.returns_to.values().any(|returned_to| *returned_to == index)
     }
 
     /// What the batch leaves of `statement`.
@@ -130,6 +164,43 @@ impl Outline {
     /// batch starts.
     pub(crate) fn open_before(&self, index: usize) -> bool {
         self.open_before[index]
+    }
+}
+
+/// What a walk over a batch holds at each statement a rollback returns to.
+pub(crate) struct Checkpoints<'o, T> {
+    outline: &'o Outline,
+    kept: BTreeMap<usize, T>,
+}
+
+impl<'o, T: Clone> Checkpoints<'o, T> {
+    pub(crate) fn new(outline: &'o Outline) -> Self {
+        Self { outline, kept: BTreeMap::new() }
+    }
+
+    /// Brings `state`, which holds statement `index`, to where it leaves it.
+    pub(crate) fn follow(&mut self, index: usize, state: &mut T) {
+        if let Some(kept) = self.returned(index) {
+            *state = kept;
+        }
+        self.keep(index, || state.clone());
+    }
+
+    /// The state a rollback at `index` returns to.
+    pub(crate) fn returned(&self, index: usize) -> Option<T> {
+        self.outline.returns_to.get(&index).map(|start| self.kept[start].clone())
+    }
+
+    /// Keeps the `state` after statement `index` if the batch returns to it.
+    pub(crate) fn keep(&mut self, index: usize, state: impl FnOnce() -> T) {
+        if self.outline.is_returned_to(index) {
+            self.kept.insert(index, state());
+        }
+    }
+
+    /// The state the batch leaves, `state` following its last statement.
+    pub(crate) fn finish(mut self, state: T) -> T {
+        self.outline.left_open_at.and_then(|start| self.kept.remove(&start)).unwrap_or(state)
     }
 }
 

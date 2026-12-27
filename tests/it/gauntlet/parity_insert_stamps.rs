@@ -4,7 +4,7 @@
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-use postgres_harness::{ServerDatabase, apply, fresh_database};
+use postgres_harness::{ServerDatabase, apply, apply_each, fresh_database};
 
 use super::harness::execute_ddl;
 use crate::{
@@ -92,7 +92,7 @@ struct Engines {
 impl Engines {
     fn new(batch: &str, options: Pg2SqliteOptions) -> Self {
         let mut postgres = fresh_database();
-        apply(postgres.connection(), batch)
+        apply_each(postgres.connection(), batch)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
         let mut sqlite = helpers::establish_connection();
         delivering(&mut sqlite, false);
@@ -534,4 +534,11 @@ fn a_view_that_inserts_no_item_keeps_the_guard() {
         CREATE VIEW item_count WITH (security_invoker = true) AS SELECT count(*) AS held FROM items;";
     let mut engines = stamped_engines(&format!("{TABLE}{views}{STAMP}{STAMPED}"));
     engines.agree("INSERT INTO items VALUES (1, 'mine', NULL)");
+}
+
+#[test]
+fn a_stamp_whose_creation_is_rolled_back_is_not_stored() {
+    let mut engines =
+        Engines::new(&format!("{TABLE}{STAMP} BEGIN; {STAMPED} ROLLBACK;"), options());
+    engines.agree("INSERT INTO items VALUES (1, 'mine', 'a')");
 }

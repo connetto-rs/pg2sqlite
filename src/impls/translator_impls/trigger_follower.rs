@@ -61,6 +61,7 @@ impl KeptReaches {
 }
 
 /// One live trigger.
+#[derive(Clone)]
 struct Followed {
     /// The trigger as PostgreSQL holds it.
     create: CreateTrigger,
@@ -264,7 +265,25 @@ pub(crate) struct TriggerFollower {
     checked: Option<bool>,
 }
 
+/// What a [`TriggerFollower`] holds at one statement of the batch.
+#[derive(Clone)]
+pub(crate) struct LiveTriggers {
+    live: Vec<Followed>,
+    checked: Option<bool>,
+}
+
 impl TriggerFollower {
+    /// The triggers live now, for [`Self::return_to`].
+    pub(crate) fn live_triggers(&self) -> LiveTriggers {
+        LiveTriggers { live: self.live.clone(), checked: self.checked }
+    }
+
+    /// Puts back the triggers live where a rollback returns to.
+    pub(crate) fn return_to(&mut self, triggers: LiveTriggers) {
+        self.live = triggers.live;
+        self.checked = triggers.checked;
+    }
+
     /// Whether body statements start or stop checking captured keys from
     /// `before`, unless the live triggers were translated since, to `after`,
     /// which they are then translated with. A body statement runs the same

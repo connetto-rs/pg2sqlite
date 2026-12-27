@@ -47,6 +47,7 @@ use super::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
+    history::transactions::Outline,
     impls::{
         derived_writes::{Footprint, fillers, written_trigger_function},
         expr_helpers::{case_when, map_expr_children, null_safe_neq},
@@ -334,7 +335,7 @@ fn holds(condition: &Expr, column: &str, null: bool) -> Option<bool> {
 ///
 /// Fails as the schema lookups do.
 pub(crate) fn find<DB: sql_traits::traits::DatabaseLike>(
-    statements: &[Statement],
+    (statements, outline): (&[Statement], &Outline),
     starting: Option<&DB>,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
@@ -368,7 +369,7 @@ pub(crate) fn find<DB: sql_traits::traits::DatabaseLike>(
     for trigger in &declared {
         if let Some(stamp) = stamp(trigger, &declared, schema, options)?
             && (starting.is_some()
-                || (is_steady(trigger, statements, schema)?
+                || (is_steady(trigger, (statements, outline), schema)?
                     && !is_written_past(&stamp.table, schema, options)?))
         {
             stamps.push(stamp);
@@ -554,11 +555,11 @@ fn decided_by_row<DB: sql_traits::traits::DatabaseLike>(
     Ok(true)
 }
 
-/// Whether `statements` create `trigger` and the functions it runs once, drop
-/// it nowhere, and write no row of its table before it exists.
+/// Whether `statements` create `trigger` and the functions it runs once for
+/// good, drop it nowhere, and write no row of its table before it exists.
 fn is_steady<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
-    statements: &[Statement],
+    (statements, outline): (&[Statement], &Outline),
     schema: &DB,
 ) -> Result<bool, Error> {
     let (key, name) = trigger_key(trigger);
@@ -572,7 +573,7 @@ fn is_steady<DB: sql_traits::traits::DatabaseLike>(
     let mut created = BTreeSet::new();
     let mut table_exists = false;
     let mut in_force = false;
-    for statement in statements {
+    for (index, statement) in statements.iter().enumerate() {
         match statement {
             Statement::CreateTable(table) if folded(&table.name) == key.name => {
                 table_exists = true;
@@ -580,7 +581,7 @@ fn is_steady<DB: sql_traits::traits::DatabaseLike>(
             Statement::CreateTrigger(other)
                 if trigger_key(other) == (key.clone(), name.clone()) =>
             {
-                if in_force || !table_exists {
+                if in_force || !table_exists || outline.undoes(index) {
                     return Ok(false);
                 }
                 in_force = true;

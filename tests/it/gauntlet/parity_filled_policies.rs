@@ -8,7 +8,7 @@ use pg2sqlite::{
     errors::Error,
     prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error},
 };
-use postgres_harness::{ServerDatabase, apply, fresh_database};
+use postgres_harness::{ServerDatabase, apply, apply_each, fresh_database};
 use sql_traits::structs::Deployment;
 use sqlparser::{dialect::SQLiteDialect, parser::Parser};
 
@@ -53,7 +53,7 @@ pub(super) struct Engines {
 impl Engines {
     pub(super) fn new(batch: &str, options: Pg2SqliteOptions) -> Self {
         let mut postgres = fresh_database();
-        apply(postgres.connection(), batch)
+        apply_each(postgres.connection(), batch)
             .unwrap_or_else(|error| panic!("PostgreSQL refused the batch: {error}"));
         apply(postgres.connection(), "SET ROLE app").expect("act as app");
         let mut sqlite = helpers::establish_connection();
@@ -525,12 +525,15 @@ fn a_table_altered_after_its_triggers_is_judged_once_filled() {
         ),
         "INSERT OR UPDATE",
         &["NEW.tag := NEW.tag || '*'"],
-    ) + "ALTER TABLE items ADD COLUMN extra TEXT;";
-    let mut engines = Engines::new(&batch, audited());
-    engines.agree("INSERT INTO items (id, tag) VALUES (1, 'a')", None);
-    engines.agree("INSERT INTO items (id, tag) VALUES (2, 'a*')", VIOLATION);
-    engines.agree("UPDATE items SET tag = 'b'", None);
-    engines.agree("UPDATE items SET tag = 'b*'", VIOLATION);
+    );
+    for undone in ["", "BEGIN; DROP TRIGGER items_fill_0 ON items; ROLLBACK;"] {
+        let batch = format!("{batch}{undone}ALTER TABLE items ADD COLUMN extra TEXT;");
+        let mut engines = Engines::new(&batch, audited());
+        engines.agree("INSERT INTO items (id, tag) VALUES (1, 'a')", None);
+        engines.agree("INSERT INTO items (id, tag) VALUES (2, 'a*')", VIOLATION);
+        engines.agree("UPDATE items SET tag = 'b'", None);
+        engines.agree("UPDATE items SET tag = 'b*'", VIOLATION);
+    }
 }
 
 #[test]

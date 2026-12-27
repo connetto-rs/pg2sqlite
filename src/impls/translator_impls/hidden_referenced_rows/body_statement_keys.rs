@@ -850,7 +850,7 @@ pub(crate) fn checks<DB: sql_traits::traits::DatabaseLike>(
 
 /// The trigger every body statement's key checks run in, as the statements
 /// translated so far leave it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct KeyChecks {
     /// The captures it checks, absent before the batch emits it.
     installed: Option<Rc<Captures>>,
