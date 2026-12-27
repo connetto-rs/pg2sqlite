@@ -22,6 +22,7 @@ use crate::{
             array::WholeRow,
             definer_helper::SharedSets,
             helper_answers::HelperSets,
+            text_search::Configuration,
             trigger_row::{TriggerRow, TriggerRows},
             trigger_slots::{TableKey, table_key},
             withheld::Withheld,
@@ -263,6 +264,7 @@ pub(crate) struct FtsIndex {
     /// permanent one.
     temporary: bool,
     name: String,
+    configuration: Configuration,
     columns: Vec<String>,
     /// Whether the statements translated so far created it.
     created: bool,
@@ -271,6 +273,10 @@ pub(crate) struct FtsIndex {
 impl FtsIndex {
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) const fn configuration(&self) -> Configuration {
+        self.configuration
     }
 
     /// The columns it holds.
@@ -1554,13 +1560,14 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         &mut self,
         (table, temporary): (&str, bool),
         name: &str,
-        columns: Vec<String>,
+        (configuration, columns): (Configuration, Vec<String>),
         created: bool,
     ) {
         self.catalogs.to_mut().fts_indexes.push(FtsIndex {
             table: table.to_ascii_lowercase(),
             temporary,
             name: name.to_owned(),
+            configuration,
             columns,
             created,
         });
@@ -1634,15 +1641,18 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         })
     }
 
-    /// The full-text index a search of `columns` of `table` reads, `None` when
-    /// no single one holds them all. An index created by now goes first, then
-    /// the one with the fewest columns, then the first declared.
+    /// The full-text index a search of `columns` of `table` in `configuration`
+    /// reads, `None` when no single one holds them all. An index created by now
+    /// goes first, then the one with the fewest columns, then the first
+    /// declared.
     pub(crate) fn fts_index_over<'c>(
         &'c self,
         table: &'c DB::Table,
         columns: &[String],
+        configuration: Configuration,
     ) -> Option<&'c FtsIndex> {
         self.fts_indexes(table)
+            .filter(|index| index.configuration == configuration)
             .filter(|index| columns.iter().all(|column| index.holds(column)))
             .min_by_key(|index| (!index.created, index.columns.len()))
     }

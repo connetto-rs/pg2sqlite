@@ -146,6 +146,9 @@ mod parity_uuid_text;
 #[path = "gauntlet/parity_fts_columns.rs"]
 mod parity_fts_columns;
 
+#[path = "gauntlet/parity_fts_configurations.rs"]
+mod parity_fts_configurations;
+
 #[path = "gauntlet/parity_fts_indexes.rs"]
 mod parity_fts_indexes;
 

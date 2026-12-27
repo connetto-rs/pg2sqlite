@@ -78,6 +78,7 @@ use crate::{
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
+            text_search::Configuration,
             tsquery,
             uuid::uuid_as_text,
             vector::{UnstoredVector, is_vector_data_type},
@@ -110,7 +111,7 @@ fn search_over(
                     .to_string(),
             )
         })?;
-    let mut search = tsquery::read(reader, text).map_err(|error| {
+    let mut search = tsquery::read(reader, index.configuration(), text).map_err(|error| {
         crate::errors::Error::forward_refusal(format!(
             "The full-text search {tsquery_func} cannot be translated. {error}."
         ))
@@ -132,7 +133,7 @@ fn search_over(
 
 /// Reports where FTS5 finds other rows than PostgreSQL for `search`.
 fn warn_of_other_matches<DB: sql_traits::traits::DatabaseLike>(
-    search: &tsquery::Search,
+    (configuration, search): (Configuration, &tsquery::Search),
     columns: &[String],
     tsvector_func: &Function,
     tsquery_func: &Function,
@@ -145,6 +146,18 @@ fn warn_of_other_matches<DB: sql_traits::traits::DatabaseLike>(
             text: format!("{tsvector_func} @@ {tsquery_func}"),
         }
     };
+    if configuration == Configuration::English && search.query.is_some() {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search stemming".to_string(),
+            from: tsquery_func.to_string(),
+            to: "the porter tokenizer of FTS5".to_string(),
+            location: location(),
+            reason: "PostgreSQL's english dictionary and FTS5 give some words another stem, so \
+                     the search can miss a form of a word, as `general` for `generally`, or find \
+                     an unrelated one."
+                .to_string(),
+        });
+    }
     if let Some(word) = &search.split_word {
         emit(crate::warnings::TranslationWarning::LossyDowngrade {
             construct: "full-text search word".to_string(),
@@ -154,6 +167,18 @@ fn warn_of_other_matches<DB: sql_traits::traits::DatabaseLike>(
             reason: "PostgreSQL keeps a hyphenated word, a path, a host or a decimal number \
                      whole. FTS5 splits it, so the search also finds its parts written as \
                      separate words."
+                .to_string(),
+        });
+    }
+    if let Some(prefix) = &search.stop_prefix {
+        emit(crate::warnings::TranslationWarning::LossyDowngrade {
+            construct: "full-text search prefix".to_string(),
+            from: format!("{prefix}:*"),
+            to: format!("{prefix}*"),
+            location: location(),
+            reason: "PostgreSQL's english configuration indexes no stop word, as `the`. FTS5 \
+                     indexes them, so the search also finds rows holding one that starts with \
+                     the prefix."
                 .to_string(),
         });
     }
@@ -184,6 +209,69 @@ fn tsquery_reader(func: &Function) -> Option<tsquery::Reader> {
         "phraseto_tsquery" => Some(tsquery::Reader::Phrase),
         _ => None,
     }
+}
+
+/// The full-text index answering `tsvector_func @@ tsquery_func` over `columns`
+/// of `table`, one in the configuration both calls read in.
+///
+/// # Errors
+///
+/// Returns why no index of the table answers the search.
+fn searched_index<'c, DB: sql_traits::traits::DatabaseLike>(
+    table: &'c DB::Table,
+    columns: &[String],
+    (tsvector_func, tsquery_func): (&Function, &Function),
+    schema: &DB,
+    options: &'c crate::options::TranslationContext<'_, DB>,
+) -> Result<&'c crate::options::FtsIndex, crate::errors::Error> {
+    let table_name = table.table_name().to_string();
+
+    let read_in = |function| {
+        Configuration::of(function, schema).map_err(crate::errors::Error::forward_refusal)
+    };
+    let configuration = read_in(tsvector_func)?;
+    if read_in(tsquery_func)? != configuration {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "{tsvector_func} @@ {tsquery_func} reads the document and the search in two \
+             configurations, and FTS5 reads both with the tokenizer of the index. Name '{}' in \
+             both.",
+            configuration.name()
+        )));
+    }
+
+    // SQLite has no `@@` to fall back on for columns no index holds together.
+    if let Some(index) = options.fts_index_over(table, columns, configuration) {
+        return Ok(index);
+    }
+    let mut missing: Vec<&str> = columns
+        .iter()
+        .map(String::as_str)
+        .filter(|column| !options.fts_indexes(table).any(|index| index.holds(column)))
+        .collect();
+    if missing.is_empty()
+        && let Some(other) = options
+            .fts_indexes(table)
+            .find(|index| columns.iter().all(|column| index.holds(column)))
+    {
+        return Err(crate::errors::Error::forward_refusal(format!(
+            "{tsvector_func} @@ {tsquery_func} reads its text in '{}', and the full-text \
+                 index {} on table `{table_name}` in '{}'. Create an index in the configuration \
+                 of the search.",
+            configuration.name(),
+            other.name(),
+            other.configuration().name()
+        )));
+    }
+    if missing.is_empty() {
+        missing.extend(columns.iter().map(String::as_str));
+    }
+    Err(crate::errors::Error::forward_refusal(format!(
+        "FTS5 index over column(s) `{missing}` in table `{table_name}` is not declared. \
+             Add `CREATE INDEX <name> ON {table_name} USING GIN (to_tsvector('<lang>', \
+             {document}))` to the schema to enable the `@@ to_tsquery(...)` rewrite.",
+        missing = missing.join(", "),
+        document = columns.join(" || ' ' || "),
+    )))
 }
 
 /// Translate a full-text search expression (to_tsvector @@ to_tsquery) to FTS5
@@ -236,33 +324,21 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
         table = Some(resolved);
     }
     let table = table.ok_or_else(unresolved_table)?;
-    let table_name = table.table_name().to_string();
-
-    // SQLite has no `@@` to fall back on for columns no index holds together.
-    let Some(index) = options.fts_index_over(table, &columns) else {
-        let mut missing: Vec<&str> = columns
-            .iter()
-            .map(String::as_str)
-            .filter(|column| !options.fts_indexes(table).any(|index| index.holds(column)))
-            .collect();
-        if missing.is_empty() {
-            missing.extend(columns.iter().map(String::as_str));
-        }
-        return Err(crate::errors::Error::forward_refusal(format!(
-            "FTS5 index over column(s) `{missing}` in table `{table_name}` is not declared. \
-             Add `CREATE INDEX <name> ON {table_name} USING GIN (to_tsvector('<lang>', \
-             {document}))` to the schema to enable the `@@ to_tsquery(...)` rewrite.",
-            missing = missing.join(", "),
-            document = columns.join(" || ' ' || "),
-        )));
-    };
+    let index = searched_index(table, &columns, (tsvector_func, tsquery_func), schema, options)?;
 
     let written = options.written_schema().unwrap_or(schema);
     let database = fts_database(table, index.name(), written);
     let key = FtsKey::of(table, schema, index.name())?.within(database);
 
     let search = search_over(&columns, index, reader, tsquery_func)?;
-    warn_of_other_matches(&search, &columns, tsvector_func, tsquery_func, options, emit);
+    warn_of_other_matches(
+        (index.configuration(), &search),
+        &columns,
+        tsvector_func,
+        tsquery_func,
+        options,
+        emit,
+    );
 
     let qualifier = key_qualifier(&references[0], table, schema, options)?;
     let key_reference = |column: &str| {

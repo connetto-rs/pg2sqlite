@@ -62,6 +62,7 @@ mod stored_text;
 pub(crate) mod supplied_key;
 mod table_constraint;
 pub(crate) mod table_shape;
+pub(crate) mod text_search;
 pub(crate) mod transition_rows;
 pub(crate) mod trigger_follower;
 pub(crate) mod trigger_frame;
