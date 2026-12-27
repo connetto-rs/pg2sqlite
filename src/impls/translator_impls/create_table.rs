@@ -478,8 +478,9 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         }
 
         // `INT` keeps a key a trigger assigns apart from the `rowid`, which the
-        // trigger and what judges the row after it find the row by. A numbered
-        // key has no other source than the `rowid`.
+        // trigger and what judges the row after it find the row by, and a key
+        // with a default, which SQLite ignores on the `rowid`. A numbered key
+        // has no other source than the `rowid`.
         let mut keys = created_table
             .columns
             .iter_mut()
@@ -487,7 +488,8 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
         if let (Some(key), None) = (keys.next(), keys.next())
             && key.data_type == DataType::Integer(None)
             && !key.options.contains(&autoincrement_option())
-            && is_filled(&TableKey::from(self), &key.name, schema, options)?
+            && (key.options.iter().any(|option| matches!(option.option, ColumnOption::Default(_)))
+                || is_filled(&TableKey::from(self), &key.name, schema, options)?)
         {
             key.data_type = DataType::Int(None);
         }
