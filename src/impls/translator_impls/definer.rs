@@ -143,6 +143,14 @@ impl<'s, DB: DatabaseLike> ActionOwner<'s, DB> {
         }
     }
 
+    /// The owner as a batch keeps it.
+    pub(crate) fn kept(self) -> batch_cache::KeptOwner {
+        match self {
+            Self::Declared(role) => batch_cache::KeptOwner::Declared(batch_cache::address(role)),
+            Self::Undeclared => batch_cache::KeptOwner::Undeclared,
+        }
+    }
+
     pub(crate) fn declared(self) -> Option<&'s DB::Role> {
         match self {
             Self::Declared(role) => Some(role),
