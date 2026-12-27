@@ -103,6 +103,67 @@ fn an_immediate_constraint_trigger_fires_at_the_statement() {
 }
 
 #[test]
+fn the_pending_checks_query_answers_a_row_while_a_check_is_queued() {
+    let mut script = Pg2Sqlite::default()
+        .sql(SCHEMA)
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate");
+    let pending_checks = script.pending_checks.take().expect("the schema defers checks");
+    let before_commit = core::mem::take(&mut script.before_commit);
+    let mut connection: SqliteConnection =
+        diesel::Connection::establish(":memory:").expect("open an in-memory SQLite");
+    for statement in script.into_vec() {
+        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
+    let pending = |connection: &mut SqliteConnection| {
+        diesel::dsl::sql::<diesel::sql_types::Integer>(&pending_checks)
+            .load::<i32>(connection)
+            .expect("read the queue")
+            .len()
+    };
+    let drain = |connection: &mut SqliteConnection| {
+        before_commit.iter().try_for_each(|statement| connection.batch_execute(statement))
+    };
+
+    connection.batch_execute("BEGIN").expect("begin");
+    connection
+        .batch_execute("INSERT INTO resource_parents VALUES ('f1', 'root')")
+        .expect("a write that queues nothing");
+    assert_eq!(pending(&mut connection), 0);
+    connection.batch_execute("COMMIT").expect("a commit with an empty queue needs no drain");
+
+    connection.batch_execute("BEGIN").expect("begin");
+    connection
+        .batch_execute("INSERT INTO resources VALUES ('f1', 'folder'), ('d1', 'document')")
+        .expect("queue two checks");
+    assert_eq!(pending(&mut connection), 1);
+    drain(&mut connection).expect("both checks pass");
+    assert_eq!(pending(&mut connection), 0);
+    connection.batch_execute("COMMIT").expect("commit");
+
+    connection.batch_execute("BEGIN").expect("begin");
+    connection
+        .batch_execute("DELETE FROM resource_parents WHERE id = 'f1'")
+        .expect("queue a check that fails");
+    assert_eq!(pending(&mut connection), 1);
+    let error = drain(&mut connection).expect_err("the folder lost its edge");
+    assert!(error.to_string().contains("a folder requires a parent edge"), "{error}");
+    connection.batch_execute("ROLLBACK").expect("roll back");
+    assert_eq!(pending(&mut connection), 0);
+}
+
+#[test]
+fn a_script_without_deferred_checks_has_no_pending_checks_query() {
+    let script = Pg2Sqlite::default()
+        .sql("CREATE TABLE plain (id INTEGER PRIMARY KEY)")
+        .expect("parse")
+        .translate_to_sql(&Pg2SqliteOptions::default())
+        .expect("translate");
+    assert_eq!(script.pending_checks, None);
+}
+
+#[test]
 fn a_later_batch_runs_the_checks_an_earlier_batch_declared() {
     let options = Pg2SqliteOptions::default();
     let earlier = Pg2Sqlite::default().sql(SCHEMA).expect("parse");

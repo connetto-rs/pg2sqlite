@@ -19,8 +19,8 @@ use sql_traits::{structs::ConstraintDeferral, traits::TriggerLike, utils::walk::
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef, ConditionalStatements,
     ConstraintCharacteristics, CreateTrigger, DataType, DeferrableInitial, DropTrigger, Expr,
-    ForeignKeyConstraint, Ident, ObjectName, ObjectNamePart, ObjectType, ReferentialAction,
-    Statement, TriggerEvent, TriggerPeriod, VisitorMut,
+    ForeignKeyConstraint, Ident, LimitClause, ObjectName, ObjectNamePart, ObjectType,
+    ReferentialAction, Statement, TriggerEvent, TriggerPeriod, VisitorMut,
 };
 
 #[cfg(not(feature = "std"))]
@@ -29,8 +29,9 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        function_helpers::{simple_function_expr, string_literal},
+        function_helpers::{integer_literal, simple_function_expr, string_literal},
         object_name::{append_suffix, last_ident, quoted_ident, strip_folded_suffix},
+        query_builder::{from_relation, plain_table_factor, single_expr_query},
         translator_impls::rls::{generated_key_column, generated_text_column, one_of},
     },
     manifest::HelperKind,
@@ -259,6 +260,23 @@ pub(crate) fn queue_tables() -> [Statement; 2] {
 #[must_use]
 pub(crate) fn drain() -> Statement {
     ast_builder::delete(plain_name(CHECKS), None)
+}
+
+/// `SELECT 1 FROM` [`CHECKS`] `LIMIT 1`, which answers a row while a firing is
+/// queued and compiles none of the queued bodies.
+#[must_use]
+pub(crate) fn pending() -> Statement {
+    let mut query = single_expr_query(
+        integer_literal(1),
+        from_relation(plain_table_factor(plain_name(CHECKS))),
+        None,
+    );
+    query.limit_clause = Some(LimitClause::LimitOffset {
+        limit: Some(integer_literal(1)),
+        offset: None,
+        limit_by: Vec::new(),
+    });
+    ast_builder::select_statement(query)
 }
 
 /// Translates a deferred constraint trigger into its payload table, one
