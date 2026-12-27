@@ -581,6 +581,8 @@ fn homes<DB: sql_traits::traits::DatabaseLike>(
     for &(input, emitted) in units {
         let temporary = match input {
             Statement::CreateTable(create) => create.temporary,
+            // The emitted names tell which of two tables of one name it is on.
+            Statement::CreateIndex(_) => false,
             _ => {
                 subject_table(input).is_some_and(|subject| {
                     schema.tables().any(|table| {
@@ -591,6 +593,15 @@ fn homes<DB: sql_traits::traits::DatabaseLike>(
         };
         for statement in emitted {
             let table = match statement {
+                // The bare name of an object named in `temp` stays with a
+                // permanent one the batch creates.
+                Statement::CreateTable(CreateTable { name, .. })
+                | Statement::CreateVirtualTable { name, .. }
+                    if home_of(&Homes::new(), name) == Placement::Temp =>
+                {
+                    homes.entry(key_of(name)).or_insert(Placement::Temp);
+                    continue;
+                }
                 Statement::CreateTable(create) => {
                     if create.temporary {
                         homes.insert(key_of(&create.name), Placement::Temp);

@@ -288,3 +288,29 @@ fn a_view_reading_a_temporary_table_shadows_the_permanent_view() {
     );
     assert_eq!(rows, [Some("2".to_owned()), Some("1".to_owned())]);
 }
+
+/// PostgreSQL 18 fires the trigger left standing, whichever of the two the
+/// statement drops.
+#[test]
+fn dropping_a_trigger_leaves_its_namesake_on_the_other_table_firing() {
+    for (dropped, kept) in [("public", "temporary"), ("pg_temp", "permanent")] {
+        let rows = run_translated_default(&format!(
+            "CREATE TABLE log (entry TEXT);
+             CREATE FUNCTION log_permanent() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO log VALUES ('permanent'); RETURN NEW; END $$;
+             CREATE FUNCTION log_temporary() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO log VALUES ('temporary'); RETURN NEW; END $$;
+             CREATE TABLE scratch (id INTEGER);
+             CREATE TRIGGER logs AFTER INSERT ON scratch
+                 FOR EACH ROW EXECUTE FUNCTION log_permanent();
+             CREATE TEMP TABLE scratch (id INTEGER);
+             CREATE TRIGGER logs AFTER INSERT ON pg_temp.scratch
+                 FOR EACH ROW EXECUTE FUNCTION log_temporary();
+             DROP TRIGGER logs ON {dropped}.scratch;
+             INSERT INTO public.scratch VALUES (1);
+             INSERT INTO pg_temp.scratch VALUES (1);
+             SELECT entry FROM log;"
+        ));
+        assert_eq!(rows, vec![Some(kept.to_owned())], "dropped on {dropped}");
+    }
+}

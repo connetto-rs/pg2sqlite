@@ -260,7 +260,7 @@ impl<'a> Companion<'a> {
         let mut columns: Vec<&str> = index.columns().iter().map(String::as_str).collect();
         match FtsKey::of(table, schema, index.name())? {
             FtsKey::Rowid(key) => columns.push(key),
-            FtsKey::Mapped { keys_table, columns } => {
+            FtsKey::Mapped { keys_table, columns, .. } => {
                 companions.push(Self { name: keys_table, columns });
             }
         }
@@ -281,7 +281,7 @@ impl<'a> Companion<'a> {
     ) -> Result<Vec<Self>, Error> {
         let mut companions = Vec::new();
         let base = table.table_name();
-        for index in options.fts_indexes(base) {
+        for index in options.fts_indexes(table) {
             companions.append(&mut Self::of_index(index, table, schema)?);
         }
         for column in table.columns(schema)? {

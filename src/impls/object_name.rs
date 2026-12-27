@@ -6,8 +6,8 @@ use sql_traits::{
     errors::LookupError,
     structs::{IdentifierCase, TargetName, WrittenRelation},
     traits::{
-        DatabaseLike, FunctionLike, IndexLike, Relation, SchemaLike, SequenceLike, TableLike,
-        UserDefinedTypeKind, UserDefinedTypeLike, ViewLike,
+        DatabaseLike, FunctionLike, IndexLike, Relation, SchemaLike, SequenceLike, TableIndexLike,
+        TableLike, UserDefinedTypeKind, UserDefinedTypeLike, ViewLike,
     },
     utils::{
         identifier_resolution::{identifiers_match, is_temporary_schema},
@@ -27,6 +27,50 @@ pub(crate) const COLUMN_LOOKUP_CASE: IdentifierCase = IdentifierCase::Folded;
 /// Returns the last identifier segment of an object name.
 pub(crate) fn last_ident(name: &ObjectName) -> Option<&Ident> {
     name.0.last().and_then(ObjectNamePart::as_ident)
+}
+
+/// The index `name` reaches in `schema`. An unqualified name reaches an index
+/// of a temporary table first.
+pub(crate) fn index_named<'db, DB: DatabaseLike>(
+    name: &ObjectName,
+    schema: &'db DB,
+) -> Option<&'db DB::Index> {
+    let written = last_ident(name)?;
+    let namesakes = || {
+        schema.indexes().filter(|index| {
+            index.name().is_some_and(|stored| {
+                identifiers_match(
+                    stored,
+                    index.name_is_quoted(),
+                    &written.value,
+                    written.quote_style.is_some(),
+                )
+            })
+        })
+    };
+    let is_temporary = |index: &DB::Index| index.table(schema).is_temporary();
+    let temporary = match name.0.as_slice() {
+        [namespace, _, ..] => {
+            namespace.as_ident().is_some_and(|namespace| {
+                is_temporary_schema(&namespace.value, namespace.quote_style.is_some())
+            })
+        }
+        _ => namesakes().any(is_temporary),
+    };
+    namesakes().find(|index| is_temporary(index) == temporary)
+}
+
+/// The name of `object`, emitted with an index, in the database of that index.
+/// `emitted` is the name the index itself is dropped by, and `temporary`
+/// whether it is on a temporary table.
+pub(crate) fn beside_index(object: &str, emitted: &ObjectName, temporary: bool) -> ObjectName {
+    let mut parts = emitted.0.clone();
+    parts.pop();
+    if temporary && parts.is_empty() {
+        parts.push(ObjectNamePart::Identifier(Ident::new("temp")));
+    }
+    parts.push(ObjectNamePart::Identifier(quoted_ident(object)));
+    ObjectName(parts)
 }
 
 /// Reads a written function or relation reference as the name to resolve,

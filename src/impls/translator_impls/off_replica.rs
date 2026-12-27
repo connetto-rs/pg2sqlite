@@ -19,10 +19,7 @@
 //! reads the keys the source declares, so it still holds for a key the
 //! emitted table no longer carries.
 
-use sql_traits::{
-    traits::{ColumnLike, DatabaseLike, ForeignKeyLike, IndexLike, RoleLike, TableLike},
-    utils::identifier_resolution::identifiers_match,
-};
+use sql_traits::traits::{ColumnLike, DatabaseLike, ForeignKeyLike, RoleLike, TableLike};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, ObjectName, ObjectType, OnConflictAction, OnInsert,
     ReferentialAction, Statement, TableFactor, TableObject, TriggerEvent,
@@ -35,7 +32,7 @@ use crate::{
     impls::{
         derived_writes::trigger_writes,
         object_name::{
-            last_ident, last_ident_value_or_display, resolve_key_parent, resolve_translation_table,
+            index_named, last_ident_value_or_display, resolve_key_parent, resolve_translation_table,
         },
         privileges::RoleTable,
         role_set::RoleSet,
@@ -138,18 +135,7 @@ pub(crate) fn drop_leaves_with_table<DB: sql_traits::traits::DatabaseLike>(
     let table = match object_type {
         ObjectType::Table => name,
         ObjectType::Index => {
-            let Some(written_name) = last_ident(name) else { return Ok(false) };
-            let index = written.indexes().find(|index| {
-                index.name().is_some_and(|stored| {
-                    identifiers_match(
-                        stored,
-                        index.name_is_quoted(),
-                        &written_name.value,
-                        written_name.quote_style.is_some(),
-                    )
-                })
-            });
-            let Some(index) = index else { return Ok(false) };
+            let Some(index) = index_named(name, written) else { return Ok(false) };
             index_table = crate::impls::object_name::stored_table_name(
                 sql_traits::traits::TableIndexLike::table(index, written),
             );

@@ -7,12 +7,9 @@
 
 use alloc::borrow::Cow;
 
-use sql_traits::{
-    traits::{ColumnCollation, ColumnLike, IndexLike, TableIndexLike, TableLike},
-    utils::identifier_resolution::{identifiers_match, is_temporary_schema},
-};
+use sql_traits::traits::{ColumnCollation, ColumnLike, IndexLike, TableIndexLike, TableLike};
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, CreateIndex, CreateTable, Expr, Ident, IndexColumn,
+    ColumnDef, ColumnOption, ColumnOptionDef, CreateIndex, CreateTable, Expr, IndexColumn,
     NullsDistinctOption, ObjectName, ObjectNamePart, ObjectType, OrderByExpr, OrderByOptions,
     Statement, TableConstraint, UniqueConstraint,
 };
@@ -26,8 +23,8 @@ use crate::{
         expr_helpers::is_null,
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
-            COLUMN_LOOKUP_CASE, last_ident, last_ident_value_or_display, quoted_ident,
-            resolve_declared_table_in, target_object_name,
+            COLUMN_LOOKUP_CASE, beside_index, index_named, last_ident_value_or_display,
+            quoted_ident, resolve_declared_table_in, target_object_name,
         },
         translator_impls::{
             expr::sqlite_collation, insert::postgres_constraint_name, unbound_rows::Marker,
@@ -240,42 +237,14 @@ pub(crate) fn companion_drop<DB: sql_traits::traits::DatabaseLike>(
     emitted: &ObjectName,
     schema: &DB,
 ) -> Option<Statement> {
-    let written = last_ident(name)?;
-    let namesakes = || {
-        schema.indexes().filter(|index| {
-            index.name().is_some_and(|stored| {
-                identifiers_match(
-                    stored,
-                    index.name_is_quoted(),
-                    &written.value,
-                    written.quote_style.is_some(),
-                )
-            })
-        })
-    };
-    let is_temporary = |index: &DB::Index| index.table(schema).is_temporary();
-    // An unqualified name reaches a temporary index first.
-    let temporary = match name.0.as_slice() {
-        [namespace, _, ..] => {
-            namespace.as_ident().is_some_and(|namespace| {
-                is_temporary_schema(&namespace.value, namespace.quote_style.is_some())
-            })
-        }
-        _ => namesakes().any(is_temporary),
-    };
-    let index = namesakes().find(|index| is_temporary(index) == temporary)?;
+    let index = index_named(name, schema)?;
     if !index.is_unique() || index.nulls_distinct() {
         return None;
     }
-    let companion = ObjectNamePart::Identifier(quoted_ident(&companion_name(index.name()?)));
-    let mut parts = emitted.0.clone();
-    parts.pop();
-    if temporary && parts.is_empty() {
-        parts.push(ObjectNamePart::Identifier(Ident::new("temp")));
-    }
-    parts.push(companion);
+    let companion =
+        beside_index(&companion_name(index.name()?), emitted, index.table(schema).is_temporary());
     // An index whose keys cannot be NULL has no companion.
-    Some(ast_builder::drop_object(ObjectType::Index, ObjectName(parts), true))
+    Some(ast_builder::drop_object(ObjectType::Index, companion, true))
 }
 
 fn companion_name(name: &str) -> String {

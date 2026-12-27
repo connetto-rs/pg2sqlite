@@ -14,8 +14,11 @@ use sqlparser::ast::{
 };
 
 use super::{
-    held_views::key, hidden_referenced_rows::writes_rows, overlay::is_steps_copy,
-    plpgsql::written_relations, trigger_steps::is_steps_view,
+    held_views::{TriggerKey, key, trigger_key},
+    hidden_referenced_rows::writes_rows,
+    overlay::is_steps_copy,
+    plpgsql::written_relations,
+    trigger_steps::is_steps_view,
 };
 use crate::history::placement::is_transaction_control;
 #[cfg(not(feature = "std"))]
@@ -67,9 +70,9 @@ struct Version {
 #[derive(Default)]
 struct Versions {
     /// The triggers on each table or view, by name.
-    on: BTreeMap<String, BTreeMap<String, Version>>,
+    on: BTreeMap<String, BTreeMap<TriggerKey, Version>>,
     /// The table or view each trigger is on.
-    owners: BTreeMap<String, String>,
+    owners: BTreeMap<TriggerKey, String>,
     /// The tables whose rows a foreign key action writes when a row of the
     /// table they reference changes.
     referencing: BTreeMap<String, Vec<String>>,
@@ -88,14 +91,14 @@ impl Versions {
     fn apply(&mut self, statement: &Statement, at: At) -> Vec<At> {
         match statement {
             Statement::CreateTrigger(create) => {
-                let (name, owner) = (key(&create.name), key(&create.table_name));
+                let (name, owner) = (trigger_key(&create.name), key(&create.table_name));
                 let version = Version { unfired: Some(at), writes: written(statement) };
                 self.on.entry(owner.clone()).or_default().insert(name.clone(), version);
                 self.owners.insert(name, owner);
                 self.reached.clear();
             }
             Statement::DropTrigger(drop) => {
-                let name = key(&drop.trigger_name);
+                let name = trigger_key(&drop.trigger_name);
                 let created = self
                     .owners
                     .remove(&name)
