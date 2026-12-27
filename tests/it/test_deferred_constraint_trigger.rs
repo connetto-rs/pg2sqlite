@@ -163,6 +163,89 @@ fn a_script_without_deferred_checks_has_no_pending_checks_query() {
     assert_eq!(script.pending_checks, None);
 }
 
+#[derive(diesel::QueryableByName)]
+struct Opcode {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    #[diesel(column_name = addr)]
+    _address: i32,
+}
+
+#[test]
+fn a_write_compiles_no_other_checks_of_the_schema() {
+    let opcodes = |connection: &mut SqliteConnection| {
+        // EXPLAIN has no typed form.
+        diesel::sql_query("EXPLAIN INSERT INTO resources VALUES ('d1', 'document')")
+            .load::<Opcode>(connection)
+            .expect("explain the write")
+            .len()
+    };
+    let others = ["first", "second", "third"].map(|other| {
+        format!(
+            "CREATE TABLE {other}_other (id TEXT PRIMARY KEY);
+             CREATE CONSTRAINT TRIGGER {other}_other_required AFTER INSERT ON {other}_other
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_resource_edge();"
+        )
+    });
+    let (mut alone, _) = replica("", &Pg2SqliteOptions::default());
+    let (mut among_others, _) = replica(&others.concat(), &Pg2SqliteOptions::default());
+    assert_eq!(opcodes(&mut among_others), opcodes(&mut alone));
+}
+
+#[test]
+fn dropping_a_deferred_trigger_leaves_the_other_checks_running() {
+    let (mut connection, before_commit) = replica(
+        "DROP TRIGGER resource_parents_required ON resource_parents;",
+        &Pg2SqliteOptions::default(),
+    );
+    transaction(
+        &mut connection,
+        &before_commit,
+        "INSERT INTO resources VALUES ('f1', 'folder');
+         INSERT INTO resource_parents VALUES ('f1', 'root');",
+    )
+    .expect("the kept check passes");
+    transaction(&mut connection, &before_commit, "DELETE FROM resource_parents WHERE id = 'f1'")
+        .expect("the dropped trigger checks nothing");
+    let error = transaction(
+        &mut connection,
+        &before_commit,
+        "UPDATE resources SET kind = 'folder' WHERE id = 'f1'",
+    )
+    .expect_err("the kept check still runs");
+    assert!(error.to_string().contains("a folder requires a parent edge"), "{error}");
+}
+
+#[test]
+fn checks_reading_different_numbers_of_columns_share_the_queue() {
+    let (mut connection, before_commit) = replica(
+        "CREATE TABLE spans (id TEXT PRIMARY KEY, first INTEGER, middle INTEGER, last INTEGER);
+         CREATE FUNCTION check_span() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.first > NEW.middle OR NEW.middle > NEW.last THEN
+             RAISE EXCEPTION 'span % runs backward', NEW.id;
+           END IF;
+           RETURN NULL;
+         END
+         $$;
+         CREATE CONSTRAINT TRIGGER spans_forward AFTER INSERT ON spans
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_span();",
+        &Pg2SqliteOptions::default(),
+    );
+    for (writes, message) in [
+        ("INSERT INTO spans VALUES ('s1', 1, 2, 0)", "span s1 runs backward"),
+        (
+            "INSERT INTO spans VALUES ('s1', 1, 2, 3);
+             INSERT INTO resources VALUES ('f1', 'folder')",
+            "a folder requires a parent edge",
+        ),
+    ] {
+        let error = transaction(&mut connection, &before_commit, writes).expect_err(writes);
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    transaction(&mut connection, &before_commit, "INSERT INTO spans VALUES ('s1', 1, 2, 3)")
+        .expect("a forward span commits");
+}
+
 #[test]
 fn a_later_batch_runs_the_checks_an_earlier_batch_declared() {
     let options = Pg2SqliteOptions::default();

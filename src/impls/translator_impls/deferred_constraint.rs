@@ -6,21 +6,23 @@
 //! values its body reads. A queued row's key is a deferred foreign key into
 //! [`BARRIERS`], which never holds a row, so a `COMMIT` fails with `FOREIGN
 //! KEY constraint failed` while any firing is still queued, and so does an
-//! autocommit write that queues one. [`drain`] runs the queue: deleting a row
-//! from [`CHECKS`] cascades to the firing's payload row, whose `AFTER DELETE`
-//! trigger is the translated body, so a violation aborts the drain with the
-//! body's own message and a passing body clears the row. Firings drain in the
-//! order they were queued, and a rollback takes its queued rows with it.
+//! autocommit write that queues one. [`drain`] runs the queue: the `AFTER
+//! DELETE` triggers of [`CHECKS`] are the translated bodies, each held to the
+//! rows its check queued, so a violation aborts the drain with the body's own
+//! message and a passing body clears the row. Firings drain in the order they
+//! were queued, and a rollback takes its queued rows with it.
+//!
+//! Every check shares [`CHECKS`], since SQLite compiles a scan of every table
+//! referencing the queue into each write that queues a firing.
 
-use alloc::collections::BTreeMap;
 use core::ops::ControlFlow;
 
 use sql_traits::{structs::ConstraintDeferral, traits::TriggerLike, utils::walk::walk_mut};
 use sqlparser::ast::{
     BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef, ConditionalStatements,
     ConstraintCharacteristics, CreateTrigger, DataType, DeferrableInitial, DropTrigger, Expr,
-    ForeignKeyConstraint, Ident, LimitClause, ObjectName, ObjectNamePart, ObjectType,
-    ReferentialAction, Statement, TriggerEvent, TriggerPeriod, VisitorMut,
+    ForeignKeyConstraint, Ident, LimitClause, ObjectName, ObjectNamePart, ReferentialAction,
+    Statement, TableObject, TriggerEvent, TriggerPeriod, VisitorMut,
 };
 
 #[cfg(not(feature = "std"))]
@@ -29,10 +31,12 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        function_helpers::{integer_literal, simple_function_expr, string_literal},
-        object_name::{append_suffix, last_ident, quoted_ident, strip_folded_suffix},
+        function_helpers::{integer_literal, string_literal},
+        object_name::{append_suffix, last_ident, last_ident_value_or_display, quoted_ident},
         query_builder::{from_relation, plain_table_factor, single_expr_query},
-        translator_impls::rls::{generated_key_column, generated_text_column, one_of},
+        translator_impls::rls::{
+            generated_key_column, generated_table_column, generated_text_column, one_of,
+        },
     },
     manifest::HelperKind,
     traits::translator::TranslatorWithContext,
@@ -44,10 +48,6 @@ pub(crate) const CHECKS: &str = "pg2sqlite_deferred_checks";
 /// The always-empty table a queued firing's deferred foreign key names.
 const BARRIERS: &str = "pg2sqlite_deferred_barriers";
 
-/// What a trigger's name takes on to name the table holding its queued
-/// firings.
-const PAYLOAD_SUFFIX: &str = "_pg2sqlite_rows";
-
 /// The kind of queue table `name` names, `None` for any other name.
 pub(crate) fn helper_kind(name: &str) -> Option<HelperKind> {
     if name.eq_ignore_ascii_case(CHECKS) {
@@ -55,16 +55,21 @@ pub(crate) fn helper_kind(name: &str) -> Option<HelperKind> {
     } else if name.eq_ignore_ascii_case(BARRIERS) {
         Some(HelperKind::DeferredBarriers)
     } else {
-        strip_folded_suffix(name, PAYLOAD_SUFFIX).map(|_| HelperKind::DeferredFirings)
+        None
     }
 }
 
-/// The key of [`BARRIERS`], of [`CHECKS`] and of every payload table, which
-/// orders the firings.
+/// The key of [`BARRIERS`] and of [`CHECKS`], which orders the firings.
 const ID: &str = "id";
 
-/// The payload column naming the event that queued the firing.
+/// The column of [`CHECKS`] naming the check that queued the firing.
+const SOURCE: &str = "source";
+
+/// The column of [`CHECKS`] naming the event that queued the firing.
 const EVENT: &str = "event";
+
+/// The columns of [`CHECKS`] a firing fills before the values its body reads.
+const FIRING: [&str; 2] = [SOURCE, EVENT];
 
 /// A row event a deferred constraint trigger fires on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,35 +161,20 @@ impl DeferredTrigger {
     /// The statements dropping every object the trigger translates into,
     /// `if_exists` as the source `DROP TRIGGER` says.
     pub(crate) fn drop_statements(&self, if_exists: bool) -> Vec<Statement> {
-        let mut statements: Vec<Statement> = self
-            .events
+        self.events
             .iter()
-            .map(|event| {
+            .flat_map(|event| {
+                [queue_trigger_name(&self.name, *event), check_trigger_name(&self.name, *event)]
+            })
+            .map(|trigger_name| {
                 Statement::DropTrigger(DropTrigger {
                     if_exists,
-                    trigger_name: queue_trigger_name(&self.name, *event),
+                    trigger_name,
                     table_name: None,
                     option: None,
                 })
             })
-            .collect();
-        statements.push(self.drop_payload(if_exists));
-        statements
-    }
-
-    /// The statement dropping the payload table, which takes the check
-    /// triggers attached to it along.
-    pub(crate) fn drop_payload(&self, if_exists: bool) -> Statement {
-        Statement::Drop {
-            object_type: ObjectType::Table,
-            if_exists,
-            names: vec![payload_name(&self.name)],
-            cascade: false,
-            restrict: false,
-            purge: false,
-            temporary: false,
-            table: None,
-        }
+            .collect()
     }
 }
 
@@ -246,13 +236,48 @@ pub(crate) fn check_clauses(trigger: &CreateTrigger) -> Result<(), Error> {
 ///
 /// The key of [`CHECKS`] references the key of [`BARRIERS`], so a queued row
 /// extends a barrier row that never exists. The `ON DELETE CASCADE` such an
-/// extension carries never fires.
-pub(crate) fn queue_tables() -> [Statement; 2] {
+/// extension carries never fires. [`CHECKS`] has as many value columns as the
+/// widest firing `statements` queue.
+pub(crate) fn queue_tables<'s>(statements: impl Iterator<Item = &'s Statement>) -> [Statement; 2] {
     let barriers = ast_builder::create_table(plain_name(BARRIERS), vec![generated_key_column()]);
     let mut key = generated_key_column();
-    key.options.push(foreign_key(BARRIERS, Some(ReferentialAction::Cascade), true));
-    let checks = ast_builder::create_table(plain_name(CHECKS), vec![key]);
-    [barriers, checks]
+    key.options.push(barrier_key());
+    let mut columns = vec![
+        key,
+        generated_table_column(SOURCE, DataType::Text, true),
+        generated_text_column(
+            EVENT,
+            one_of(EVENT, &DeferredEvent::ALL.map(DeferredEvent::keyword)),
+        ),
+    ];
+    let width = statements.filter_map(queued_values).max().unwrap_or_default();
+    columns.extend((0..width).map(|position| {
+        ColumnDef {
+            name: value_column(position),
+            data_type: DataType::Custom(plain_name("ANY"), Vec::new()),
+            options: Vec::new(),
+        }
+    }));
+    [barriers, ast_builder::create_table(plain_name(CHECKS), columns)]
+}
+
+/// How many values the trigger `statement` creates queues with a firing,
+/// `None` for a statement creating no queueing trigger.
+fn queued_values(statement: &Statement) -> Option<usize> {
+    let Statement::CreateTrigger(CreateTrigger {
+        statements: Some(ConditionalStatements::BeginEnd(body)),
+        ..
+    }) = statement
+    else {
+        return None;
+    };
+    body.statements.iter().find_map(|statement| {
+        let Statement::Insert(insert) = statement else { return None };
+        let TableObject::TableName(table) = &insert.table else { return None };
+        last_ident(table)
+            .is_some_and(|table| table.value == CHECKS)
+            .then(|| insert.columns.len().saturating_sub(FIRING.len()))
+    })
 }
 
 /// `DELETE FROM` [`CHECKS`], which runs every queued body and fails on the
@@ -279,15 +304,15 @@ pub(crate) fn pending() -> Statement {
     ast_builder::select_statement(query)
 }
 
-/// Translates a deferred constraint trigger into its payload table, one
-/// trigger per event queueing the firing, and one per event running the body
-/// when the drain deletes the firing.
+/// Translates a deferred constraint trigger into one trigger per event queueing
+/// the firing, and one per event running the body when the drain deletes the
+/// firing.
 ///
 /// Each event is first translated as the immediate trigger it would be, so
 /// the `WHEN` clause, the delivery guard and the body read as they do there.
 /// The `WHEN` clause stays on the queueing trigger, since PostgreSQL evaluates
-/// it when the event happens. The body moves to the payload table, its `NEW`
-/// and `OLD` columns read from the values queued with the firing, `NULL` where
+/// it when the event happens. The body moves to the queue, its `NEW` and `OLD`
+/// columns read from the values queued with the firing, `NULL` where
 /// the event has no such row as in PostgreSQL.
 ///
 /// # Errors
@@ -340,13 +365,12 @@ pub(crate) struct QueuedEvent {
     pub(crate) body: Vec<Statement>,
 }
 
-/// The payload table of the check `name`, one trigger per event queueing its
-/// firings, and one per event running its body when the drain deletes the
-/// firing.
+/// One trigger per event queueing the firings of the check `name`, and one per
+/// event running its body when the drain deletes the firing.
 ///
-/// The body moves to the payload table, its `NEW` and `OLD` columns read from
-/// the values queued with the firing, `NULL` where the event has no such row
-/// as in PostgreSQL.
+/// The body moves to [`CHECKS`], its `NEW` and `OLD` columns read from the
+/// values queued with the firing, `NULL` where the event has no such row as in
+/// PostgreSQL.
 ///
 /// # Errors
 ///
@@ -356,15 +380,22 @@ pub(crate) fn queued(
     name: &ObjectName,
     mut events: Vec<QueuedEvent>,
 ) -> Result<Vec<Statement>, Error> {
-    let mut columns = PayloadColumns::default();
+    let mut values = QueuedValues::default();
     for event in &mut events {
         for statement in &mut event.body {
-            columns.read_from(statement)?;
+            values.read_from(statement)?;
         }
     }
 
-    let payload = payload_name(name);
-    let mut statements = vec![columns.table(&payload)];
+    let source = last_ident_value_or_display(name);
+    let equals = |column: &str, value: &str| {
+        Expr::BinaryOp {
+            left: Box::new(pseudo_column("OLD", quoted_ident(column))),
+            op: BinaryOperator::Eq,
+            right: Box::new(string_literal(value)),
+        }
+    };
+    let mut statements = Vec::with_capacity(2 * events.len());
     for QueuedEvent { table, kind, event, condition, body } in events {
         statements.push(ast_builder::trigger(
             queue_trigger_name(name, kind),
@@ -373,18 +404,18 @@ pub(crate) fn queued(
             event,
             true,
             condition,
-            columns.queue(&payload, kind),
+            vec![values.queue(&source, kind)],
         ));
         statements.push(ast_builder::trigger(
-            append_suffix(name, &format!("_pg2sqlite_check_{}", kind.suffix())),
-            payload.clone(),
+            check_trigger_name(name, kind),
+            plain_name(CHECKS),
             TriggerPeriod::After,
             TriggerEvent::Delete,
             true,
             Some(Expr::BinaryOp {
-                left: Box::new(pseudo_column("OLD", quoted_ident(EVENT))),
-                op: BinaryOperator::Eq,
-                right: Box::new(string_literal(kind.keyword())),
+                left: Box::new(equals(SOURCE, &source)),
+                op: BinaryOperator::And,
+                right: Box::new(equals(EVENT, kind.keyword())),
             }),
             body,
         ));
@@ -422,32 +453,34 @@ fn queue_trigger_name(name: &ObjectName, event: DeferredEvent) -> ObjectName {
     append_suffix(name, &format!("_pg2sqlite_{}", event.suffix()))
 }
 
-/// The name of the table holding the trigger's queued firings.
-fn payload_name(name: &ObjectName) -> ObjectName {
-    append_suffix(name, PAYLOAD_SUFFIX)
+/// The name of the trigger running the body for the firings of `event`.
+fn check_trigger_name(name: &ObjectName, event: DeferredEvent) -> ObjectName {
+    append_suffix(name, &format!("_pg2sqlite_check_{}", event.suffix()))
+}
+
+/// The column of [`CHECKS`] holding the value a firing queues at `position`.
+fn value_column(position: usize) -> Ident {
+    quoted_ident(&format!("value_{}", position + 1))
 }
 
 fn plain_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))])
 }
 
-fn foreign_key(
-    table: &str,
-    on_delete: Option<ReferentialAction>,
-    deferred: bool,
-) -> ColumnOptionDef {
+/// The deferred foreign key a queued firing breaks until it drains.
+fn barrier_key() -> ColumnOptionDef {
     ColumnOptionDef {
         name: None,
         option: ColumnOption::ForeignKey(ForeignKeyConstraint {
             name: None,
             index_name: None,
             columns: Vec::new(),
-            foreign_table: plain_name(table),
+            foreign_table: plain_name(BARRIERS),
             referred_columns: vec![quoted_ident(ID)],
-            on_delete,
+            on_delete: Some(ReferentialAction::Cascade),
             on_update: None,
             match_kind: None,
-            characteristics: deferred.then_some(ConstraintCharacteristics {
+            characteristics: Some(ConstraintCharacteristics {
                 deferrable: Some(true),
                 initially: Some(DeferrableInitial::Deferred),
                 enforced: None,
@@ -461,7 +494,7 @@ fn pseudo_column(row: &str, column: Ident) -> Expr {
 }
 
 /// Which pseudo-row a body column read names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PseudoRow {
     Old,
     New,
@@ -484,96 +517,66 @@ impl PseudoRow {
             Self::New => "NEW",
         }
     }
-
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Old => "old_",
-            Self::New => "new_",
-        }
-    }
 }
 
-/// The `OLD` and `NEW` columns the bodies read, each stored in a payload
-/// column named after it, keyed as SQLite folds column names.
+/// The `OLD` and `NEW` columns a check's bodies read, each queued in the value
+/// column at its position.
 #[derive(Default)]
-struct PayloadColumns {
-    read: BTreeMap<(PseudoRow, String), Ident>,
+struct QueuedValues {
+    read: Vec<(PseudoRow, Ident)>,
 }
 
-impl PayloadColumns {
-    fn payload_ident(row: PseudoRow, column: &Ident) -> Ident {
-        quoted_ident(&format!("{}{}", row.prefix(), column.value))
+impl QueuedValues {
+    /// The position of `column` of `row`, as SQLite compares column names.
+    fn position(&mut self, row: PseudoRow, column: &Ident) -> usize {
+        let held = self
+            .read
+            .iter()
+            .position(|(own, read)| *own == row && read.value.eq_ignore_ascii_case(&column.value));
+        held.unwrap_or_else(|| {
+            self.read.push((row, column.clone()));
+            self.read.len() - 1
+        })
     }
 
     /// Records the pseudo-row columns `statement` reads and rewrites each
-    /// read to the payload column of the deleted queue row.
+    /// read to the value column of the deleted queue row.
     fn read_from(&mut self, statement: &mut Statement) -> Result<(), Error> {
-        let mut rewriter = Rewriter { columns: self };
-        match walk_mut(statement, &mut rewriter) {
+        match walk_mut(statement, &mut Rewriter { values: self }) {
             ControlFlow::Continue(()) => Ok(()),
             ControlFlow::Break(error) => Err(error),
         }
     }
 
-    fn table(&self, name: &ObjectName) -> Statement {
-        let mut key = generated_key_column();
-        key.options.push(foreign_key(CHECKS, Some(ReferentialAction::Cascade), false));
-        let mut columns = vec![
-            key,
-            generated_text_column(
-                EVENT,
-                one_of(EVENT, &DeferredEvent::ALL.map(DeferredEvent::keyword)),
-            ),
-        ];
-        columns.extend(self.read.iter().map(|((row, _), column)| {
-            ColumnDef {
-                name: Self::payload_ident(*row, column),
-                data_type: DataType::Custom(plain_name("ANY"), Vec::new()),
-                options: Vec::new(),
-            }
-        }));
-        ast_builder::create_table(name.clone(), columns)
-    }
-
-    /// The statements queueing one firing of `event`.
-    fn queue(&self, payload: &ObjectName, event: DeferredEvent) -> Vec<Statement> {
+    /// The statement queueing one firing of `event` for the check `source`.
+    fn queue(&self, source: &str, event: DeferredEvent) -> Statement {
         let (has_old, has_new) = event.rows();
-        let mut targets = vec![plain_column(ID), plain_column(EVENT)];
-        let mut values = vec![
-            simple_function_expr("last_insert_rowid", Vec::new(), None),
-            string_literal(event.keyword()),
-        ];
-        for ((row, _), column) in &self.read {
-            targets.push(ObjectName(vec![ObjectNamePart::Identifier(Self::payload_ident(
-                *row, column,
-            ))]));
-            let present = match row {
-                PseudoRow::Old => has_old,
-                PseudoRow::New => has_new,
-            };
-            values.push(if present {
-                pseudo_column(row.keyword(), column.clone())
-            } else {
-                Expr::Value(sqlparser::ast::Value::Null.into())
-            });
-        }
-        vec![
-            ast_builder::insert(
-                plain_name(CHECKS),
-                vec![plain_column(ID)],
-                ast_builder::values(vec![vec![Expr::Value(sqlparser::ast::Value::Null.into())]]),
-            ),
-            ast_builder::insert(payload.clone(), targets, ast_builder::values(vec![values])),
-        ]
+        let columns = FIRING
+            .into_iter()
+            .map(quoted_ident)
+            .chain((0..self.read.len()).map(value_column))
+            .map(|column| ObjectName(vec![ObjectNamePart::Identifier(column)]))
+            .collect();
+        let values = [string_literal(source), string_literal(event.keyword())]
+            .into_iter()
+            .chain(self.read.iter().map(|(row, column)| {
+                let present = match row {
+                    PseudoRow::Old => has_old,
+                    PseudoRow::New => has_new,
+                };
+                if present {
+                    pseudo_column(row.keyword(), column.clone())
+                } else {
+                    Expr::Value(sqlparser::ast::Value::Null.into())
+                }
+            }))
+            .collect();
+        ast_builder::insert(plain_name(CHECKS), columns, ast_builder::values(vec![values]))
     }
-}
-
-fn plain_column(name: &str) -> ObjectName {
-    ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
 
 struct Rewriter<'a> {
-    columns: &'a mut PayloadColumns,
+    values: &'a mut QueuedValues,
 }
 
 impl VisitorMut for Rewriter<'_> {
@@ -588,10 +591,8 @@ impl VisitorMut for Rewriter<'_> {
                 let [_, column] = parts.as_slice() else {
                     return ControlFlow::Break(whole_row_refusal(row));
                 };
-                let column = column.clone();
-                let payload = PayloadColumns::payload_ident(row, &column);
-                self.columns.read.entry((row, column.value.to_ascii_lowercase())).or_insert(column);
-                *expr = pseudo_column("OLD", payload);
+                let position = self.values.position(row, column);
+                *expr = pseudo_column("OLD", value_column(position));
             }
             Expr::Identifier(ident) => {
                 if let Some(row) = PseudoRow::of(ident) {

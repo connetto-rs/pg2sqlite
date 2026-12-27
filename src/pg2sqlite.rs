@@ -400,7 +400,7 @@ fn generated_prelude<'s, DB: crate::catalog::Catalog>(
         .any(definer::uses_stack)
         .then(|| ("the definer owner stack", definer::stack_table()));
     let deferred_queue = (!context.deferred_triggers().is_empty())
-        .then(deferred_constraint::queue_tables)
+        .then(|| deferred_constraint::queue_tables(translated.iter().flatten()))
         .into_iter()
         .flatten()
         .map(|statement| ("the deferred constraint check queue", statement));
