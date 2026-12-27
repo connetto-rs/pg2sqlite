@@ -4,7 +4,10 @@
 //! run.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error};
+use pg2sqlite::{
+    errors::Error,
+    prelude::{Pg2Sqlite, Pg2SqliteOptions, postgres_error},
+};
 use postgres_harness::{ServerDatabase, apply, fresh_database};
 use sql_traits::structs::Deployment;
 use sqlparser::{dialect::SQLiteDialect, parser::Parser};
@@ -26,6 +29,17 @@ diesel::table! {
 type Row = (i32, Option<String>, Option<String>);
 
 const VIOLATION: Option<&str> = Some("new row violates row-level security policy");
+
+/// A row a write returns.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, QueryableByName)]
+struct Returned {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    id: i32,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    tag: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    note: Option<String>,
+}
 
 /// PostgreSQL acting as `app` and a replica of one schema.
 pub(super) struct Engines {
@@ -64,15 +78,7 @@ impl Engines {
 
     fn answer(&mut self, dml: &str, on_server: Option<&str>, on_replica: Option<&str>) {
         let server = apply(self.postgres.connection(), dml).err().map(|error| error.to_string());
-        let schema =
-            Pg2Sqlite::default().sql(&self.batch).expect("parse").build_schema().expect("schema");
-        let translated = Pg2Sqlite::default()
-            .sql(dml)
-            .expect("parse")
-            .translate_to_sql_with_schema(&schema, &self.options)
-            .expect("translate")
-            .into_vec()
-            .join(";\n");
+        let translated = self.translated(dml).expect("translate").join(";\n");
         let replica = self.sqlite.batch_execute(&translated).err().map(|error| {
             let error = error.to_string();
             let message = postgres_error(&error).map(|refused| refused.message().to_owned());
@@ -97,6 +103,47 @@ impl Engines {
             rows.load::<Row>(self.postgres.connection()).expect("read items"),
             "after {dml}"
         );
+    }
+
+    /// The statements `dml` translates to on the replica.
+    fn translated(&self, dml: &str) -> Result<Vec<String>, Error> {
+        let schema =
+            Pg2Sqlite::default().sql(&self.batch).expect("parse").build_schema().expect("schema");
+        Pg2Sqlite::default()
+            .sql(dml)
+            .expect("parse")
+            .translate_to_sql_with_schema(&schema, &self.options)
+            .map(|translated| translated.into_vec())
+    }
+
+    /// Holds both engines to the same rows returned by `dml`, a write whose
+    /// `RETURNING` answers an `id`, a `tag` and a `note`, and to the same rows
+    /// after.
+    pub(super) fn return_alike(&mut self, dml: &str) {
+        let translated = self.translated(dml).unwrap_or_else(|error| panic!("{dml}: {error}"));
+        let (translated, before) = translated.split_last().expect("a statement");
+        self.sqlite.batch_execute(&before.join(";\n")).expect("prepare the replica");
+        let mut server: Vec<Returned> = diesel::sql_query(dml)
+            .load(self.postgres.connection())
+            .unwrap_or_else(|error| panic!("PostgreSQL refused {dml}: {error}"));
+        let mut replica: Vec<Returned> = diesel::sql_query(translated)
+            .load(&mut self.sqlite)
+            .unwrap_or_else(|error| panic!("the replica refused {translated}: {error}"));
+        server.sort();
+        replica.sort();
+        assert!(!server.is_empty(), "{dml} returns no row");
+        assert_eq!(replica, server, "{dml} as {translated}");
+        let rows = items::table.order(items::id);
+        assert_eq!(
+            rows.load::<Row>(&mut self.sqlite).expect("read the replica"),
+            rows.load::<Row>(self.postgres.connection()).expect("read items"),
+            "after {dml}"
+        );
+    }
+
+    /// The refusal translating `dml` ends in, `None` where it translates.
+    pub(super) fn refusal(&self, dml: &str) -> Option<String> {
+        self.translated(dml).err().map(|error| error.to_string())
     }
 
     /// How many rows of `items` the replica holds.

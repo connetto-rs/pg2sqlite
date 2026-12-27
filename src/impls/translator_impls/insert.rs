@@ -219,6 +219,9 @@ impl crate::traits::translator::TranslatorWithContext for Insert {
             options.schema_is_complete(),
             "INSERT",
         )?;
+        if let Some(table) = target.optional() {
+            return_assigned_values(self, &mut insert, table, schema, options, emit)?;
+        }
 
         let rewrites = target.optional().map_or_else(ColumnRewrites::default, |table| {
             ColumnRewrites::of_table(table, schema, options)
@@ -1711,6 +1714,58 @@ fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
     }
 
     Ok(None)
+}
+
+/// Has `insert`, the translated insert of `source` into `table`, return each
+/// column a trigger assigns as the value it assigns.
+///
+/// # Errors
+///
+/// Fails as [`answer_insert`](super::returned_fills::answer_insert) does.
+fn return_assigned_values<DB: sql_traits::traits::DatabaseLike>(
+    source: &Insert,
+    insert: &mut Insert,
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<(), crate::errors::Error> {
+    let Some(items) = insert.returning.take() else { return Ok(()) };
+    let updates = matches!(&source.on, Some(sqlparser::ast::OnInsert::OnConflict(conflict))
+        if matches!(conflict.action, sqlparser::ast::OnConflictAction::DoUpdate(_)));
+    let mut left_out = |read: &[SelectItem]| {
+        Ok(returns_view_row(table, schema, options)?
+            && database_filled_column(read, (source, insert), table, schema, options, emit)?
+                .is_some())
+    };
+    let items = super::returned_fills::answer_insert(
+        items,
+        table,
+        updates,
+        &mut left_out,
+        schema,
+        options,
+    )?;
+    insert.returning = Some(items);
+    Ok(())
+}
+
+/// Whether an insert into `table` returns the row of a view, which holds only
+/// what the insert wrote.
+///
+/// # Errors
+///
+/// Fails as [`has_backing_table`](crate::impls::privileges::has_backing_table)
+/// does.
+fn returns_view_row<DB: sql_traits::traits::DatabaseLike>(
+    table: &<DB as sql_traits::traits::DatabaseLike>::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<bool, crate::errors::Error> {
+    Ok(super::overlay::is_overlaid(table, options)
+        || !options.is_strict_rls_validation()
+            && options.running_as().is_none()
+            && crate::impls::privileges::has_backing_table(table, schema, options)?)
 }
 
 /// Refuses an insert returning a key a `BEFORE` trigger supplies, since SQLite
