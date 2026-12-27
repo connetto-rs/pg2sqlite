@@ -8,7 +8,8 @@ use sql_traits::{
     traits::{ColumnLike, ForeignKeyLike, FunctionLike, TableLike},
 };
 use sqlparser::ast::{
-    ConstraintReferenceMatchKind, Ident, ObjectName, ReferentialAction, Statement, TriggerEvent,
+    ConstraintReferenceMatchKind, FunctionSecurity, Ident, ObjectName, ReferentialAction,
+    Statement, TriggerEvent,
 };
 
 use super::{Key, Names, Parts, no_sqlite_key, quoted_name, sqlite, string_literal};
@@ -104,7 +105,8 @@ fn observed<DB: sql_traits::traits::DatabaseLike>(
     }
     let mut served = None;
     for function in schema.functions() {
-        if definer::returns_trigger(function, schema)
+        if function.security_mode() != FunctionSecurity::Definer
+            || definer::returns_trigger(function, schema)
             || definer::definer_owner(function, schema)?.is_none()
         {
             continue;
