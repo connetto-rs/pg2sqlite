@@ -687,7 +687,7 @@ fn without_update_columns(part: &mut CreateTrigger) {
 /// `trigger` as a `CREATE TRIGGER` built from what [`TriggerLike`] answers,
 /// leaving out the function's arguments, the referenced table of a
 /// constraint trigger and `ENFORCED`, which it does not answer.
-fn stored_declaration<T: TriggerLike>(trigger: &T, schema: &T::DB) -> CreateTrigger {
+pub(super) fn stored_declaration<T: TriggerLike>(trigger: &T, schema: &T::DB) -> CreateTrigger {
     use sqlparser::ast::{
         ConstraintCharacteristics, DeferrableInitial, FunctionDesc, TriggerExecBody,
         TriggerExecBodyType, TriggerReferencing, TriggerReferencingType,
@@ -940,12 +940,21 @@ impl TriggerSlots {
     }
 
     /// The `BEFORE` triggers assigning `NEW` whose writes `slot` runs first,
-    /// when it is a table's `AFTER INSERT` or `AFTER UPDATE` slot.
+    /// when it is a table's `AFTER INSERT` or `AFTER UPDATE` slot. One
+    /// computed before its row is stored
+    /// ([`insert_stamp`](super::insert_stamp)) has no part there.
     fn maintainers(&self, slot: &SlotKey) -> Vec<&CreateTrigger> {
         if !is_frame_slot(slot) {
             return Vec::new();
         }
-        self.assigning.members(&SlotKey { timing: Timing::Before, ..slot.clone() })
+        let mut members =
+            self.assigning.members(&SlotKey { timing: Timing::Before, ..slot.clone() });
+        members.retain(|member| {
+            self.parts
+                .get(&trigger_key(*member))
+                .is_none_or(|parts| parts.iter().any(|part| runs_in(part, slot)))
+        });
+        members
     }
 
     /// The `AFTER` triggers of `slot`, plain and constraint, in name order.

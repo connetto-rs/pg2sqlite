@@ -300,6 +300,8 @@ pub(crate) struct PrewalkCatalogs {
     /// the triggers it fires run as, since SQLite fixes a key's actions with
     /// its table.
     batch_triggers: Vec<Rc<TableTrigger>>,
+    /// The `BEFORE INSERT` triggers computed before their row is stored.
+    insert_stamps: Vec<crate::impls::translator_impls::insert_stamp::InsertStamp>,
     /// Every trigger a schema of the batch holds, those of the schema it
     /// starts from and each version of one the batch creates, on the table
     /// it is created on.
@@ -1558,11 +1560,15 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// Whether the replica leaves a trigger on the table `key` names to the
     /// server for some of the roles served and runs it for the others.
     pub(crate) fn splits_trigger_of(&self, key: &TableKey) -> bool {
-        self.batch_triggers().iter().any(|trigger| {
-            trigger.table == *key
-                && !self.leaves_to_server(&trigger.name)
-                && self.leaves_for(&trigger.name, |_| true)
-        })
+        self.batch_triggers()
+            .iter()
+            .any(|trigger| trigger.table == *key && self.splits_trigger(&trigger.name))
+    }
+
+    /// Whether the replica leaves the trigger `name` to the server for some of
+    /// the roles served and runs it for the others.
+    pub(crate) fn splits_trigger(&self, name: &str) -> bool {
+        !self.leaves_to_server(name) && self.leaves_for(name, |_| true)
     }
 
     /// The position of the role in force among the ones the translation
@@ -1742,6 +1748,41 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// [`record_every_trigger`](Self::record_every_trigger) records them.
     pub(crate) fn every_trigger(&self) -> &[TableTrigger] {
         &self.catalogs.every_trigger
+    }
+
+    pub(crate) fn set_insert_stamps(
+        &mut self,
+        stamps: Vec<crate::impls::translator_impls::insert_stamp::InsertStamp>,
+    ) {
+        self.catalogs.to_mut().insert_stamps = stamps;
+    }
+
+    /// The stamps of `table`.
+    pub(crate) fn insert_stamps_on<T: sql_traits::traits::TableLike>(
+        &self,
+        table: &T,
+    ) -> impl Iterator<Item = &crate::impls::translator_impls::insert_stamp::InsertStamp> {
+        let key = TableKey::from(table);
+        self.catalogs.insert_stamps.iter().filter(move |stamp| stamp.is_on(&key))
+    }
+
+    /// Whether a stamp of `table` assigns `column`.
+    pub(crate) fn stamps_column<T: sql_traits::traits::TableLike>(
+        &self,
+        table: &T,
+        column: &str,
+    ) -> bool {
+        self.insert_stamps_on(table)
+            .any(|stamp| stamp.columns().any(|assigned| assigned.eq_ignore_ascii_case(column)))
+    }
+
+    /// The stamp `trigger`, one firing on `INSERT` alone, is computed as.
+    pub(crate) fn insert_stamp(
+        &self,
+        trigger: &impl TriggerLike,
+    ) -> Option<&crate::impls::translator_impls::insert_stamp::InsertStamp> {
+        let (table, folded) = crate::impls::translator_impls::trigger_slots::trigger_key(trigger);
+        self.catalogs.insert_stamps.iter().find(|stamp| stamp.is(&table, &folded))
     }
 
     /// The triggers each table carries once the batch has run.

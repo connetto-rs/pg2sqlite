@@ -525,6 +525,30 @@ pub(super) fn written_past_caller<DB: sql_traits::traits::DatabaseLike>(
     Ok(false)
 }
 
+/// Whether an insert through `view` writes `table`, which it does unless the
+/// view's owner may insert none of the columns the view passes through.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the view runs into.
+pub(super) fn inserts_into_table<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    table: &trigger_slots::TableKey,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    let Some(base) = view.updatable_base(schema)? else { return Ok(false) };
+    let WrittenRelation::Table { table: written, columns, .. } = base.relation else {
+        return Ok(false);
+    };
+    if trigger_slots::TableKey::from(written) != *table {
+        return Ok(false);
+    }
+    let Runner::Owner(owner) = runner(view, schema, options)? else { return Ok(true) };
+    let grants = RoleTable::of(written, Some(owner), schema)?;
+    Ok(columns.iter().flatten().any(|column| grants.inserts(column.column_name())))
+}
+
 /// What `role` holds on the output columns of `view`, `width` of them.
 fn view_privileges<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
