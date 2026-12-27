@@ -6,6 +6,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresent
 
 use crate::helpers::{
     self,
+    acting::ActingAs,
     deployment::{caller, deployment, scalar},
 };
 
@@ -30,7 +31,7 @@ fn options() -> Pg2SqliteOptions {
         .with_uuid_representation(UuidRepresentation::Text)
         .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
         .with_deployment(deployment(["app"], [caller("app.user_id", "uuid")]))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// [`SCHEMA`], `extra` and a read policy keeping `predicate`.

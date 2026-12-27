@@ -8,6 +8,7 @@ use diesel::RunQueryDsl;
 use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation};
 
 use crate::helpers::{
+    acting::ActingAs,
     apply_translated_ddl,
     deployment::{caller, deployment},
     establish_connection, set_session_user_id, translate_statements,
@@ -27,7 +28,7 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_deployment(deployment(["member"], [caller("app.user_id", "uuid")]))
-        .with_acting_role("member")
+        .acting_as("member")
         .with_rls_audit_table_name("rls_audit")
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
 }

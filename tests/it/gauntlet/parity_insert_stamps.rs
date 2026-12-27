@@ -9,7 +9,7 @@ use postgres_harness::{ServerDatabase, apply, fresh_database};
 use super::harness::execute_ddl;
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, postgres as postgres_harness},
 };
 
 diesel::table! {
@@ -74,7 +74,7 @@ fn options() -> Pg2SqliteOptions {
 fn acting_as_app() -> Pg2SqliteOptions {
     let deployment =
         sql_traits::structs::Deployment::new("web", ["app"], []).expect("a valid deployment");
-    options().with_deployment(deployment).with_acting_role("app")
+    options().with_deployment(deployment).acting_as("app")
 }
 
 fn delivering(connection: &mut SqliteConnection, delivered: bool) {

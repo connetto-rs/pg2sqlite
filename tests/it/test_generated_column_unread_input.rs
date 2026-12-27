@@ -3,9 +3,11 @@
 //! compute the column from it.
 
 use diesel::{prelude::*, sql_types::Bool};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
+use crate::helpers::{
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
+};
 
 diesel::table! {
     priced (id) {
@@ -53,7 +55,7 @@ fn assert_names_the_grant(refusal: &str) {
 
 #[test]
 fn a_generated_column_is_refused_without_its_input() {
-    let bob = options().with_acting_role("bob");
+    let bob = options().acting_as("bob");
     let batch = BothCatalogs::default()
         .sql(&priced("GRANT SELECT (id, net) ON priced TO bob;"))
         .expect("parse");
@@ -63,17 +65,8 @@ fn a_generated_column_is_refused_without_its_input() {
 }
 
 #[test]
-fn only_the_role_missing_the_input_is_refused() {
-    let sql = priced("GRANT SELECT (id, net) ON priced TO bob; GRANT SELECT ON priced TO carol;");
-    let batch = Pg2Sqlite::default().sql(&sql).expect("parse");
-    batch.translate(&options().with_acting_role("carol")).expect("carol reads the input");
-    let refused = batch.translate_with_manifest_as(&options(), ["carol", "bob"]);
-    assert_names_the_grant(&refused.expect_err("translated").to_string());
-}
-
-#[test]
 fn a_role_reading_no_value_computed_from_a_hidden_input_is_served() {
-    let bob = options().with_acting_role("bob");
+    let bob = options().acting_as("bob");
     for grants in ["GRANT SELECT (id, note) ON priced TO bob;", "GRANT SELECT ON priced TO carol;"]
     {
         let batch = BothCatalogs::default().sql(&priced(grants)).expect("parse");
@@ -83,7 +76,7 @@ fn a_role_reading_no_value_computed_from_a_hidden_input_is_served() {
 
 #[test]
 fn a_delivered_row_holding_the_input_computes_the_column() {
-    let options = options().with_acting_role("bob").with_rls_exemption_function("delivers");
+    let options = options().acting_as("bob").with_rls_exemption_function("delivers");
     let script = BothCatalogs::default()
         .sql(&priced("GRANT SELECT (id, price, net) ON priced TO bob;"))
         .expect("parse")

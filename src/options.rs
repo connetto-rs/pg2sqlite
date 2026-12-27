@@ -123,8 +123,6 @@ pub struct Pg2SqliteOptions {
     /// The reserved marker used to name deny triggers for read-only non-RLS
     /// tables (`<table><marker>_insert` and so on).
     readonly_deny_trigger_suffix: String,
-    /// The deployment acting role this translation runs as.
-    acting_role: Option<String>,
     /// The caller-registered function answering the role a connection acts
     /// as. Set via `with_runtime_role_function`.
     runtime_role_function: Option<String>,
@@ -195,7 +193,6 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             array_representation: Option::<ArrayRepresentation>::arbitrary(u)?,
             rls_table_suffix: String::arbitrary(u)?,
             readonly_deny_trigger_suffix: String::arbitrary(u)?,
-            acting_role: Option::<String>::arbitrary(u)?,
             // Refused without a deployment.
             runtime_role_function: None,
             settled_role: None,
@@ -234,7 +231,6 @@ impl Default for Pg2SqliteOptions {
             array_representation: None,
             rls_table_suffix: "_rls".to_string(),
             readonly_deny_trigger_suffix: "__readonly".to_string(),
-            acting_role: None,
             runtime_role_function: None,
             settled_role: None,
             schema_owner_role: None,
@@ -1575,9 +1571,6 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// serves, `None` where none is.
     pub(crate) fn position_in_force(&self) -> Option<usize> {
         let role = self.role_in_force()?;
-        if self.get_runtime_role_function().is_none() {
-            return Some(0);
-        }
         self.get_deployment()?.acting_roles().position(|acting| acting == role)
     }
 
@@ -1764,16 +1757,6 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     ) -> impl Iterator<Item = &crate::impls::translator_impls::insert_stamp::InsertStamp> {
         let key = TableKey::from(table);
         self.catalogs.insert_stamps.iter().filter(move |stamp| stamp.is_on(&key))
-    }
-
-    /// Whether a stamp of `table` assigns `column`.
-    pub(crate) fn stamps_column<T: sql_traits::traits::TableLike>(
-        &self,
-        table: &T,
-        column: &str,
-    ) -> bool {
-        self.insert_stamps_on(table)
-            .any(|stamp| stamp.columns().any(|assigned| assigned.eq_ignore_ascii_case(column)))
     }
 
     /// The stamp `trigger`, one firing on `INSERT` alone, is computed as.
@@ -2263,34 +2246,6 @@ impl Pg2SqliteOptions {
     }
 
     #[must_use]
-    /// Names the deployment acting role this translation runs as, whose grants
-    /// decide which tables, columns and writes reach the replica, which
-    /// policies apply, and which `current_user`, `current_role`, `user` and
-    /// `current_setting('role')` answer.
-    ///
-    /// `current_setting('role')` answers the role a request selected with
-    /// `SET ROLE`, so it is refused when the acting role is the login role,
-    /// which a request may act as without one.
-    ///
-    /// The translation is refused where the role reads a generated column
-    /// without the columns it is computed from, which a row delivered to it
-    /// holds as `NULL`.
-    ///
-    /// The role has to be one of the acting roles of the deployment passed
-    /// with [`with_deployment`](Self::with_deployment), declared in the
-    /// schema.
-    pub fn with_acting_role(mut self, role: impl Into<String>) -> Self {
-        self.acting_role = Some(role.into());
-        self
-    }
-
-    #[must_use]
-    /// Returns the acting role this translation runs as.
-    pub fn get_acting_role(&self) -> Option<&str> {
-        self.acting_role.as_deref()
-    }
-
-    #[must_use]
     /// Names the SQLite function every connection registers to answer the
     /// role it acts as, so that one translation serves every acting role of
     /// the deployment passed with [`with_deployment`](Self::with_deployment).
@@ -2328,9 +2283,8 @@ impl Pg2SqliteOptions {
     ///
     /// The translation is refused where the acting roles need different SQL,
     /// as when a view reads with its owner's rights a table only some of them
-    /// may read, where a role reads a generated column without the columns it
-    /// is computed from, and with
-    /// [`with_acting_role`](Self::with_acting_role), which names one role.
+    /// may read, and where a role reads a generated column without the columns
+    /// it is computed from.
     pub fn with_runtime_role_function(mut self, name: impl Into<String>) -> Self {
         self.runtime_role_function = Some(name.into());
         self
@@ -2357,14 +2311,10 @@ impl Pg2SqliteOptions {
         self
     }
 
-    /// The role the translation settles role-dependent answers for. Under a
-    /// runtime role function it is `None` in the parts serving every role, and
-    /// the acting role otherwise.
+    /// The role the translation settles role-dependent answers for, `None` in
+    /// the parts serving every role.
     pub(crate) fn role_in_force(&self) -> Option<&str> {
-        match self.runtime_role_function {
-            Some(_) => self.settled_role.as_deref(),
-            None => self.acting_role.as_deref(),
-        }
+        self.settled_role.as_deref()
     }
 
     #[must_use]
@@ -2410,9 +2360,10 @@ impl Pg2SqliteOptions {
     /// Sets the deployment whose requests the translation serves.
     ///
     /// The deployment declares the login role `session_user` answers, the
-    /// acting roles [`with_acting_role`](Self::with_acting_role) chooses
-    /// from, and every session setting a statement reads: its type, how a set
-    /// is packed, the fields of a JSON document and whether a request may
+    /// acting roles
+    /// [`with_runtime_role_function`](Self::with_runtime_role_function)
+    /// answers, and every session setting a statement reads: its type, how a
+    /// set is packed, the fields of a JSON document and whether a request may
     /// leave it unset. A statement reading a setting or a role is refused
     /// without one. Its server zone, from
     /// [`Deployment::with_default_time_zone`], is the zone the session running
@@ -2861,5 +2812,8 @@ impl Pg2SqliteOptions {
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn acting_as(role: &str) -> Pg2SqliteOptions {
     let deployment = Deployment::new(role, [role], []).expect("one acting role");
-    Pg2SqliteOptions::default().with_deployment(deployment).with_acting_role(role)
+    Pg2SqliteOptions::default()
+        .with_deployment(deployment)
+        .with_runtime_role_function("acting_role")
+        .settled_as(role)
 }

@@ -9,7 +9,7 @@ use pg2sqlite::{
 };
 use sql_traits::structs::Deployment;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 const STAMPED: &str = "
 CREATE TABLE effects (id INT PRIMARY KEY, label TEXT NOT NULL, stamp TEXT NOT NULL);
@@ -72,7 +72,7 @@ fn uuid_options() -> Pg2SqliteOptions {
 fn own_tables_options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("app", ["app"], []).expect("a valid deployment"))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name(crate::test_own_tables_sqlippy::AUDIT_TABLE)
         .with_strict_rls_validation()
 }

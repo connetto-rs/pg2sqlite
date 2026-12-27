@@ -6,7 +6,10 @@ use pg2sqlite::prelude::Pg2SqliteOptions;
 use pg2sqlite_runtime::statement_refusals::Authorizer;
 use sql_traits::structs::Deployment;
 
-use crate::{helpers::catalogs::BothCatalogs, support::apply_vec_statements};
+use crate::{
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+    support::apply_vec_statements,
+};
 
 const SCHEMA: &str = "
 CREATE ROLE gateway; CREATE ROLE alice; CREATE ROLE bob;
@@ -22,7 +25,7 @@ fn a_role_reads_no_vector_index_of_a_column_it_may_not_read() {
             .with_deployment(
                 Deployment::new("gateway", ["alice", "bob"], []).expect("a deployment"),
             )
-            .with_acting_role(role)
+            .acting_as(role)
             .with_rls_audit_table_name("rls_audit");
         let script = BothCatalogs::default()
             .sql(SCHEMA)

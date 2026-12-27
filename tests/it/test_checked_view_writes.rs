@@ -9,7 +9,7 @@ use diesel::prelude::*;
 use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
 
-use crate::helpers::{self, deployment::deployment};
+use crate::helpers::{self, acting::ActingAs, deployment::deployment};
 
 diesel::define_sql_function! {
     /// Whether the server is delivering rows past the generated guards.
@@ -129,7 +129,7 @@ fn replica(view_options: &str, grants: &str) -> SqliteConnection {
         .with_rls_exemption_function("server_delivery")
         .with_delivery_function("server_delivery")
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app");
+        .acting_as("app");
     let mut connection = helpers::apply_with_options(&script(view_options, grants), &options)
         .expect("the script applies");
     server_delivery_utils::register_nondeterministic_impl(&mut connection, || true)
@@ -220,7 +220,7 @@ fn a_translated_move_returning_rows_is_refused() {
             &Pg2SqliteOptions::default()
                 .with_rls_audit_table_name("rls_audit")
                 .with_deployment(deployment(["app"], []))
-                .with_acting_role("app"),
+                .acting_as("app"),
         )
         .expect_err("the write is refused")
         .to_string();
@@ -234,7 +234,7 @@ fn acting() -> Pg2SqliteOptions {
         .with_rls_exemption_function("server_delivery")
         .with_delivery_function("server_delivery")
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// Applies `script` under `options`, then lands `seed` past the guards, as

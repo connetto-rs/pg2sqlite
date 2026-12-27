@@ -1,11 +1,12 @@
-//! One call translating a batch for several acting roles answers, for each
-//! role, what translating the batch for that role alone answers, and a
-//! statement translated on its own reads a helper's set as a batch does.
+//! A statement translated on its own reads a helper's set as a batch does.
 
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, Translator};
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-use crate::helpers::deployment::{caller, deployment};
+use crate::helpers::{
+    acting::ActingAs,
+    deployment::{caller, deployment},
+};
 
 const PG: &str = "
 CREATE ROLE member;
@@ -66,56 +67,9 @@ fn translator() -> Pg2Sqlite {
 }
 
 #[test]
-fn each_role_gets_the_translation_it_gets_alone() {
-    let roles = ["steward", "member", "steward"];
-    let together = translator()
-        .translate_with_manifest_as(&options(), roles)
-        .unwrap_or_else(|error| panic!("{error}"));
-    let alone: Vec<_> = roles
-        .iter()
-        .map(|role| {
-            translator()
-                .translate_with_manifest(&options().with_acting_role(*role))
-                .unwrap_or_else(|error| panic!("{role}: {error}"))
-        })
-        .collect();
-    assert_ne!(alone[0], alone[1], "the roles read the batch alike");
-    assert_eq!(together, alone);
-}
-
-#[test]
-fn a_policy_deciding_on_the_role_keeps_each_role_its_condition_and_warnings() {
-    const NOTES: &str = "
-CREATE ROLE member;
-CREATE ROLE steward;
-CREATE TABLE notes (id INT PRIMARY KEY, author INT NOT NULL DEFAULT 7, day TEXT NOT NULL);
-GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO member, steward;
-ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY notes_dated ON notes
-  USING ((current_user = 'steward' OR author = current_setting('app.user_id', true)::INT)
-    AND CAST(day AS date) > DATE '2000-01-01');
-";
-    let translator = || Pg2Sqlite::default().sql(NOTES).expect("parse");
-    let roles = ["steward", "member", "steward"];
-    let together = translator()
-        .translate_with_manifest_as(&options(), roles)
-        .unwrap_or_else(|error| panic!("{error}"));
-    for (role, (report, manifest)) in roles.iter().zip(&together) {
-        let alone = translator()
-            .translate_with_manifest(&options().with_acting_role(*role))
-            .unwrap_or_else(|error| panic!("{role}: {error}"));
-        assert!(!alone.0.warnings.is_empty(), "{role}: the cast raises no warning");
-        assert_eq!((report, manifest), (&alone.0, &alone.1), "{role}");
-        let reads_the_caller =
-            report.script.iter().any(|statement| statement.to_string().contains("app_user"));
-        assert_eq!(reads_the_caller, *role == "member", "{role}");
-    }
-}
-
-#[test]
 fn a_statement_translated_on_its_own_reads_the_set_a_batch_reads() {
     const QUERY: &str = "SELECT org FROM admissions WHERE org IN (SELECT administered())";
-    let options = options().with_acting_role("member");
+    let options = options().acting_as("member");
     let schema = translator().build_schema().expect("schema");
     let Ok([statement]) =
         <[_; 1]>::try_from(Parser::parse_sql(&PostgreSqlDialect {}, QUERY).expect("parse"))

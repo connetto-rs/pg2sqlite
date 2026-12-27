@@ -10,6 +10,7 @@ use rosetta_uuid::Uuid;
 use crate::{
     helpers,
     helpers::{
+        acting::ActingAs,
         catalogs::BothCatalogs,
         deployment::{caller, deployment},
     },
@@ -57,7 +58,7 @@ fn rls_options(audit: Option<&str>) -> Pg2SqliteOptions {
     let mut options = Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "uuid")]))
-        .with_acting_role("authenticated")
+        .acting_as("authenticated")
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
     if let Some(name) = audit {
         options = options.with_rls_audit_table_name(name.to_string());
@@ -93,7 +94,7 @@ fn the_audit_table_is_created_strict() {
     let options = Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_deployment(deployment(["authenticated"], [caller("app.user_id", "uuid")]))
-        .with_acting_role("authenticated")
+        .acting_as("authenticated")
         .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"))
         .with_rls_audit_table_name("rls_audit".to_string());
 

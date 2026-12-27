@@ -10,7 +10,7 @@ use diesel::{
 };
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, guard_refusal};
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 diesel::define_sql_function! {
     /// Whether a write is the server's delivery, true only while seeding.
@@ -28,7 +28,7 @@ fn options() -> Pg2SqliteOptions {
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("delivered")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 fn translated(pg: &str, schema_pg: Option<&str>) -> Vec<String> {
@@ -53,9 +53,10 @@ fn apply(connection: &mut SqliteConnection, statements: &[String]) -> QueryResul
 /// `schema_pg` applied to a fresh connection, then `delivered` as the
 /// server's delivery.
 fn replica(schema_pg: &str, delivered_rows: &str) -> SqliteConnection {
+    let script = translated(schema_pg, None);
     let mut connection = SqliteConnection::establish(":memory:").expect("open");
     delivered_utils::register_nondeterministic_impl(&mut connection, || true).expect("register");
-    apply(&mut connection, &translated(schema_pg, None)).expect("the schema applies");
+    apply(&mut connection, &script).expect("the schema applies");
     connection.batch_execute(delivered_rows).expect("the delivery applies");
     delivered_utils::register_nondeterministic_impl(&mut connection, || false).expect("register");
     connection

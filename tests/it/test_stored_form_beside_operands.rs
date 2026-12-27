@@ -8,8 +8,9 @@ use diesel::{RunQueryDsl, SqliteConnection, connection::SimpleConnection, sql_ty
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
 
 use crate::helpers::{
-    apply_translated_ddl, apply_translated_ddl_parserdb, catalogs::translate_on_server, deployment,
-    establish_connection, postgres::ServerDatabase, run_translated::run_translated_utc,
+    acting::ActingAs, apply_translated_ddl, apply_translated_ddl_parserdb,
+    catalogs::translate_on_server, deployment, establish_connection, postgres::ServerDatabase,
+    run_translated::run_translated_utc,
 };
 
 const OWNER: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
@@ -432,7 +433,7 @@ fn a_policy_compares_operands_in_the_stored_form() {
         .connection()
         .batch_execute(&format!("SET TimeZone = 'UTC'; {batch} SET ROLE app;"))
         .expect("PostgreSQL takes the batch");
-    let options = options().with_acting_role("app").with_rls_audit_table_name("rls_audit");
+    let options = options().acting_as("app").with_rls_audit_table_name("rls_audit");
     // PostgreSQL stores a comparison of rows as one of their fields, so the
     // two catalogs translate it to different SQL answering the same rows.
     let mut replicas = [

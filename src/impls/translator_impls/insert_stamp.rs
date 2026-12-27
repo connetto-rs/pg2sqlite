@@ -498,7 +498,7 @@ fn decided_by_row<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    let columns = trigger_columns(table, schema, options, None)?;
+    let columns = trigger_columns(table, schema, options)?;
     // SQLite shows a `BEFORE` trigger -1 for the `rowid` it is to draw.
     let mut keys = table.primary_key_columns(schema)?;
     let key = keys.next().filter(|_| keys.next().is_none());
@@ -641,7 +641,7 @@ pub(crate) fn stamp_rows<DB: sql_traits::traits::DatabaseLike>(
     for stamp in options.insert_stamps_on(table) {
         let declared = match &declared {
             Some(declared) => declared,
-            None => declared.insert(trigger_columns(table, schema, options, None)?),
+            None => declared.insert(trigger_columns(table, schema, options)?),
         };
         let position = |column: &str| {
             insert.columns.iter().position(|name| {

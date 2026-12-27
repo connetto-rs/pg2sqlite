@@ -68,9 +68,6 @@ pub(crate) struct RoleTable {
     undrawn: Vec<UndrawnDefault>,
     /// Whether a role's grants need a view over a backing table.
     needs_view: bool,
-    /// Whether the view shows every column whoever reads it, as the one
-    /// layout serving every acting role does.
-    full_width: bool,
 }
 
 impl RoleTable {
@@ -103,7 +100,6 @@ impl RoleTable {
                 truncate: RoleSet::single(true),
                 undrawn: Vec::new(),
                 needs_view: false,
-                full_width: false,
             });
         };
         let held = table.privileges(role, schema)?;
@@ -145,7 +141,6 @@ impl RoleTable {
             truncate: RoleSet::single(held.truncate),
             undrawn,
             needs_view,
-            full_width: false,
         })
     }
 
@@ -194,7 +189,6 @@ impl RoleTable {
             truncate: RoleSet::of(tables.iter().map(|table| table.truncate.is_every())),
             undrawn,
             needs_view,
-            full_width: true,
         }
     }
 
@@ -239,8 +233,8 @@ impl RoleTable {
         Self::kept(table, role, schema, options)
     }
 
-    /// What the acting role `options` names holds on `table`, or each acting
-    /// role a runtime role function answers, as [`Self::in_batch`] reads it.
+    /// What each acting role a runtime role function answers holds on
+    /// `table`, as [`Self::in_batch`] reads it.
     ///
     /// # Errors
     ///
@@ -252,8 +246,8 @@ impl RoleTable {
         options: &TranslationContext<'_, DB>,
     ) -> Result<Rc<Self>, Error> {
         let roles = session_variable::served_roles(schema, options)?;
-        if options.get_runtime_role_function().is_none() || roles.is_empty() {
-            return Self::in_batch(table, roles.first().copied(), schema, options);
+        if roles.is_empty() {
+            return Self::in_batch(table, None, schema, options);
         }
         let mut held = Vec::with_capacity(roles.len());
         for role in roles {
@@ -331,22 +325,14 @@ impl RoleTable {
             .complement()
     }
 
-    /// Whether the relation holding the table's name shows `column`.
-    pub(crate) fn shows(&self, column: &str) -> bool {
-        self.column(column).is_some_and(|column| self.shows_grant(column))
+    /// Whether the table declares `column`.
+    pub(crate) fn declares(&self, column: &str) -> bool {
+        self.column(column).is_some()
     }
 
-    fn shows_grant(&self, column: &ColumnGrant) -> bool {
-        self.full_width || !column.select.is_none()
-    }
-
-    /// The columns the relation holding the table's name shows, in
-    /// declaration order.
-    pub(crate) fn shown(&self) -> impl Iterator<Item = &str> {
-        self.columns
-            .iter()
-            .filter(|column| self.shows_grant(column))
-            .map(|column| column.name.as_str())
+    /// The columns of the table, in declaration order.
+    pub(crate) fn column_names(&self) -> impl Iterator<Item = &str> {
+        self.columns.iter().map(|column| column.name.as_str())
     }
 
     /// Whether some role may `INSERT` into `column`.
@@ -464,24 +450,11 @@ impl RoleTable {
             .map(|column| column.name.as_str())
     }
 
-    /// The columns the view shows that some role may not `UPDATE`, which its
-    /// `UPDATE OF` gate names, under the roles refused each.
-    pub(crate) fn shown_not_updatable(&self) -> Vec<(RoleSet, Vec<&str>)> {
-        self.not_updatable_of(|column| self.shows_grant(column))
-    }
-
-    /// The columns some role may not `UPDATE`, which a plain table's
-    /// `UPDATE OF` gate names, under the roles refused each.
+    /// The columns some role may not `UPDATE`, which an `UPDATE OF` gate
+    /// names, under the roles refused each.
     pub(crate) fn not_updatable(&self) -> Vec<(RoleSet, Vec<&str>)> {
-        self.not_updatable_of(|_| true)
-    }
-
-    fn not_updatable_of(&self, listed: impl Fn(&ColumnGrant) -> bool) -> Vec<(RoleSet, Vec<&str>)> {
         by_roles(
-            self.columns
-                .iter()
-                .filter(|column| listed(column))
-                .map(|column| (column.update.complement(), column.name.as_str())),
+            self.columns.iter().map(|column| (column.update.complement(), column.name.as_str())),
         )
     }
 }

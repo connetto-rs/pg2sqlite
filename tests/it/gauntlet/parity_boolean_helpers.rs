@@ -30,6 +30,7 @@ use rosetta_uuid::Uuid;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{deployment, scalar},
     postgres as postgres_harness,
@@ -353,7 +354,7 @@ fn options() -> Pg2SqliteOptions {
             "app.archive_scope",
             "app_archive_scope",
         ))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 fn postgres(policy: &str) -> postgres_harness::ServerDatabase {

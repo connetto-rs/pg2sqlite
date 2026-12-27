@@ -101,8 +101,8 @@ impl Resolved {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Postgres`] for a column PostgreSQL refuses, a translation
-/// refusal for a write-only column, and the lookup errors resolution meets.
+/// Returns [`Error::Postgres`] for a column PostgreSQL refuses, and the lookup
+/// errors resolution meets.
 pub(crate) fn resolve_columns<DB: sql_traits::traits::DatabaseLike>(
     statement: &Statement,
     schema: &DB,
@@ -143,27 +143,6 @@ pub(crate) fn resolve_columns<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     let unheld = unheld_write(statement, &written, &mut grants)?;
-    // A translation serving every acting role keeps each column of a table.
-    if options.get_runtime_role_function().is_some() {
-        return Ok(Resolved { ambiguous: None, unheld });
-    }
-    for target in &written {
-        if grants.of(target.table)?.reads(target.column) {
-            continue;
-        }
-        return Err(match unheld {
-            Some(message) => postgres(pg::INSUFFICIENT_PRIVILEGE, message),
-            None => {
-                Error::forward_refusal(format!(
-                    "the acting role may {} column {} of {} but not read it, and the replica \
-                     holds only the columns the role reads, so the value has nowhere to go",
-                    target.write.verb(),
-                    target.column,
-                    target.table.table_name(),
-                ))
-            }
-        });
-    }
     Ok(Resolved { ambiguous: None, unheld })
 }
 
@@ -788,13 +767,6 @@ enum Write {
 }
 
 impl Write {
-    const fn verb(self) -> &'static str {
-        match self {
-            Self::Insert => "insert into",
-            Self::Update => "update",
-        }
-    }
-
     /// Whether `grants` hold this write of `column`.
     fn held(self, grants: &RoleTable, column: &str) -> bool {
         match self {
