@@ -259,6 +259,9 @@ impl Default for Pg2SqliteOptions {
 pub(crate) struct FtsIndex {
     /// The table it is on, lowercased.
     table: String,
+    /// Whether that table is temporary, and so may share its name with a
+    /// permanent one.
+    temporary: bool,
     name: String,
     columns: Vec<String>,
     /// Whether the statements translated so far created it.
@@ -279,6 +282,18 @@ impl FtsIndex {
     pub(crate) fn holds(&self, column: &str) -> bool {
         self.columns.iter().any(|held| held.eq_ignore_ascii_case(column))
     }
+}
+
+/// Whether `name`, written against `schema`, reaches a temporary table.
+pub(crate) fn names_temporary_table<DB: sql_traits::traits::DatabaseLike>(
+    name: &sqlparser::ast::ObjectName,
+    schema: &DB,
+) -> bool {
+    use sql_traits::traits::TableLike;
+
+    // The translation of the statement reports a name that does not resolve.
+    crate::impls::object_name::resolve_translation_table(schema, name)
+        .is_ok_and(|table| table.is_some_and(TableLike::is_temporary))
 }
 
 /// The script-wide facts a pass before translation collects, shared by every
@@ -1532,32 +1547,70 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         self.catalogs.spatial_indexes.iter().any(|(t, c)| *t == table && *c == column)
     }
 
-    /// Records the full-text index `name` over `columns` of `table`, `created`
-    /// telling whether an earlier batch created it.
+    /// Records the full-text index `name` over `columns` of `table`, a
+    /// `temporary` one or not, `created` telling whether an earlier batch
+    /// created it.
     pub(crate) fn add_fts_index(
         &mut self,
-        table: &str,
+        (table, temporary): (&str, bool),
         name: &str,
         columns: Vec<String>,
         created: bool,
     ) {
         self.catalogs.to_mut().fts_indexes.push(FtsIndex {
             table: table.to_ascii_lowercase(),
+            temporary,
             name: name.to_owned(),
             columns,
             created,
         });
     }
 
+    /// Forgets the full-text indexes `names` drop from `written`, the schema
+    /// still holding them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors reading an index's keys meets.
+    pub(crate) fn forget_fts_indexes(
+        &mut self,
+        names: &[sqlparser::ast::ObjectName],
+        written: &DB,
+    ) -> Result<(), crate::errors::Error> {
+        use sql_traits::traits::{IndexLike, TableIndexLike, TableLike};
+
+        for name in names {
+            let index =
+                crate::impls::translator_impls::create_index::full_text_index_named(name, written)?;
+            let Some((index, dropped)) = index.and_then(|index| Some((index, index.name()?)))
+            else {
+                continue;
+            };
+            let temporary = index.table(written).is_temporary();
+            self.catalogs.to_mut().fts_indexes.retain(|index| {
+                !(index.created && index.temporary == temporary && index.name == dropped)
+            });
+        }
+        Ok(())
+    }
+
     /// Follows the full-text index `statement` creates, which replaces an
-    /// earlier one of its name.
-    pub(crate) fn follow_fts_indexes(&mut self, statement: &sqlparser::ast::Statement) {
+    /// earlier one of its name. `written` is the schema it was written against.
+    pub(crate) fn follow_fts_indexes(
+        &mut self,
+        statement: &sqlparser::ast::Statement,
+        written: &DB,
+    ) {
         let sqlparser::ast::Statement::CreateIndex(create) = statement else { return };
         let last_ident_value_or_display = crate::impls::object_name::last_ident_value_or_display;
         let Some(name) = create.name.as_ref().map(last_ident_value_or_display) else { return };
         let table = last_ident_value_or_display(&create.table_name);
-        let is_named =
-            |index: &FtsIndex| index.name == name && index.table.eq_ignore_ascii_case(&table);
+        let temporary = names_temporary_table(&create.table_name, written);
+        let is_named = |index: &FtsIndex| {
+            index.name == name
+                && index.temporary == temporary
+                && index.table.eq_ignore_ascii_case(&table)
+        };
         if !self.catalogs.fts_indexes.iter().any(|index| is_named(index) && !index.created) {
             return;
         }
@@ -1569,24 +1622,28 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     }
 
     /// The full-text indexes on `table`, in the order declared.
-    pub(crate) fn fts_indexes<'c>(&'c self, table: &'c str) -> impl Iterator<Item = &'c FtsIndex> {
-        self.catalogs
-            .fts_indexes
-            .iter()
-            .filter(move |index| index.table.eq_ignore_ascii_case(table))
+    pub(crate) fn fts_indexes<'c>(
+        &'c self,
+        table: &'c DB::Table,
+    ) -> impl Iterator<Item = &'c FtsIndex> {
+        use sql_traits::traits::TableLike;
+
+        self.catalogs.fts_indexes.iter().filter(move |index| {
+            index.temporary == table.is_temporary()
+                && index.table.eq_ignore_ascii_case(table.table_name())
+        })
     }
 
     /// The full-text index a search of `columns` of `table` reads, `None` when
     /// no single one holds them all. An index created by now goes first, then
     /// the one with the fewest columns, then the first declared.
-    pub(crate) fn fts_index_over(&self, table: &str, columns: &[String]) -> Option<&FtsIndex> {
-        self.catalogs
-            .fts_indexes
-            .iter()
-            .filter(|index| {
-                index.table.eq_ignore_ascii_case(table)
-                    && columns.iter().all(|column| index.holds(column))
-            })
+    pub(crate) fn fts_index_over<'c>(
+        &'c self,
+        table: &'c DB::Table,
+        columns: &[String],
+    ) -> Option<&'c FtsIndex> {
+        self.fts_indexes(table)
+            .filter(|index| columns.iter().all(|column| index.holds(column)))
             .min_by_key(|index| (!index.created, index.columns.len()))
     }
 

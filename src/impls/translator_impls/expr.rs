@@ -72,7 +72,7 @@ use crate::{
                 translate_quantified_over_array,
             },
             case_fold, collation,
-            create_index::FtsKey,
+            create_index::{FtsKey, fts_database, in_database},
             cte,
             data_type::{MAX_NUMERIC_PRECISION, scaled_numeric},
             definer_helper::{helper_membership, helper_value},
@@ -239,11 +239,11 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     let table_name = table.table_name().to_string();
 
     // SQLite has no `@@` to fall back on for columns no index holds together.
-    let Some(index) = options.fts_index_over(&table_name, &columns) else {
+    let Some(index) = options.fts_index_over(table, &columns) else {
         let mut missing: Vec<&str> = columns
             .iter()
             .map(String::as_str)
-            .filter(|column| !options.fts_indexes(&table_name).any(|index| index.holds(column)))
+            .filter(|column| !options.fts_indexes(table).any(|index| index.holds(column)))
             .collect();
         if missing.is_empty() {
             missing.extend(columns.iter().map(String::as_str));
@@ -257,7 +257,9 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
         )));
     };
 
-    let key = FtsKey::of(table, schema, index.name())?;
+    let written = options.written_schema().unwrap_or(schema);
+    let database = fts_database(table, index.name(), written);
+    let key = FtsKey::of(table, schema, index.name())?.within(database);
 
     let search = search_over(&columns, index, reader, tsquery_func)?;
     warn_of_other_matches(&search, &columns, tsvector_func, tsquery_func, options, emit);
@@ -284,7 +286,7 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
         let answer = integer_literal(i64::from(search.negated));
         return Ok(of_whole_document(&columns, key_reference, answer));
     };
-    let matching = matching_rowids(&fts_table_name(index.name()), fts5_query);
+    let matching = matching_rowids(database, &fts_table_name(index.name()), fts5_query);
     let refused = RefusedToSearch::of(&columns, index, table, schema, options)?;
     if search.negated {
         let found = found_by(&key, key_reference, matching, refused);
@@ -301,13 +303,12 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     Ok(of_whole_document(&tested, key_reference, found))
 }
 
-/// The rowids `fts5_query` matches in the FTS5 table `fts_name`.
-fn matching_rowids(fts_name: &str, fts5_query: String) -> Query {
+/// The rowids `fts5_query` matches in the FTS5 table `fts_name`, in `database`
+/// where the bare name does not reach it.
+fn matching_rowids(database: Option<&str>, fts_name: &str, fts5_query: String) -> Query {
     single_expr_query(
         Expr::Identifier(Ident::new("rowid")),
-        from_relation(plain_table_factor(ObjectName(vec![ObjectNamePart::Identifier(
-            Ident::new(fts_name),
-        )]))),
+        from_relation(plain_table_factor(in_database(database, fts_name))),
         Some(Expr::BinaryOp {
             left: Box::new(Expr::Identifier(Ident::new(fts_name))),
             op: BinaryOperator::Match,

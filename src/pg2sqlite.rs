@@ -53,7 +53,7 @@ use crate::{
             truncation,
         },
     },
-    options::{Declaration, Pg2SqliteOptions, TranslationContext},
+    options::{Declaration, Pg2SqliteOptions, TranslationContext, names_temporary_table},
     prelude::ReverseTranslator,
     reversed::ReversedStatement,
     script::{HelperFunction, Script},
@@ -61,10 +61,11 @@ use crate::{
 };
 
 /// Registers the GIN or GiST full-text index `name` over `keys` of
-/// `table_name`, so the `@@ to_tsquery` rewrite reads no FTS5 table left
-/// undeclared. `created` tells whether an earlier batch created it.
+/// `table`, a name and whether it is of a temporary table, so the
+/// `@@ to_tsquery` rewrite reads no FTS5 table left undeclared. `created`
+/// tells whether an earlier batch created it.
 fn register_fts_index<'k, DB: crate::catalog::Catalog>(
-    (table_name, name, created): (&str, &str, bool),
+    (table, name, created): ((&str, bool), &str, bool),
     method: Option<&IndexType>,
     keys: impl IntoIterator<Item = &'k Expr>,
     schema: &DB,
@@ -74,7 +75,7 @@ fn register_fts_index<'k, DB: crate::catalog::Catalog>(
         return;
     }
     if let Ok(columns) = fts_index_columns(method, keys, schema) {
-        context.add_fts_index(table_name, name, columns, created);
+        context.add_fts_index(table, name, columns, created);
     }
 }
 
@@ -92,8 +93,8 @@ fn register_held_fts_indexes<DB: crate::catalog::Catalog>(
     for index in schema.indexes() {
         let Some(name) = index.name() else { continue };
         let keys = index.keys(schema)?.map(|key| key.expression());
-        let table_name = index.table(schema).table_name();
-        let index_of = (table_name, name, true);
+        let table = index.table(schema);
+        let index_of = ((table.table_name(), table.is_temporary()), name, true);
         register_fts_index(index_of, index.access_method(), keys, schema, context);
     }
     Ok(())
@@ -282,14 +283,17 @@ fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
             context.add_trigger_function_name(function);
         }
     }
-    for statement in statements {
+    for (index, statement) in statements.iter().enumerate() {
         register_declared_object_name(statement, context);
         if let Statement::CreateIndex(create_index) = statement
             && let Some(name) = &create_index.name
         {
             register_fts_index(
                 (
-                    &last_ident_value_or_display(&create_index.table_name),
+                    (
+                        &last_ident_value_or_display(&create_index.table_name),
+                        names_temporary_table(&create_index.table_name, snapshots.written(index)),
+                    ),
                     &last_ident_value_or_display(name),
                     false,
                 ),
@@ -1685,6 +1689,20 @@ impl Pg2Sqlite {
         })
     }
 
+    /// Whether the temporary table `statement` creates takes over the name of
+    /// a table of `schema`.
+    fn shadows_table<DB: crate::catalog::Catalog>(
+        statement: &Statement,
+        schema: &DB,
+    ) -> Result<bool, crate::errors::Error> {
+        let Statement::CreateTable(create) = statement else { return Ok(false) };
+        let Some(name) = crate::impls::object_name::last_ident(&create.name) else {
+            return Ok(false);
+        };
+        let name = ObjectName(vec![ObjectNamePart::Identifier(name.clone())]);
+        Ok(crate::impls::object_name::resolve_translation_table(schema, &name)?.is_some())
+    }
+
     fn canonical_trigger_owner<DB: crate::catalog::Catalog>(
         schema: &DB,
         name: &ObjectName,
@@ -1772,6 +1790,8 @@ impl Pg2Sqlite {
                     statement,
                     Statement::Set(_) | Statement::Commit { .. } | Statement::Rollback { .. }
                 )
+                || (matches!(statement, Statement::CreateTable(create) if create.temporary)
+                    && Self::shadows_table(statement, &*shared_snapshot(&mut input, current)?)?)
             {
                 let before = shared_snapshot(&mut input, current)?;
                 bindings.push(ColumnChange { index, before });
@@ -1996,7 +2016,10 @@ impl Pg2Sqlite {
                 )?;
             }
             context.follow_triggers(statement);
-            context.follow_fts_indexes(statement);
+            context.follow_fts_indexes(statement, snapshots.written(index));
+            if let Statement::Drop { object_type: ObjectType::Index, names, .. } = statement {
+                context.forget_fts_indexes(names, snapshots.written(index))?;
+            }
             if !should_translate(statement) {
                 translated.push(Vec::new());
                 continue;

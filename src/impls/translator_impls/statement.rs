@@ -75,6 +75,7 @@ use crate::{
             check_triggers,
             column::translate_column_def,
             condition_injection::inject_condition_into_dml_statement,
+            create_index::full_text_index_drops,
             create_trigger::{TriggerRelation, written_trigger_relation},
             hidden_referenced_rows::{self, declared},
             nulls_not_distinct::{companion_drop, table_companions},
@@ -2450,6 +2451,10 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                         for name in kept.iter() {
                             let emitted =
                                 normalize_schema_qualified_object_name_for_sqlite(schema, name)?;
+                            if let Some(drops) = full_text_index_drops(name, &emitted, written)? {
+                                statements.extend(drops);
+                                continue;
+                            }
                             companions.extend(companion_drop(name, &emitted, written));
                             statements.push(ast_builder::drop_object(
                                 *object_type,
