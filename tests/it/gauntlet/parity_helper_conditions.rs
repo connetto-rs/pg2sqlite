@@ -28,9 +28,12 @@
 use std::sync::{Arc, Mutex};
 
 use diesel::{data_types::PgTimestamp, pg::PgConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, Script, SessionVariableMapping};
+use pg2sqlite::prelude::{
+    Pg2Sqlite, Pg2SqliteOptions, Script, SessionVariableMapping, postgres_error,
+};
 use sql_traits::structs::{Deployment, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
+use sqlstate::pg;
 
 use super::harness::apply_with_seed;
 use crate::helpers::{
@@ -1125,12 +1128,17 @@ fn outcome(result: QueryResult<usize>) -> &'static str {
         Ok(_) => "inserted",
         Err(error) => {
             let message = error.to_string();
-            if message.contains("more than one row returned by a subquery used as an expression") {
-                "more than one row"
-            } else if message.contains("violates row-level security policy") {
-                "refused"
-            } else {
-                panic!("the insert failed otherwise: {message}")
+            // PostgreSQL reports the SQLSTATE beside its message, the replica
+            // within it.
+            let sqlstate = match &error {
+                diesel::result::Error::DatabaseError(_, information) => information.sqlstate(),
+                _ => None,
+            }
+            .or_else(|| postgres_error(&message).map(|refusal| refusal.sqlstate()));
+            match sqlstate {
+                Some(pg::CARDINALITY_VIOLATION) => "more than one row",
+                Some(pg::INSUFFICIENT_PRIVILEGE) => "refused",
+                _ => panic!("the insert failed otherwise: {message}"),
             }
         }
     }

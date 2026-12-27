@@ -677,7 +677,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         for (bound, arm) in arms {
             let transformed = match arm {
                 Arm::Answer(transformed) => transformed,
-                Arm::Denied(message) => super::expr::raised_error(&message),
+                Arm::Denied(sqlstate, message) => super::expr::raised_error(sqlstate, &message),
             };
             // A constant condition would leave the exemption beside it
             // redundant.
@@ -1150,7 +1150,7 @@ fn refuse_redrawn_policies<'g, 'db: 'g, DB: sql_traits::traits::DatabaseLike>(
             let Some(expr) = arms.into_iter().find_map(|(_, arm)| {
                 match arm {
                     Arm::Answer(expr) => expr,
-                    Arm::Denied(_) => None,
+                    Arm::Denied(..) => None,
                 }
             }) else {
                 continue;
@@ -2733,7 +2733,7 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
                             Arm::Answer(condition) => {
                                 Some(EnforcedClause { policy, condition, stored })
                             }
-                            Arm::Denied(_) => None,
+                            Arm::Denied(..) => None,
                         }
                     }));
                 }

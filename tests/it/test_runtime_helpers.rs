@@ -2,7 +2,7 @@
 //! roles, held by one script whose connections answer the role they act as.
 
 use diesel::SqliteConnection;
-use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, postgres_error};
 use sql_traits::structs::Deployment;
 
 use crate::{
@@ -376,6 +376,17 @@ fn two_functions_of_one_bare_name_answer_the_role_calling_each() {
     let read = "SELECT answer FROM answer()";
     assert_eq!(called(&mut connection, "alice", read), Ok(1));
     assert_eq!(called(&mut connection, "bob", read), Ok(2));
+}
+
+/// PostgreSQL looks past a schema `bob` may not use, and finds no function.
+#[test]
+fn a_client_function_in_a_schema_one_role_may_not_use_is_undefined_for_it() {
+    let mut connection = answers("").expect("alice alone finds it");
+    let read = "SELECT answer FROM answer()";
+    assert_eq!(called(&mut connection, "alice", read), Ok(1));
+    let error = called(&mut connection, "bob", read).expect_err("bob finds none");
+    let refusal = postgres_error(&error).unwrap_or_else(|| panic!("not read: {error}"));
+    assert_eq!(refusal.sqlstate(), sqlstate::pg::UNDEFINED_FUNCTION);
 }
 
 #[test]

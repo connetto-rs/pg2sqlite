@@ -1,12 +1,19 @@
 //! Parity for the refusals a query raises where the acting role is read at run
 //! time, read on the replica through `postgres_error`.
 
-use diesel::{RunQueryDsl, result::Error as DieselError};
-use pg2sqlite::prelude::{Pg2Sqlite, postgres_error};
+use diesel::{
+    ExpressionMethods, QueryDsl, QueryResult, RunQueryDsl, SqliteConnection,
+    result::Error as DieselError,
+};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, SqlState, postgres_error};
+use sqlstate::pg;
 
 use crate::{
-    helpers::postgres::{apply, fresh_database},
-    test_runtime_role::{act_as, batch, deliver, options, replica},
+    helpers::{
+        jsonb_functions::with_functions,
+        postgres::{ServerDatabase, apply, fresh_database},
+    },
+    test_runtime_role::{act_as, batch, deliver, options, replica, replica_with},
 };
 
 /// `alice` may lock no row of either table and `bob` those of both.
@@ -60,5 +67,132 @@ fn a_locking_read_is_refused_with_the_error_postgresql_reports() {
             assert_eq!(refusal.message(), expected.message());
             assert_eq!(Some(refusal.sqlstate()), expected.sqlstate());
         }
+    }
+}
+
+diesel::table! {
+    tags (id) {
+        id -> Integer,
+        label -> Text,
+        scalar -> Text,
+    }
+}
+
+diesel::table! {
+    computed (id) {
+        id -> Integer,
+        value -> Nullable<Text>,
+    }
+}
+
+/// The rows a read answers, or the SQLSTATE and the message it fails with.
+type Answer = Result<Vec<i32>, (SqlState, String)>;
+
+fn on_postgres(read: QueryResult<Vec<i32>>) -> Answer {
+    read.map_err(|error| {
+        let DieselError::DatabaseError(_, information) = error else {
+            panic!("PostgreSQL fails with {error}");
+        };
+        let sqlstate = information.sqlstate().expect("PostgreSQL reports a SQLSTATE");
+        (sqlstate, information.message().to_owned())
+    })
+}
+
+fn on_replica(read: QueryResult<Vec<i32>>) -> Answer {
+    read.map_err(|error| {
+        let error = error.to_string();
+        let refusal = postgres_error(&error).unwrap_or_else(|| panic!("not read: {error}"));
+        (refusal.sqlstate(), refusal.message().to_owned())
+    })
+}
+
+/// `schema` on PostgreSQL and on a replica, `tags` holding one row in both.
+fn both(schema: &str) -> (ServerDatabase, SqliteConnection) {
+    let schema = format!(
+        "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT NOT NULL, scalar TEXT NOT NULL);
+         GRANT SELECT, INSERT ON tags TO alice, bob;
+         {schema}"
+    );
+    let mut postgres = fresh_database();
+    apply(postgres.connection(), &schema).expect("PostgreSQL takes the schema");
+    let options = with_functions(options()).with_array_representation(ArrayRepresentation::Json);
+    let mut sqlite = replica_with(&schema, &options);
+    act_as(Some("alice"));
+    let row = (tags::id.eq(1), tags::label.eq(r#"{"a":[1]}"#), tags::scalar.eq("1"));
+    diesel::insert_into(tags::table)
+        .values(row)
+        .execute(postgres.connection())
+        .expect("seed PostgreSQL");
+    diesel::insert_into(tags::table).values(row).execute(&mut sqlite).expect("seed the replica");
+    (postgres, sqlite)
+}
+
+/// Reads `$query` as `$role` on both engines, which answer alike.
+macro_rules! answered {
+    ($postgres:expr, $sqlite:expr, $role:expr, $query:expr) => {{
+        // Taking on a role is a session command the query DSL has no form for.
+        apply($postgres.connection(), &format!("SET ROLE {}", $role)).expect("act as the role");
+        act_as(Some($role));
+        let expected = on_postgres($query.load::<i32>($postgres.connection()));
+        apply($postgres.connection(), "RESET ROLE").expect("act as the owner");
+        assert_eq!(on_replica($query.load::<i32>(&mut $sqlite)), expected, "{}", $role);
+        expected
+    }};
+}
+
+#[test]
+fn a_policy_calling_what_the_role_may_not_is_refused_with_the_error_postgresql_reports() {
+    for (schema, message) in [
+        (
+            "CREATE FUNCTION past(n INT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT n > 0 $$;
+             REVOKE EXECUTE ON FUNCTION past(INT) FROM PUBLIC;
+             GRANT EXECUTE ON FUNCTION past(INT) TO alice;",
+            "permission denied for function past",
+        ),
+        (
+            "CREATE SCHEMA authz;
+             GRANT USAGE ON SCHEMA authz TO alice;
+             CREATE FUNCTION authz.past(n INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+                 AS $$ SELECT n > 0 $$;
+             CREATE FUNCTION past(n INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+                 AS $$ SELECT authz.past(n) $$;",
+            "permission denied for schema authz",
+        ),
+    ] {
+        let (mut postgres, mut sqlite) = both(&format!(
+            "{schema}
+             CREATE POLICY every ON tags FOR INSERT WITH CHECK (true);
+             CREATE POLICY own ON tags FOR SELECT USING (past(id));
+             ALTER TABLE tags ENABLE ROW LEVEL SECURITY;"
+        ));
+        let ids = tags::table.select(tags::id);
+        assert_eq!(answered!(postgres, sqlite, "alice", ids), Ok(vec![1]));
+        let refused = Err((pg::INSUFFICIENT_PRIVILEGE, message.to_owned()));
+        assert_eq!(answered!(postgres, sqlite, "bob", ids), refused);
+    }
+}
+
+#[test]
+fn a_value_postgresql_cannot_compute_fails_with_the_error_it_reports() {
+    for (expression, sqlstate) in [
+        ("jsonb_set(scalar::jsonb, '{a}', '1')", pg::INVALID_PARAMETER_VALUE),
+        ("scalar::jsonb #- '{a}'", pg::INVALID_PARAMETER_VALUE),
+        ("jsonb_set(label::jsonb, '{a,b}', '1')", pg::INVALID_TEXT_REPRESENTATION),
+        ("label::jsonb #- '{a,b}'", pg::INVALID_TEXT_REPRESENTATION),
+        ("jsonb_object(ARRAY[label])", pg::ARRAY_SUBSCRIPT_ERROR),
+        ("jsonb_object(ARRAY[[label, '1', '2']])", pg::ARRAY_SUBSCRIPT_ERROR),
+        ("jsonb_object(ARRAY[label, 'b'], ARRAY['1'])", pg::ARRAY_SUBSCRIPT_ERROR),
+        ("jsonb_object(ARRAY[[label, 'b']], ARRAY[['1', '2']])", pg::ARRAY_SUBSCRIPT_ERROR),
+        ("jsonb_object(ARRAY[NULL, label])", pg::NULL_VALUE_NOT_ALLOWED),
+    ] {
+        let (mut postgres, mut sqlite) = both(&format!(
+            "CREATE VIEW computed WITH (security_invoker = true) AS
+                 SELECT id, {expression} AS value FROM tags;
+             GRANT SELECT ON computed TO alice, bob;"
+        ));
+        let ids = computed::table.filter(computed::value.is_not_null()).select(computed::id);
+        let (reported, _) =
+            answered!(postgres, sqlite, "alice", ids).expect_err("PostgreSQL refuses the value");
+        assert_eq!(reported, sqlstate, "{expression}");
     }
 }

@@ -6,6 +6,7 @@ use sqlparser::ast::{
     SetQuantifier, TableAlias, TableFactor, WildcardAdditionalOptions,
     helpers::attached_token::AttachedToken,
 };
+use sqlstate::{SqlState, pg};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -26,8 +27,8 @@ use crate::{
 pub(crate) enum Arm<T> {
     /// What they read.
     Answer(T),
-    /// The message PostgreSQL refuses them with.
-    Denied(String),
+    /// The SQLSTATE and the message PostgreSQL refuses them with.
+    Denied(SqlState, String),
 }
 
 /// What each set of roles gets, a role in one set at most. One of the sets
@@ -75,7 +76,7 @@ pub(crate) fn per_role<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
                     continue;
                 };
                 denied.get_or_insert(error);
-                Arm::Denied(message)
+                Arm::Denied(pg::INSUFFICIENT_PRIVILEGE, message)
             }
         };
         for warning in raised {
@@ -168,13 +169,18 @@ pub(crate) fn raising_denials<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Expr, Error> {
     let arms = match per_role(None, options, &mut |_| {}, &translate) {
         Ok(arms) => arms,
-        Err(error) => return error.denial().map(raised_error).ok_or(error),
+        Err(error) => {
+            return error
+                .denial()
+                .map(|message| raised_error(pg::INSUFFICIENT_PRIVILEGE, message))
+                .ok_or(error);
+        }
     };
     let mut denied = arms
         .into_iter()
         .filter_map(|(roles, arm)| {
             match arm {
-                Arm::Denied(message) => Some((roles, raised_error(&message))),
+                Arm::Denied(sqlstate, message) => Some((roles, raised_error(sqlstate, &message))),
                 Arm::Answer(_) => None,
             }
         })
@@ -216,7 +222,7 @@ pub(crate) fn same_for_all<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
     alike(arms).map_err(|arms| {
         let denial = arms.iter().find_map(|(roles, arm)| {
             match arm {
-                Arm::Denied(message) => {
+                Arm::Denied(_, message) => {
                     Some(format!(
                         " The acting role '{}' gets: {message}",
                         first_role(roles, options)?
@@ -247,7 +253,7 @@ pub(crate) fn chosen<DB: sql_traits::traits::DatabaseLike>(
     // A `CASE` has no affinity, which a comparison reads off a `CAST`.
     let cast = arms.iter().try_fold(None, |shared, (_, arm)| {
         match arm {
-            Arm::Denied(_) => Some(shared),
+            Arm::Denied(..) => Some(shared),
             Arm::Answer(Expr::Cast { kind, data_type, .. })
                 if shared.as_ref().is_none_or(|(_, listed)| listed == data_type) =>
             {
@@ -261,7 +267,7 @@ pub(crate) fn chosen<DB: sql_traits::traits::DatabaseLike>(
         .map(|(roles, arm)| {
             let expr = match arm {
                 Arm::Answer(answer) => answer,
-                Arm::Denied(message) => raised_error(&message),
+                Arm::Denied(sqlstate, message) => raised_error(sqlstate, &message),
             };
             (roles, expr)
         })
@@ -284,10 +290,9 @@ pub(crate) fn chosen<DB: sql_traits::traits::DatabaseLike>(
         }
     } else {
         let function = options.get_runtime_role_function().unwrap_or_default();
-        arms.into_iter()
-            .fold(raised_error(&no_acting_role(function)), |otherwise, (roles, expr)| {
-                role_choice(&roles, &expr, otherwise, options)
-            })
+        arms.into_iter().fold(no_acting_role(function), |otherwise, (roles, expr)| {
+            role_choice(&roles, &expr, otherwise, options)
+        })
     };
     match cast.flatten() {
         Some((kind, data_type)) => {
@@ -314,11 +319,10 @@ pub(crate) fn united<DB: sql_traits::traits::DatabaseLike>(
     for (roles, arm) in arms {
         match arm {
             Arm::Answer(query) => read.push((roles, query)),
-            Arm::Denied(message) => {
-                refusals.extend(
-                    role_test(&roles, options)
-                        .map(|condition| CaseWhen { condition, result: raised_error(&message) }),
-                );
+            Arm::Denied(sqlstate, message) => {
+                refusals.extend(role_test(&roles, options).map(|condition| {
+                    CaseWhen { condition, result: raised_error(sqlstate, &message) }
+                }));
             }
         }
     }

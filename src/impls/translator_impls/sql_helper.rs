@@ -270,7 +270,7 @@ pub(crate) fn inlined_call<DB: sql_traits::traits::DatabaseLike>(
         .into_iter()
         .map(|(roles, arm)| {
             let arm = match arm {
-                Arm::Denied(message) => Arm::Denied(message),
+                Arm::Denied(sqlstate, message) => Arm::Denied(sqlstate, message),
                 Arm::Answer(Inlined::Sqlite(expression)) => Arm::Answer(expression),
                 Arm::Answer(Inlined::Postgres(expression)) => {
                     let settled = options.settled_for(role_arms::first_role(&roles, options));

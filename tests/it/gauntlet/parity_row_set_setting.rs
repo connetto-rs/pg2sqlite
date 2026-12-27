@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use std::sync::Mutex;
 
 use diesel::{data_types::PgTimestamp, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::Pg2Sqlite;
+use pg2sqlite::prelude::{Pg2Sqlite, postgres_error};
 use rosetta_uuid::Uuid;
 
 use super::harness::{apply_with_seed, link_set_options};
@@ -283,11 +283,16 @@ fn sqlite(predicate: &str, links: &Arc<Mutex<Option<&'static str>>>) -> SqliteCo
 }
 
 /// Whether the replica's answer is PostgreSQL's, the same rows or an error
-/// carrying PostgreSQL's message.
+/// read back as PostgreSQL's SQLSTATE and message.
 fn agrees(replica: &QueryResult<Vec<String>>, source: &QueryResult<Vec<String>>) -> bool {
     match (replica, source) {
         (Ok(replica), Ok(source)) => replica == source,
-        (Err(replica), Err(source)) => replica.to_string().contains(&source.to_string()),
+        (Err(replica), Err(diesel::result::Error::DatabaseError(_, source))) => {
+            postgres_error(&replica.to_string()).is_some_and(|refusal| {
+                Some(refusal.sqlstate()) == source.sqlstate()
+                    && refusal.message() == source.message()
+            })
+        }
         _ => false,
     }
 }

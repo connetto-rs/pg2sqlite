@@ -828,7 +828,9 @@ pub(super) fn translate_for_writers<DB: sql_traits::traits::DatabaseLike>(
             Ok(read) => read,
             Err(error) => {
                 match error.denial() {
-                    Some(message) => super::expr::raised_error(message),
+                    Some(message) => {
+                        super::expr::raised_error(sqlstate::pg::INSUFFICIENT_PRIVILEGE, message)
+                    }
                     None => return Err(error),
                 }
             }

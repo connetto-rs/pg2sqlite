@@ -4,6 +4,7 @@
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, Expr, LimitClause, Value, helpers::attached_token::AttachedToken,
 };
+use sqlstate::pg;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -11,7 +12,11 @@ use crate::{
     impls::{
         function_helpers::{integer_literal, simple_function_expr, string_literal},
         query_builder::single_expr_query,
-        translator_impls::{expr::raised_error, plpgsql::may_raise, query::limit_parts},
+        translator_impls::{
+            expr::{aborting, raised_error},
+            plpgsql::may_raise,
+            query::limit_parts,
+        },
     },
     options::Pg2SqliteOptions,
 };
@@ -120,9 +125,10 @@ pub(crate) fn by_roles<T>(items: impl IntoIterator<Item = (RoleSet, T)>) -> Vec<
 }
 
 /// The failure of a statement run on a connection for which `function`
-/// answers no acting role.
-pub(crate) fn no_acting_role(function: &str) -> String {
-    format!("{function}() answers no acting role of the deployment")
+/// answers no acting role, which is no error of PostgreSQL's and carries no
+/// SQLSTATE.
+pub(crate) fn no_acting_role(function: &str) -> Expr {
+    aborting(&format!("{function}() answers no acting role of the deployment"))
 }
 
 /// Whether the role of the connection is among `roles`, as a subquery SQLite
@@ -145,7 +151,7 @@ pub(crate) fn role_test(roles: &RoleSet, options: &Pg2SqliteOptions) -> Option<E
                 }
             })
             .collect(),
-        else_result: Some(Box::new(raised_error(&no_acting_role(function)))),
+        else_result: Some(Box::new(no_acting_role(function))),
     };
     Some(Expr::Subquery(Box::new(single_expr_query(test, Vec::new(), None))))
 }
@@ -267,7 +273,7 @@ pub(crate) fn for_roles(
 }
 
 /// What a statement refuses roles for before it reads a row, the message each
-/// set of roles gets.
+/// set of roles lacking a privilege gets.
 pub(crate) type Refusals = Vec<(RoleSet, String)>;
 
 /// `clause`, a translated `LIMIT` and `OFFSET` or none, failing the statement
@@ -281,7 +287,10 @@ pub(crate) fn refusing_limit(
     let conditions: Vec<CaseWhen> = refused
         .iter()
         .filter_map(|(roles, message)| {
-            Some(CaseWhen { condition: role_test(roles, options)?, result: raised_error(message) })
+            Some(CaseWhen {
+                condition: role_test(roles, options)?,
+                result: raised_error(pg::INSUFFICIENT_PRIVILEGE, message),
+            })
         })
         .collect();
     if conditions.is_empty() {

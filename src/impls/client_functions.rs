@@ -20,6 +20,7 @@ use sqlparser::{
     dialect::PostgreSqlDialect,
     parser::Parser,
 };
+use sqlstate::pg;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -105,7 +106,7 @@ pub(crate) fn client_functions<DB: sql_traits::traits::DatabaseLike>(
         let head = arms.iter().find_map(|(_, arm)| {
             match arm {
                 Arm::Answer(function) => Some(function.clone()),
-                Arm::Denied(_) => None,
+                Arm::Denied(..) => None,
             }
         });
         let head = head.expect("a role reads an answer");
@@ -172,22 +173,25 @@ impl<DB: sql_traits::traits::DatabaseLike> Hosted<'_, DB> {
                         Arm::Answer(*query)
                     }
                     Arm::Answer(_) => unreachable!("a client function's body is a query"),
-                    Arm::Denied(message) => Arm::Denied(message),
+                    Arm::Denied(sqlstate, message) => Arm::Denied(sqlstate, message),
                 };
                 (roles, arm)
             })
             .collect();
         for position in callers.complement().held() {
-            let message = if function.can_execute(roles[position], schema)? {
+            let (sqlstate, message) = if function.can_execute(roles[position], schema)? {
                 // PostgreSQL looks the name up past a schema the role may not
                 // use.
-                format!("function {} does not exist", head.name)
+                (pg::UNDEFINED_FUNCTION, format!("function {} does not exist", head.name))
             } else {
-                format!("permission denied for function {}", head.name)
+                (
+                    pg::INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied for function {}", head.name),
+                )
             };
             let mut denied = callers.none_of();
             denied.insert(position);
-            bodies.push((denied, Arm::Denied(message)));
+            bodies.push((denied, Arm::Denied(sqlstate, message)));
         }
         let body = Statement::Query(Box::new(role_arms::united(bodies, context)));
         Ok(HelperFunction { body, ..head })

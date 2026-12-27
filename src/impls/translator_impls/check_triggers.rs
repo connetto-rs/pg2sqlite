@@ -361,7 +361,7 @@ fn split_per_role<'t, DB: sql_traits::traits::DatabaseLike>(
     for (roles, arm) in arms {
         let (table, enforced) = match arm {
             Arm::Answer(answer) => answer,
-            Arm::Denied(message) => return Err(Error::forward_refusal(message)),
+            Arm::Denied(_, message) => return Err(Error::forward_refusal(message)),
         };
         if kept.as_ref().is_some_and(|kept| *kept != table) {
             return Err(Error::forward_refusal(format!(
