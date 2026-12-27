@@ -79,3 +79,4 @@ pub(crate) mod view_table;
 mod view_triggers;
 pub(crate) mod view_writes;
 pub(crate) mod withheld;
+pub(crate) mod writer_check;

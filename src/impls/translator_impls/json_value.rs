@@ -15,7 +15,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        bind_once::bind_once,
+        bind_once::{bind_once, bound},
         expr_helpers::{case_when, is_not_null},
         function_helpers::{number_literal, simple_function_expr, string_literal},
         object_name::last_ident,
@@ -453,11 +453,24 @@ fn bytea_text(value: &Expr) -> Expr {
 /// The hyphenated lowercase text of a 16-byte UUID.
 pub(crate) fn uuid_text(value: &Expr) -> Expr {
     let hex = simple_function_expr("hex", vec![value.clone()], None);
+    unless_null(value, hyphenated(&hex))
+}
+
+/// [`uuid_text`] of a column of a trigger's row, whose digits are written once
+/// in a scalar subquery. No index holds such a column, so none is lost to the
+/// subquery.
+pub(crate) fn trigger_row_uuid_text(value: &Expr) -> Result<Expr, Error> {
+    let hex = simple_function_expr("hex", vec![value.clone()], None);
+    Ok(unless_null(value, bound([hex], |[hex]| Ok(hyphenated(hex)))?))
+}
+
+/// The lowercase text of a UUID's 32 digits `hex`, hyphenated.
+fn hyphenated(hex: &Expr) -> Expr {
     let group = |start, length| substr(hex.clone(), start, number_literal(length));
-    let hyphenated = [group("9", "4"), group("13", "4"), group("17", "4"), group("21", "12")]
+    let text = [group("9", "4"), group("13", "4"), group("17", "4"), group("21", "12")]
         .into_iter()
         .fold(group("1", "8"), |text, next| concat(concat(text, string_literal("-")), next));
-    unless_null(value, simple_function_expr("lower", vec![hyphenated], None))
+    simple_function_expr("lower", vec![text], None)
 }
 
 /// The uppercase hex EWKB PostGIS prints for a `geography`, little endian

@@ -20,10 +20,9 @@ use sqlparser::ast::{
 use sqlstate::pg;
 
 use super::{
-    create_trigger::{TranslateAs, maintained_value, translate_for_writers},
+    create_trigger::{maintained_value, translate_raising},
     cte::unused_cte_name,
     definer,
-    expr::raised_error,
     plpgsql::{PlPgSqlTranslator, TriggerFacts},
     trigger_slots,
     view_table::{SplitRoles, ViewShape, writes_past_replica},
@@ -43,8 +42,7 @@ use crate::{
         object_name::{diagnostic_relation_target, lookup_target},
         privileges::RoleTable,
         query_builder::{from_relation, plain_table_factor, single_expr_query},
-        role_arms::{self, Arm},
-        role_set::{RoleSet, for_roles, role_choice, role_test},
+        role_set::{RoleSet, for_roles, role_test},
         session_variable,
         shared_helpers::ColumnRewrites,
         translator_impls::rls::{delivery_condition_expr, numbered, write_guard_condition_expr},
@@ -1042,37 +1040,6 @@ impl sqlparser::ast::VisitorMut for PreOrderReplacements {
     }
 }
 
-/// What `translate` answers for the acting roles, raising PostgreSQL's refusal
-/// when one of them it denies evaluates it.
-///
-/// # Errors
-///
-/// Fails as [`role_arms::per_role`] does, a denial of every role included.
-fn raising_denials<DB: sql_traits::traits::DatabaseLike>(
-    translate: &TranslateAs<'_, DB>,
-    options: &TranslationContext<'_, DB>,
-    emit: crate::warnings::WarningSink<'_>,
-) -> Result<Expr, Error> {
-    let arms = role_arms::per_role(None, options, &mut |_| {}, translate)?;
-    let mut denied = arms
-        .into_iter()
-        .filter_map(|(roles, arm)| {
-            match arm {
-                Arm::Denied(sqlstate, message) => Some((roles, raised_error(sqlstate, &message))),
-                Arm::Answer(_) => None,
-            }
-        })
-        .peekable();
-    let Some((refused, _)) = denied.peek() else { return translate(options, emit) };
-    let every = refused.every();
-    let denied: Vec<_> = denied.collect();
-    let answered = denied.iter().fold(every, |held, (roles, _)| held.without(roles));
-    let answer = translate(&role_arms::in_force_among(&answered, options), emit)?;
-    Ok(denied
-        .into_iter()
-        .fold(answer, |otherwise, (roles, raise)| role_choice(&roles, &raise, otherwise, options)))
-}
-
 /// What the name standing for a default an insert draws starts with.
 const DRAWN_DEFAULT: &str = "pg2sqlite_drawn_default_";
 
@@ -1572,16 +1539,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
             maintained_value(&rewrites, column.column_name(), &default, schema, options, emit)
         };
         let view_name = ObjectName::from(vec![quoted(&self.view.stored_view_name())]);
-        let evaluate = |options: &TranslationContext<'_, DB>,
-                        emit: crate::warnings::WarningSink<'_>| {
-            if options.running_as().is_some() {
-                translate(options, emit)
-            } else {
-                raising_denials(&translate, options, emit)
-            }
-        };
-        let read =
-            translate_for_writers(&evaluate, (&view_name, None), None, schema, options, emit)?;
+        let read = translate_raising(&translate, (&view_name, None), schema, options, emit)?;
         let alike = translate(&options.with_running_as(owner), &mut |_| {})
             .is_ok_and(|owned| owned == read);
         Ok((!alike).then_some(read))

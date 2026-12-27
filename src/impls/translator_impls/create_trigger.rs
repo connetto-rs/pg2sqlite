@@ -30,7 +30,7 @@ use crate::{
         },
         privileges::names_table_with_backing,
         query_builder::{plain_table_with_joins, single_expr_query},
-        role_arms::in_force_among,
+        role_arms::{in_force_among, raising_denials},
         role_set::{RoleSet, for_roles},
         shared_helpers::ColumnRewrites,
     },
@@ -114,39 +114,37 @@ pub(super) fn maintenance_facts(trigger: &CreateTrigger) -> super::plpgsql::Trig
     }
 }
 
-/// Builds the body that stands in for a plpgsql body assigning to
-/// `NEW.<column>`, which SQLite has no way to express directly. The body
-/// writes the assigned values over the row with an `UPDATE`, holding the row
-/// in `marker` for its duration so the write does not fire the table's
-/// maintenance triggers again. A statement before it aborts where the body
-/// reaches SQL naming a column PostgreSQL does not find.
+/// The statements writing the values the maintenance trigger `trigger` assigns
+/// to `NEW` over the row of `target`, translated for the role `options` runs
+/// as, and empty where the body assigns no column of the table.
 ///
 /// The assigned value is PostgreSQL and goes through `Expr::translate` like any
 /// other expression. Skipping that step emitted `AT TIME ZONE`, `::` casts, and
 /// `greatest` verbatim, the first two rejected when the trigger is created and
 /// the third only on the first write, since SQLite resolves function names
 /// lazily.
-fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
+fn maintained_writes<DB: sql_traits::traits::DatabaseLike>(
     trigger: &CreateTrigger,
-    target_table_name: &ObjectName,
-    marker: &ObjectName,
+    target: &ObjectName,
+    identity: &str,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
-) -> Result<sqlparser::ast::BeginEndStatements, crate::errors::Error> {
+) -> Result<Vec<Statement>, crate::errors::Error> {
     // The rewrites come from the trigger's own table, whose name is still the
-    // PostgreSQL one at this point. `target_table_name` may already be the
-    // redirected RLS backing table, which the schema does not hold.
+    // PostgreSQL one at this point. `target` may already be the redirected RLS
+    // backing table, which the schema does not hold.
     let rewrites = ColumnRewrites::for_named_table(schema, &trigger.table_name, options);
-    let (assignments, captures) = super::plpgsql::PlPgSqlTranslator::translate_maintenance_values(
-        trigger, &rewrites, schema, options, emit,
-    )?;
-    let writes_any = !assignments.is_empty();
-    let identity = super::reentry::row_identity(&trigger.table_name, schema)?;
-
-    let update_stmt = Statement::Update(Update {
+    let (assignments, mut statements) =
+        super::plpgsql::PlPgSqlTranslator::translate_maintenance_values(
+            trigger, &rewrites, schema, options, emit,
+        )?;
+    if assignments.is_empty() {
+        return Ok(statements);
+    }
+    statements.push(Statement::Update(Update {
         update_token: ast_builder::keyword_token("UPDATE", Keyword::UPDATE),
-        table: plain_table_with_joins(target_table_name.clone()),
+        table: plain_table_with_joins(target.clone()),
         assignments,
         from: None,
         selection: Some(Expr::BinaryOp {
@@ -165,7 +163,130 @@ fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
         optimizer_hints: Vec::new(),
         on_cluster: None,
         settings: None,
-    });
+    }));
+    Ok(statements)
+}
+
+/// `writes`, or the abort raising PostgreSQL's message where they are denied.
+fn or_denial(
+    writes: Result<Vec<Statement>, crate::errors::Error>,
+) -> Result<Vec<Statement>, crate::errors::Error> {
+    writes.or_else(|error| {
+        match error.denial() {
+            Some(message) => Ok(vec![ast_builder::raise_statement("ABORT", Some(message), None)]),
+            None => Err(error),
+        }
+    })
+}
+
+/// What `write` answers for each role the function `function_name` of a
+/// maintenance trigger on `relation` runs as. A `SECURITY DEFINER` function
+/// runs as its owner. Any other runs as the role making the write, so the
+/// writes of each owner answering otherwise than the acting roles `writers`
+/// run while a body of that owner does.
+///
+/// # Errors
+///
+/// Fails as `write`, [`super::definer::definer_owner`] and [`firing_owners`]
+/// do, and refuses a table whose policies bind the owner of a definer function.
+fn writes_by_role<DB: sql_traits::traits::DatabaseLike>(
+    write: &TranslateAs<'_, DB, Vec<Statement>>,
+    function_name: &ObjectName,
+    (table_name, table): (&ObjectName, Option<&DB::Table>),
+    writers: Option<&RoleSet>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Vec<Statement>, crate::errors::Error> {
+    use super::definer::{self, ActionOwner};
+    let function = crate::impls::trigger_function::trigger_function(schema, function_name)?;
+    if let Some(function) = function
+        && let Some(owner) = definer::definer_owner(function, schema)?
+    {
+        let owner = ActionOwner::Declared(owner);
+        let statements = or_denial(write(&options.with_running_as(owner), emit))?;
+        return definer::backed_for_definer(function, owner, statements, schema, options);
+    }
+    let acting = as_writers(writers, options, |options| write(options, &mut *emit)).transpose()?;
+    let mut reported = acting.is_some();
+    let mut own_frames = Vec::new();
+    let mut owned = Vec::new();
+    for (frames, owner) in firing_owners(table_name, table, schema, options)? {
+        // The first translation reports what the body warns of.
+        let first = !core::mem::replace(&mut reported, true);
+        let translated = or_denial(write(&options.with_running_as(owner), &mut |warning| {
+            if first {
+                emit(warning);
+            }
+        }))?;
+        let guard = definer::running_among(&frames);
+        let (mut statements, _) = definer::backed_for_firing_owner(
+            function_name,
+            owner,
+            translated,
+            &guard,
+            schema,
+            options,
+        )?;
+        if acting.as_ref() == Some(&statements) {
+            continue;
+        }
+        guard_each(&mut statements, &guard)?;
+        owned.extend(statements);
+        own_frames.extend(frames);
+    }
+    let mut statements = acting.unwrap_or_default();
+    if let Some(outside) = definer::outside_bodies(&own_frames) {
+        guard_each(&mut statements, &outside)?;
+    }
+    statements.extend(owned);
+    Ok(statements)
+}
+
+/// Runs each of `statements` only where `guard` holds.
+fn guard_each(statements: &mut [Statement], guard: &Expr) -> Result<(), crate::errors::Error> {
+    statements.iter_mut().try_for_each(|statement| {
+        super::condition_injection::inject_condition_into_dml_statement(statement, guard.clone())
+    })
+}
+
+/// Builds the body that stands in for a plpgsql body assigning to
+/// `NEW.<column>`, which SQLite has no way to express directly. The body
+/// writes the assigned values over the row with an `UPDATE`, holding the row
+/// in `marker` for its duration so the write does not fire the table's
+/// maintenance triggers again. A statement before it aborts where the body
+/// reaches SQL naming a column PostgreSQL does not find.
+///
+/// `relation` is the table the trigger was created on, and `writers` the
+/// acting roles whose own writes fire it, `None` for every one.
+fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
+    trigger: &CreateTrigger,
+    (target_table_name, marker): (&ObjectName, &ObjectName),
+    relation: (&ObjectName, Option<&DB::Table>),
+    writers: Option<&RoleSet>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<sqlparser::ast::BeginEndStatements, crate::errors::Error> {
+    let identity = super::reentry::row_identity(&trigger.table_name, schema)?;
+    let write = |options: &crate::options::TranslationContext<'_, DB>,
+                 emit: crate::warnings::WarningSink<'_>| {
+        maintained_writes(trigger, target_table_name, identity, schema, options, emit)
+    };
+    let maintained = match &trigger.exec_body {
+        Some(exec_body) => {
+            writes_by_role(
+                &write,
+                &exec_body.func_desc.name,
+                relation,
+                writers,
+                schema,
+                options,
+                emit,
+            )?
+        }
+        None => write(options, emit)?,
+    };
 
     let aborts = match &trigger.exec_body {
         Some(exec_body) => {
@@ -182,24 +303,14 @@ fn generate_maintenance_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     };
     // A body assigning only fields the table lacks has aborts and nothing to
     // write.
-    let writes = writes_any.then(|| {
-        [
-            super::reentry::mark(
-                marker,
-                super::reentry::MaintainedEvent::of(&trigger.events),
-                identity,
-            ),
-            update_stmt,
-            super::reentry::unmark(marker, identity),
-        ]
+    let marks = (!maintained.is_empty()).then(|| {
+        let event = super::reentry::MaintainedEvent::of(&trigger.events);
+        (super::reentry::mark(marker, event, identity), super::reentry::unmark(marker, identity))
     });
+    let (mark, unmark) = marks.unzip();
     Ok(sqlparser::ast::BeginEndStatements {
         begin_token: ast_builder::keyword_token("BEGIN", Keyword::BEGIN),
-        statements: aborts
-            .into_iter()
-            .chain(captures)
-            .chain(writes.into_iter().flatten())
-            .collect(),
+        statements: aborts.into_iter().chain(mark).chain(maintained).chain(unmark).collect(),
         end_token: ast_builder::keyword_token("END", Keyword::END),
     })
 }
@@ -554,11 +665,11 @@ fn writers_of<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// An owner an invoker body runs as, after the frames it runs in.
-type FiringOwner<'s, DB> = (Vec<&'s str>, super::definer::ActionOwner<'s, DB>);
+pub(super) type FiringOwner<'s, DB> = (Vec<&'s str>, super::definer::ActionOwner<'s, DB>);
 
 /// Each owner an invoker body on `table_name` runs as, with the frames of the
 /// definer bodies whose writes fire it and of a foreign key action firing it.
-fn firing_owners<'s, DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn firing_owners<'s, DB: sql_traits::traits::DatabaseLike>(
     table_name: &sqlparser::ast::ObjectName,
     table: Option<&DB::Table>,
     schema: &'s DB,
@@ -676,11 +787,12 @@ pub(crate) fn translate_when<DB: sql_traits::traits::DatabaseLike>(
     condition.translate_with_warnings(schema, &options, emit)
 }
 
-/// Translates one expression under the role a context names.
-pub(super) type TranslateAs<'t, DB> = dyn Fn(
+/// Translates one expression, or the statements holding it, under the role a
+/// context names.
+pub(super) type TranslateAs<'t, DB, T = Expr> = dyn Fn(
         &crate::options::TranslationContext<'_, DB>,
         crate::warnings::WarningSink<'_>,
-    ) -> Result<Expr, crate::errors::Error>
+    ) -> Result<T, crate::errors::Error>
     + 't;
 
 /// The expression `translate` answers for each role whose write can fire a
@@ -739,6 +851,30 @@ pub(super) fn translate_for_writers<DB: sql_traits::traits::DatabaseLike>(
         conditions: owned,
         else_result: acting.map(Box::new),
     })
+}
+
+/// [`translate_for_writers`] for every acting role, raising PostgreSQL's
+/// refusal when a role `translate` denies evaluates the expression.
+///
+/// # Errors
+///
+/// Fails as [`translate_for_writers`] does, a denial excepted.
+pub(super) fn translate_raising<DB: sql_traits::traits::DatabaseLike>(
+    translate: &TranslateAs<'_, DB>,
+    relation: (&ObjectName, Option<&DB::Table>),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    let evaluate = |options: &crate::options::TranslationContext<'_, DB>,
+                    emit: crate::warnings::WarningSink<'_>| {
+        if options.running_as().is_some() {
+            translate(options, emit)
+        } else {
+            raising_denials(translate, options, emit)
+        }
+    };
+    translate_for_writers(&evaluate, relation, None, schema, options, emit)
 }
 
 /// The condition a `BEFORE` or `AFTER` trigger translated from PostgreSQL
@@ -1177,8 +1313,9 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             let function_body = if is_maintenance_trigger {
                 generate_maintenance_trigger_body(
                     &trigger_for_helpers,
-                    &redirected_table_name,
-                    &marker,
+                    (&redirected_table_name, &marker),
+                    relation,
+                    writers.as_ref(),
                     schema,
                     options,
                     emit,
