@@ -81,7 +81,6 @@ use crate::{
         translator_impls::rls::{TriggerColumn, prefixed_column_expr, trigger_columns},
     },
     options::{Pg2SqliteOptions, TranslationContext},
-    traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
 
@@ -451,7 +450,7 @@ pub(crate) fn overlay_statements<DB: sql_traits::traits::DatabaseLike>(
         columns.iter().filter(|column| column.is_forwarded()).collect();
     let defaulted = written
         .iter()
-        .map(|column| column.forwarded_value().translate_with_warnings(schema, options, emit))
+        .map(|column| column.forwarded_value(schema, options, emit))
         .collect::<Result<Vec<_>, Error>>()?;
     let rowid_key = rowid_alias(storage, &routing.key);
 

@@ -64,7 +64,7 @@ use crate::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
-        role_arms::{self, Arm, Arms},
+        role_arms::{self, Arm, Arms, raising_denials},
         role_merge::merged,
         role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
@@ -113,11 +113,37 @@ impl TriggerColumn {
     ///
     /// A column the caller omitted arrives NULL, so a declared default answers
     /// for both.
-    pub(super) fn forwarded_value(&self) -> Expr {
+    ///
+    /// # Errors
+    ///
+    /// Propagates a default that cannot be translated. One that an acting role
+    /// is denied raises where that role draws it.
+    pub(super) fn forwarded_value<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Expr, Error> {
         let new_value = prefixed_column_expr("NEW", &self.name);
-        match &self.default {
-            Some(default) => coalesce(new_value, default.clone()),
-            None => new_value,
+        let Some(default) = &self.default else {
+            return new_value.translate_with_warnings(schema, options, emit);
+        };
+        match coalesce(new_value.clone(), default.clone())
+            .translate_with_warnings(schema, options, emit)
+        {
+            Err(error) if error.denial().is_some() => {
+                let new_value = new_value.translate_with_warnings(schema, options, emit)?;
+                let default = raising_denials(
+                    |options: &crate::options::TranslationContext<'_, DB>,
+                     emit: crate::warnings::WarningSink<'_>| {
+                        default.translate_with_warnings(schema, options, emit)
+                    },
+                    options,
+                    emit,
+                )?;
+                Ok(coalesce(new_value, default))
+            }
+            value => value,
         }
     }
 
@@ -3341,7 +3367,7 @@ fn forwarding_insert<DB: sql_traits::traits::DatabaseLike>(
         columns.iter().filter(|column| column.is_forwarded()).collect();
     let values = written
         .iter()
-        .map(|column| column.forwarded_value().translate_with_warnings(schema, options, emit))
+        .map(|column| column.forwarded_value(schema, options, emit))
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(ast_builder::insert(
         generated_object_name(backing),
