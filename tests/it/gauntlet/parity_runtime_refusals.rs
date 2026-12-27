@@ -85,11 +85,24 @@ diesel::table! {
     }
 }
 
-/// The rows a read answers, or the SQLSTATE and the message it fails with.
-type Answer = Result<Vec<i32>, (SqlState, String)>;
+diesel::table! {
+    entries (id) {
+        id -> Integer,
+    }
+}
 
-fn on_postgres(read: QueryResult<Vec<i32>>) -> Answer {
-    read.map_err(|error| {
+diesel::table! {
+    log (id) {
+        id -> Integer,
+        who -> Nullable<Text>,
+    }
+}
+
+/// What a statement answers, or the SQLSTATE and the message it fails with.
+type Answer<T> = Result<T, (SqlState, String)>;
+
+fn on_postgres<T>(answer: QueryResult<T>) -> Answer<T> {
+    answer.map_err(|error| {
         let DieselError::DatabaseError(_, information) = error else {
             panic!("PostgreSQL fails with {error}");
         };
@@ -98,8 +111,8 @@ fn on_postgres(read: QueryResult<Vec<i32>>) -> Answer {
     })
 }
 
-fn on_replica(read: QueryResult<Vec<i32>>) -> Answer {
-    read.map_err(|error| {
+fn on_replica<T>(answer: QueryResult<T>) -> Answer<T> {
+    answer.map_err(|error| {
         let error = error.to_string();
         let refusal = postgres_error(&error).unwrap_or_else(|| panic!("not read: {error}"));
         (refusal.sqlstate(), refusal.message().to_owned())
@@ -127,15 +140,18 @@ fn both(schema: &str) -> (ServerDatabase, SqliteConnection) {
     (postgres, sqlite)
 }
 
-/// Reads `$query` as `$role` on both engines, which answer alike.
+/// Runs `$statement` over `$connection` as `$role` on both engines, which
+/// answer alike.
 macro_rules! answered {
-    ($postgres:expr, $sqlite:expr, $role:expr, $query:expr) => {{
+    ($postgres:expr, $sqlite:expr, $role:expr, |$connection:ident| $statement:expr) => {{
         // Taking on a role is a session command the query DSL has no form for.
         apply($postgres.connection(), &format!("SET ROLE {}", $role)).expect("act as the role");
         act_as(Some($role));
-        let expected = on_postgres($query.load::<i32>($postgres.connection()));
+        let $connection = $postgres.connection();
+        let expected = on_postgres($statement);
         apply($postgres.connection(), "RESET ROLE").expect("act as the owner");
-        assert_eq!(on_replica($query.load::<i32>(&mut $sqlite)), expected, "{}", $role);
+        let $connection = &mut $sqlite;
+        assert_eq!(on_replica($statement), expected, "{}", $role);
         expected
     }};
 }
@@ -166,9 +182,15 @@ fn a_policy_calling_what_the_role_may_not_is_refused_with_the_error_postgresql_r
              ALTER TABLE tags ENABLE ROW LEVEL SECURITY;"
         ));
         let ids = tags::table.select(tags::id);
-        assert_eq!(answered!(postgres, sqlite, "alice", ids), Ok(vec![1]));
+        assert_eq!(
+            answered!(postgres, sqlite, "alice", |connection| ids.load::<i32>(connection)),
+            Ok(vec![1])
+        );
         let refused = Err((pg::INSUFFICIENT_PRIVILEGE, message.to_owned()));
-        assert_eq!(answered!(postgres, sqlite, "bob", ids), refused);
+        assert_eq!(
+            answered!(postgres, sqlite, "bob", |connection| ids.load::<i32>(connection)),
+            refused
+        );
     }
 }
 
@@ -192,7 +214,63 @@ fn a_value_postgresql_cannot_compute_fails_with_the_error_it_reports() {
         ));
         let ids = computed::table.filter(computed::value.is_not_null()).select(computed::id);
         let (reported, _) =
-            answered!(postgres, sqlite, "alice", ids).expect_err("PostgreSQL refuses the value");
+            answered!(postgres, sqlite, "alice", |connection| ids.load::<i32>(connection))
+                .expect_err("PostgreSQL refuses the value");
         assert_eq!(reported, sqlstate, "{expression}");
+    }
+}
+
+/// `stamp()` runs as `denied_writer`, as the owner of the body whose write
+/// fires it or as its own.
+#[test]
+fn a_trigger_calling_what_its_role_may_not_is_refused_with_the_error_postgresql_reports() {
+    let function = (
+        "CREATE FUNCTION signer() RETURNS TEXT LANGUAGE sql STABLE AS $$ SELECT 'x'::TEXT $$;
+         REVOKE EXECUTE ON FUNCTION signer() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION signer() TO alice, bob;",
+        "signer()",
+        "permission denied for function signer",
+    );
+    let schema = (
+        "CREATE SCHEMA authz;
+         GRANT USAGE ON SCHEMA authz TO alice, bob;
+         CREATE FUNCTION authz.signer() RETURNS TEXT LANGUAGE sql STABLE
+             AS $$ SELECT 'x'::TEXT $$;",
+        "authz.signer()",
+        "permission denied for schema authz",
+    );
+    for (denied, call, message) in [function, schema] {
+        for definer in [false, true] {
+            let (security, owner) = if definer {
+                ("SECURITY DEFINER", "ALTER FUNCTION stamp() OWNER TO denied_writer;")
+            } else {
+                ("", "")
+            };
+            let (mut postgres, mut sqlite) = both(&format!(
+                "CREATE ROLE denied_writer BYPASSRLS;
+                 CREATE TABLE entries (id INT PRIMARY KEY);
+                 CREATE TABLE log (id INT PRIMARY KEY, who TEXT);
+                 GRANT SELECT, INSERT ON entries, log TO alice, bob, denied_writer;
+                 {denied}
+                 CREATE FUNCTION record() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+                 BEGIN INSERT INTO log (id) VALUES (NEW.id); RETURN NULL; END $$;
+                 ALTER FUNCTION record() OWNER TO denied_writer;
+                 CREATE TRIGGER record AFTER INSERT ON entries
+                     FOR EACH ROW EXECUTE FUNCTION record();
+                 CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql {security} AS $$
+                 BEGIN NEW.who := {call}; RETURN NEW; END $$;
+                 {owner}
+                 CREATE TRIGGER stamp BEFORE INSERT ON log
+                     FOR EACH ROW EXECUTE FUNCTION stamp();"
+            ));
+            let refused = Err((pg::INSUFFICIENT_PRIVILEGE, message.to_owned()));
+            let entry = diesel::insert_into(entries::table).values(entries::id.eq(1));
+            let fired =
+                answered!(postgres, sqlite, "alice", |connection| entry.execute(connection));
+            assert_eq!(fired, refused, "{call} {security}");
+            let row = diesel::insert_into(log::table).values(log::id.eq(2));
+            let direct = answered!(postgres, sqlite, "alice", |connection| row.execute(connection));
+            assert_eq!(direct, if definer { refused } else { Ok(1) }, "{call} {security}");
+        }
     }
 }
