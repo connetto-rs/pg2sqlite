@@ -5,8 +5,10 @@
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{apply_each, fresh_database};
+use sql_traits::structs::Deployment;
 
-use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
+use super::parity_filled_policies::Engines;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, postgres as postgres_harness};
 
 mod schema {
     diesel::table! {
@@ -228,6 +230,31 @@ fn a_key_declared_again_after_a_rollback_keeps_its_place_among_the_triggers() {
          DELETE FROM items;"
     ));
     assert_eq!(fired, ["left 1", "left 0"]);
+}
+
+#[test]
+fn a_key_into_hidden_rows_declared_again_after_a_rollback_cascades() {
+    let key = "ALTER TABLE children ADD COLUMN item INT REFERENCES items (id) ON DELETE CASCADE;";
+    let batch = format!(
+        "CREATE ROLE web;
+         GRANT app TO web;
+         CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, note TEXT);
+         CREATE TABLE children (id INT PRIMARY KEY);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON items, children TO app;
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY items_shown ON items TO app USING (tag <> 'hidden');
+         BEGIN; {key} ROLLBACK; {key}"
+    );
+    let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
+    let options = Pg2SqliteOptions::default()
+        .with_rls_audit_table_name("rls_audit")
+        .with_deployment(deployment)
+        .acting_as("app");
+    let mut engines = Engines::new(&batch, options);
+    engines.agree("INSERT INTO items VALUES (1, 'a', NULL), (2, 'b', NULL)", None);
+    engines.agree("INSERT INTO children VALUES (1, 1), (2, 2)", None);
+    engines.agree("DELETE FROM items WHERE id = 1", None);
+    engines.agree("UPDATE items SET note = (SELECT CAST(count(*) AS TEXT) FROM children)", None);
 }
 
 #[test]
