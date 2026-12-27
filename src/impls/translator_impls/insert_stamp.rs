@@ -68,7 +68,7 @@ const DETERMINISTIC: [&str; 17] = [
 ];
 
 /// The columns a trigger assigns, each with its translated value over `NEW`.
-type Assignments = Vec<(String, Expr)>;
+pub(super) type Assignments = Vec<(String, Expr)>;
 
 /// A `BEFORE INSERT` trigger computed before its row is stored.
 #[derive(Clone)]
@@ -184,40 +184,48 @@ fn new_column(expr: &Expr) -> Option<&str> {
 
 /// The columns of `NEW` that `value` reads, `None` where something besides
 /// them decides it.
-fn columns_read(value: &Expr) -> Option<BTreeSet<String>> {
+pub(super) fn columns_read(value: &Expr) -> Option<BTreeSet<String>> {
     let mut columns = BTreeSet::new();
     let walked: ControlFlow<()> = walk_expressions(value, |expr| {
         let decided = match expr {
             Expr::CompoundIdentifier(_) => {
                 new_column(expr).map(|column| columns.insert(column.to_owned())).is_some()
             }
-            Expr::Function(call) => {
-                matches!(call.args, FunctionArguments::List(_))
-                    && call.over.is_none()
-                    && last_ident(&call.name).is_some_and(|name| {
-                        DETERMINISTIC.contains(&name.value.to_ascii_lowercase().as_str())
-                    })
-            }
             Expr::Value(value) => !matches!(value.value, Value::Placeholder(_)),
-            Expr::Nested(_)
-            | Expr::Case { .. }
-            | Expr::BinaryOp { .. }
-            | Expr::UnaryOp { .. }
-            | Expr::Cast { .. }
-            | Expr::Between { .. }
-            | Expr::IsNull { .. }
-            | Expr::IsNotNull { .. }
-            | Expr::IsTrue(_)
-            | Expr::IsNotTrue(_)
-            | Expr::IsFalse(_)
-            | Expr::IsNotFalse(_)
-            | Expr::IsDistinctFrom(..)
-            | Expr::IsNotDistinctFrom(..) => true,
-            _ => false,
+            _ => is_deterministic(expr),
         };
         if decided { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
     });
     walked.is_continue().then_some(columns)
+}
+
+/// Whether `expr`, an operator or a call, answers the same for the same
+/// operands within one statement.
+pub(super) fn is_deterministic(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(call) => {
+            matches!(call.args, FunctionArguments::List(_))
+                && call.over.is_none()
+                && last_ident(&call.name).is_some_and(|name| {
+                    DETERMINISTIC.contains(&name.value.to_ascii_lowercase().as_str())
+                })
+        }
+        Expr::Nested(_)
+        | Expr::Case { .. }
+        | Expr::BinaryOp { .. }
+        | Expr::UnaryOp { .. }
+        | Expr::Cast { .. }
+        | Expr::Between { .. }
+        | Expr::IsNull { .. }
+        | Expr::IsNotNull { .. }
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..) => true,
+        _ => false,
+    }
 }
 
 /// What a value is once its column is known to be `NULL` or not.
@@ -232,7 +240,7 @@ enum Settled<'e> {
 
 /// Whether `value`, assigned to `column` and computed again from its own
 /// result, answers that result.
-fn settles(value: &Expr, column: &str) -> bool {
+pub(super) fn settles(value: &Expr, column: &str) -> bool {
     match value {
         Expr::Nested(inner) => settles(inner, column),
         value if !reads(value, column) || is_column(value, column) => true,
@@ -447,15 +455,30 @@ fn rewrite<DB: sql_traits::traits::DatabaseLike>(
     let registered = CreateTrigger { table_name: stored_table_name(table), ..trigger.clone() };
     let half = insert_half(&registered, schema);
     let name = folded_trigger_name(&half);
-    let translated = Statement::CreateTrigger(half).translate_with_warnings(
+    Ok(assigned_values(half, schema, options)?
+        .filter(|(condition, _)| *condition == delivery_guard(options))
+        .map(|(_, assignments)| (name, assignments)))
+}
+
+/// The condition `trigger`, one firing on a single event, is translated to
+/// fire under and the assignments of the `UPDATE` it translates to, `None`
+/// where that translation holds more than the `UPDATE` of the row it marks.
+///
+/// # Errors
+///
+/// Fails as the trigger's translation does.
+pub(super) fn assigned_values<DB: sql_traits::traits::DatabaseLike>(
+    trigger: CreateTrigger,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<(Option<Expr>, Assignments)>, Error> {
+    let identity = super::reentry::row_identity(&trigger.table_name, schema)?;
+    let translated = Statement::CreateTrigger(trigger).translate_with_warnings(
         schema,
         &options.with_written_schema(schema),
         &mut |_| {},
     )?;
     let [Statement::CreateTrigger(created)] = translated.as_slice() else { return Ok(None) };
-    if created.condition != delivery_guard(options) {
-        return Ok(None);
-    }
     let body: Vec<&Statement> = created
         .statements
         .iter()
@@ -465,7 +488,6 @@ fn rewrite<DB: sql_traits::traits::DatabaseLike>(
     else {
         return Ok(None);
     };
-    let identity = super::reentry::row_identity(&registered.table_name, schema)?;
     let own_row = update.selection.as_ref().is_some_and(|selection| {
         matches!(selection, Expr::BinaryOp { left, op: BinaryOperator::Eq, right }
             if matches!(&**left, Expr::Identifier(row) if row.value == identity)
@@ -487,7 +509,7 @@ fn rewrite<DB: sql_traits::traits::DatabaseLike>(
             }
         })
         .collect::<Option<Vec<_>>>()
-        .map(|assignments| (name, assignments)))
+        .map(|assignments| (created.condition.clone(), assignments)))
 }
 
 /// Whether the view and the guard compute the same `assignments` for a row of

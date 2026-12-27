@@ -64,7 +64,7 @@ const STAMP: &str = "
 const STAMPED: &str = "CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE OF tag ON items
     FOR EACH ROW EXECUTE FUNCTION stamp();";
 
-fn options() -> Pg2SqliteOptions {
+pub(super) fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_delivery_function("delivery_exempt")
@@ -77,7 +77,7 @@ fn acting_as_app() -> Pg2SqliteOptions {
     options().with_deployment(deployment).acting_as("app")
 }
 
-fn delivering(connection: &mut SqliteConnection, delivered: bool) {
+pub(super) fn delivering(connection: &mut SqliteConnection, delivered: bool) {
     delivery_exempt_utils::register_nondeterministic_impl(connection, move || delivered)
         .expect("register the delivery function");
 }

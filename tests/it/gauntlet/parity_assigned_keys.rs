@@ -16,7 +16,7 @@ fn assigned(columns: &str, events: &str, fills: &[&str], rest: &str) -> Engines 
 }
 
 /// The schema [`assigned`] runs, its key declared `key`.
-fn batch(key: &str, columns: &str, events: &str, fills: &[&str], rest: &str) -> String {
+pub(super) fn batch(key: &str, columns: &str, events: &str, fills: &[&str], rest: &str) -> String {
     let mut batch =
         format!("CREATE TABLE items (id {key} PRIMARY KEY, {columns}); GRANT ALL ON items TO app;");
     for (position, fill) in fills.iter().enumerate() {

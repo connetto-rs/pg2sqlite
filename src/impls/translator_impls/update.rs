@@ -1,7 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Update` type.
 
-use sqlparser::ast::{Update, UpdateTableFromKind};
+use sqlparser::ast::{TableFactor, Update, UpdateTableFromKind};
 
 use super::helpers::{Forward, spell_target_alias_with_as};
 #[cfg(not(feature = "std"))]
@@ -9,8 +9,8 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        returning_scope::scope_returning_to_target, shared_helpers::translate_update,
-        translator_impls::check_lateral_calls,
+        object_name::resolve_translation_table, returning_scope::scope_returning_to_target,
+        shared_helpers::translate_update, translator_impls::check_lateral_calls,
     },
 };
 
@@ -72,6 +72,11 @@ impl crate::traits::translator::TranslatorWithContext for Update {
             "FROM",
         )?;
         update.returning = returning;
+        if let TableFactor::Table { name, .. } = &self.table.relation
+            && let Some(table) = resolve_translation_table(schema, name)?
+        {
+            super::returned_fills::answer_update(&mut update, table, schema, options)?;
+        }
         Ok(update)
     }
 }
