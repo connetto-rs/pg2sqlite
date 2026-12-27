@@ -39,7 +39,7 @@ const VIEWS: &str = "
     CREATE VIEW swapped AS SELECT second AS one, first AS other, id FROM two;";
 
 const GRANTS: &str = "
-    GRANT SELECT, INSERT ON items TO gateway, alice, bob;
+    GRANT SELECT, INSERT, DELETE ON items TO gateway, alice, bob;
     GRANT ALL ON computing, passing, outermost, doubly, only_computed, closed, over_closed, two,
         swapped TO gateway, alice, bob;";
 
@@ -144,21 +144,57 @@ fn only_a_write_naming_the_computed_column_is_refused() {
     }
 }
 
+/// The function and trigger storing what an insert into `computing` gives its
+/// computed column.
+const TRIGGER: &str = "
+    CREATE FUNCTION unmark() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO items (id, label) VALUES (NEW.id, NEW.who); RETURN NEW; END $$;
+    CREATE TRIGGER unmark INSTEAD OF INSERT ON computing
+        FOR EACH ROW EXECUTE FUNCTION unmark();";
+
+/// PostgreSQL hands the trigger each insert into `computing`, whichever of it
+/// and the views above was created first.
 #[test]
 fn an_instead_of_trigger_below_takes_the_computed_column() {
-    let trigger = "
-        CREATE FUNCTION unmark() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN INSERT INTO items (id, label) VALUES (NEW.id, NEW.who); RETURN NEW; END $$;
-        CREATE TRIGGER unmark INSTEAD OF INSERT ON computing
-            FOR EACH ROW EXECUTE FUNCTION unmark();";
-    let mut engines = Engines::new(&format!(
-        "{}{GRANTS}",
-        VIEWS.replace(PASSING, &format!("{trigger}{PASSING}"))
-    ));
-    engines.agree("INSERT INTO passing (id, who) VALUES (2, 'via')", None);
-    engines.agree("INSERT INTO outermost (id, name) VALUES (3, 'via')", None);
-    engines.agree(
-        "UPDATE outermost SET name = 'z'",
-        Some(("0A000", r#"cannot update column "who" of view "computing""#)),
-    );
+    for views in [
+        VIEWS.replace(PASSING, &format!("{TRIGGER}{PASSING}")),
+        format!("{VIEWS}{TRIGGER}"),
+        format!(
+            "{VIEWS}{TRIGGER}
+             CREATE OR REPLACE TRIGGER unmark INSTEAD OF INSERT ON computing
+                 FOR EACH ROW EXECUTE FUNCTION unmark();"
+        ),
+    ] {
+        let mut engines = Engines::new(&format!("{views}{GRANTS}"));
+        engines.agree("INSERT INTO passing (id, who) VALUES (2, 'via')", None);
+        engines.agree("INSERT INTO outermost (id, name) VALUES (3, 'via')", None);
+        engines.agree(
+            "INSERT INTO doubly (id, loud) VALUES (4, 'z')",
+            Some(("0A000", r#"cannot insert into column "loud" of view "doubly""#)),
+        );
+        engines.agree(
+            "UPDATE outermost SET name = 'z'",
+            Some(("0A000", r#"cannot update column "who" of view "computing""#)),
+        );
+        engines.agree("DELETE FROM outermost WHERE id = 3", None);
+    }
+}
+
+#[test]
+fn a_dropped_or_moved_trigger_gives_the_views_their_own_writes_back() {
+    let insert = Some(("0A000", r#"cannot insert into column "who" of view "computing""#));
+    for change in [
+        "DROP TRIGGER unmark ON computing;",
+        "CREATE FUNCTION forget() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN DELETE FROM items WHERE id = OLD.id; RETURN OLD; END $$;
+         CREATE OR REPLACE TRIGGER unmark INSTEAD OF DELETE ON computing
+             FOR EACH ROW EXECUTE FUNCTION forget();",
+    ] {
+        let mut engines = Engines::new(&format!("{VIEWS}{TRIGGER}{change}{GRANTS}"));
+        engines.agree("INSERT INTO computing (id) VALUES (2)", None);
+        engines.agree("INSERT INTO outermost (id) VALUES (3)", None);
+        engines.agree("INSERT INTO computing (id, who) VALUES (4, 'z')", insert);
+        engines.agree("INSERT INTO passing (id, who) VALUES (4, 'z')", insert);
+        engines.agree("UPDATE outermost SET id = 5 WHERE id = 3", None);
+    }
 }

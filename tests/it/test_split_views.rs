@@ -257,6 +257,54 @@ fn a_view_over_the_view_reads_and_writes_each_roles_rows() {
     }
 }
 
+/// The triggers guarding `near`, a view over `shown`, itself over `relation`
+/// read as its caller, once `shown` has an `INSTEAD OF` trigger, created last
+/// when `late`. `held` is the table holding the delivered rows of `near`.
+fn guards_of_near(relation: &str, held: &str, late: bool) -> String {
+    let near = "CREATE VIEW near WITH (check_option = cascaded) AS
+           SELECT resource, parent_id, shouted FROM shown WHERE parent_id < 9;
+         ALTER VIEW near OWNER TO mover;
+         GRANT SELECT, INSERT, UPDATE ON near TO alice, bob;";
+    let trigger = "CREATE FUNCTION ask() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO asked VALUES (NEW.resource, NEW.shouted); RETURN NEW; END $$;
+         CREATE TRIGGER ask INSTEAD OF INSERT ON shown
+             FOR EACH ROW EXECUTE FUNCTION ask();";
+    let (first, second) = if late { (near, trigger) } else { (trigger, near) };
+    let mut connection = replica(&format!(
+        "CREATE TABLE unread (id INTEGER PRIMARY KEY, parent_id INTEGER, note TEXT);
+         ALTER TABLE unread OWNER TO mover;
+         CREATE TABLE asked (resource INTEGER PRIMARY KEY, shouted TEXT);
+         GRANT ALL ON asked TO alice, bob, mover;
+         CREATE VIEW shown WITH (security_invoker = true) AS
+           SELECT id AS resource, parent_id, note || '!' AS shouted FROM {relation};
+         ALTER VIEW shown OWNER TO mover;
+         GRANT ALL ON shown TO alice, bob;
+         {first}{second}"
+    ));
+    let tables = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ";
+    assert_eq!(count(&mut connection, &format!("{tables}'{held}'")), 1, "{held}");
+    // SQLite's order among the triggers of one table and event is what counts.
+    rows(
+        &mut connection,
+        "SELECT sql AS value FROM sqlite_schema
+         WHERE type = 'trigger' AND tbl_name IN ('near', 'near_rls')
+         ORDER BY tbl_name, name LIKE '%_view_insert%', rowid",
+    )
+}
+
+/// PostgreSQL hands an `INSTEAD OF` trigger the writes through a view above
+/// too, whichever of the two was there first.
+#[test]
+fn an_instead_of_trigger_below_reaches_a_delivered_view_created_before_it() {
+    for (relation, held) in [("resources", "near_rls"), ("unread", "near")] {
+        let late = guards_of_near(relation, held, true);
+        assert_eq!(late, guards_of_near(relation, held, false), "{relation}");
+        assert!(late.contains("_view_insert_check"), "{late}");
+        assert!(!late.contains("_view_insert_computed"), "{late}");
+        assert!(late.contains("_view_update_computed"), "{late}");
+    }
+}
+
 /// `bob` may not read `resource_moves`, so the view over it reaches him from
 /// the server, and `alice` computes it over rows she receives.
 #[test]

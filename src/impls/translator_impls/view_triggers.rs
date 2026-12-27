@@ -8,14 +8,14 @@
 
 use pg2sqlite_runtime::write_guard::sequence_permission_denied;
 use sql_traits::{
-    structs::{ViewCheckOption, WrittenRelation},
+    structs::{IdentifierCase, ViewCheckOption, WrittenRelation},
     traits::{ColumnLike, DatabaseLike, RoleLike, TableLike, ViewLike},
     utils::walk::walk_mut,
 };
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, Cte, Expr, Ident,
-    ObjectName, Query, Statement, TableAlias, TableAliasColumnDef, TriggerEvent, TriggerPeriod,
-    With, helpers::attached_token::AttachedToken,
+    Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, CreateTrigger, Cte,
+    DropTrigger, Expr, Ident, ObjectName, Query, Statement, TableAlias, TableAliasColumnDef,
+    TriggerEvent, TriggerPeriod, With, helpers::attached_token::AttachedToken,
 };
 use sqlstate::pg;
 
@@ -25,7 +25,7 @@ use super::{
     definer,
     plpgsql::{PlPgSqlTranslator, TriggerFacts},
     trigger_slots,
-    view_table::{SplitRoles, ViewShape, writes_past_replica},
+    view_table::{SplitRoles, ViewShape, ViewTable, writes_past_replica},
     view_writes::{
         Unwritable, instead_of_takes, output_names, rewritten_base, unwritable, written_relation,
     },
@@ -47,7 +47,7 @@ use crate::{
         shared_helpers::ColumnRewrites,
         translator_impls::rls::{delivery_condition_expr, numbered, write_guard_condition_expr},
     },
-    options::TranslationContext,
+    options::{TranslationContext, written_table_trigger},
     sqlstate::message_prefix,
 };
 
@@ -161,6 +161,35 @@ pub(super) struct DeliveredRows<'s> {
     pub(super) columns: Vec<ColumnDef>,
     /// The positions of its key among them.
     pub(super) key: Vec<usize>,
+}
+
+impl<'s> DeliveredRows<'s> {
+    /// The table `name` holding the rows `view` shows the roles `roles`
+    /// delivers them to, after the statements creating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refused translation of the table or of its guards.
+    pub(super) fn of<DB: sql_traits::traits::DatabaseLike>(
+        view: &DB::View,
+        roles: &'s SplitRoles,
+        name: &'s ObjectName,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<(Vec<Statement>, Self), Error> {
+        let table = ViewTable::of(view, schema)?;
+        let split = (&roles.delivered, true);
+        let made = table.statements(view, name, split, schema, options, emit)?;
+        let columns = made.iter().find_map(|statement| {
+            match statement {
+                Statement::CreateTable(created) => Some(created.columns.clone()),
+                _ => None,
+            }
+        });
+        let columns = columns.unwrap_or(table.columns);
+        Ok((made, Self { roles, name, columns, key: table.key }))
+    }
 }
 
 /// The `INSTEAD OF` triggers making the view `sqlite_name` writable on the
@@ -1099,47 +1128,206 @@ fn trigger_name(prefix: &str, event: Event, suffix: &str) -> String {
     name
 }
 
-/// Drops the generated triggers an `INSTEAD OF` trigger of the schema created
-/// on a view after it takes the writes of, since PostgreSQL then runs that
-/// trigger alone.
+/// Replaces the generated triggers that `trigger`, an `INSTEAD OF` trigger on
+/// a view, changes by being there: those of the view, whose writes PostgreSQL
+/// then hands that trigger alone, and those of each view already created that
+/// writes through it.
 ///
 /// # Errors
 ///
-/// Returns the lookup errors resolving the view runs into.
-pub(crate) fn superseded<DB: sql_traits::traits::DatabaseLike>(
-    trigger: &sqlparser::ast::CreateTrigger,
+/// Fails as generating the triggers of those views does.
+pub(crate) fn rewritten_by<DB: sql_traits::traits::DatabaseLike>(
+    trigger: &CreateTrigger,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
     if trigger.period != Some(TriggerPeriod::InsteadOf) {
         return Ok(Vec::new());
     }
-    let Some(view) = super::view_writes::resolve_view(&trigger.table_name, schema)? else {
+    if trigger.or_replace {
+        return restored_on(&trigger.table_name, schema, options);
+    }
+    let Some(target) = super::view_writes::resolve_view(&trigger.table_name, schema)? else {
         return Ok(Vec::new());
     };
-    let width = output_names(view, schema)?.len();
-    let served = session_variable::served_roles(schema, options)?.len();
-    let prefix = view.stored_view_name();
-    let suffixes = ["", "owner_grant", "grant", "not_updatable", "sequence"]
-        .into_iter()
-        .map(String::from)
-        .chain((1..served).map(|index| numbered("grant".to_owned(), index)))
-        .chain((0..width).map(|position| format!("computed_{position}")));
-    let mut drops = Vec::new();
-    for suffix in suffixes {
+    let created = written_table_trigger(trigger);
+    let others: Vec<_> = options
+        .live_table_triggers()
+        .iter()
+        .filter(|live| live.table != created.table || live.folded_name != created.folded_name)
+        .cloned()
+        .collect();
+    let without = options.with_table_triggers(&others);
+    let mut statements = Vec::new();
+    for view in written_through(target, schema, options)? {
+        let before = generated_triggers(view, schema, &without)?;
+        let after = generated_triggers(view, schema, options)?;
         for event in trigger.events.iter().map(Event::of) {
-            drops.push(Statement::DropTrigger(sqlparser::ast::DropTrigger {
-                if_exists: true,
-                trigger_name: ObjectName::from(vec![Ident::with_quote(
-                    '"',
-                    trigger_name(&prefix, event, &suffix),
-                )]),
-                table_name: None,
-                option: None,
-            }));
+            let fired = |generated: &&CreateTrigger| {
+                generated.events.iter().any(|fires| Event::of(fires) == event)
+            };
+            let replaced: Vec<_> = before.iter().filter(fired).collect();
+            let generated: Vec<_> = after.iter().filter(fired).collect();
+            if replaced != generated {
+                statements.extend(replaced.into_iter().map(dropped));
+                statements.extend(generated.into_iter().cloned().map(Statement::CreateTrigger));
+            }
         }
     }
-    Ok(drops)
+    Ok(statements)
+}
+
+/// Generates again the triggers of the view `name` and of each view already
+/// created that writes through it, once an `INSTEAD OF` trigger of `name` is
+/// dropped or replaced. None when `name` is no view.
+///
+/// # Errors
+///
+/// Fails as generating the triggers of those views does.
+pub(crate) fn restored_on<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<Statement>, Error> {
+    let Some(target) = super::view_writes::resolve_view(name, schema)? else {
+        return Ok(Vec::new());
+    };
+    let without = options.with_table_triggers(&[]);
+    let mut statements = Vec::new();
+    for view in written_through(target, schema, options)? {
+        let own = generated_triggers(view, schema, &without)?;
+        let generated = generated_triggers(view, schema, options)?;
+        // A view passing on computed columns alone is written only while a
+        // trigger below takes the write, so neither set names every trigger.
+        let gained = generated.iter().filter(|each| own.iter().all(|own| own.name != each.name));
+        statements.extend(own.iter().chain(gained).map(dropped));
+        statements.extend(generated.into_iter().map(Statement::CreateTrigger));
+    }
+    Ok(statements)
+}
+
+/// The views the script holds here that write through `target`, itself
+/// included.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the views runs into.
+fn written_through<'s, DB: sql_traits::traits::DatabaseLike>(
+    target: &DB::View,
+    schema: &'s DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<&'s DB::View>, Error> {
+    let existing = options.written_schema().unwrap_or(schema);
+    let mut views = Vec::new();
+    for view in schema.views() {
+        if writes_through(view, target, schema)?
+            && existing.view_by_target(view.target_name(), IdentifierCase::AsWritten)?.is_some()
+        {
+            views.push(view);
+        }
+    }
+    Ok(views)
+}
+
+/// The drop of `trigger`, a generated one that may be gone.
+fn dropped(trigger: &CreateTrigger) -> Statement {
+    Statement::DropTrigger(DropTrigger {
+        if_exists: true,
+        trigger_name: trigger.name.clone(),
+        table_name: None,
+        option: None,
+    })
+}
+
+/// Whether `view` is `target` or a view above it a write passes down to it
+/// from.
+fn writes_through<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    target: &DB::View,
+    schema: &DB,
+) -> Result<bool, Error> {
+    let mut current = view;
+    while !core::ptr::eq(current, target) {
+        let Some(WrittenRelation::View { view: below, .. }) =
+            current.updatable_base(schema)?.map(|base| base.relation)
+        else {
+            return Ok(false);
+        };
+        current = below;
+    }
+    Ok(true)
+}
+
+/// Every trigger the creation of `view` generates, in its order, on the view
+/// and on the table holding its delivered rows. Their warnings were reported
+/// there.
+///
+/// # Errors
+///
+/// Fails as creating the view does.
+fn generated_triggers<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Vec<CreateTrigger>, Error> {
+    let emit = &mut |_| {};
+    let sqlite_name = super::view_table::sqlite_name(view, schema)?;
+    let split = match ViewShape::of(view, schema, options)? {
+        ViewShape::Off => return Ok(Vec::new()),
+        ViewShape::Table(roles) => {
+            let table = ViewTable::of(view, schema)?;
+            let held = (&roles, false);
+            return Ok(only_triggers(table.statements(
+                view,
+                &sqlite_name,
+                held,
+                schema,
+                options,
+                emit,
+            )?));
+        }
+        ViewShape::Split(roles) => {
+            Some((roles, super::view_table::delivered_name(view, schema, options)?))
+        }
+        ViewShape::View => None,
+    };
+    let computing = split.as_ref().map(|(roles, _)| roles.computing(options));
+    let options = computing.as_ref().unwrap_or(options);
+    let (mut statements, delivered) = match &split {
+        Some((roles, name)) => {
+            let (made, rows) = DeliveredRows::of(view, roles, name, schema, options, emit)?;
+            (made, Some(rows))
+        }
+        None => (Vec::new(), None),
+    };
+    let checked = if view.check_option().is_some() {
+        super::create_view::stored_checked_body(view, schema, options)?
+    } else {
+        None
+    };
+    statements.extend(view_triggers(
+        view,
+        &sqlite_name,
+        checked.as_ref(),
+        delivered.as_ref(),
+        schema,
+        options,
+        emit,
+    )?);
+    Ok(only_triggers(statements))
+}
+
+/// The triggers `statements` create.
+fn only_triggers(statements: Vec<Statement>) -> Vec<CreateTrigger> {
+    statements
+        .into_iter()
+        .filter_map(|statement| {
+            match statement {
+                Statement::CreateTrigger(trigger) => Some(trigger),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
