@@ -7,7 +7,9 @@
 use diesel::{prelude::*, result::Error as DieselError, sql_types::Integer};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{catalogs::BothCatalogs, deployment::deployment, establish_connection};
+use crate::helpers::{
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
+};
 
 mod schema {
     diesel::table! {
@@ -48,7 +50,7 @@ fn options() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_audit")
         .with_strict_rls_validation()
         .with_deployment(deployment(["app"], []))
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 /// The statements `statement` translates to after the schema's.

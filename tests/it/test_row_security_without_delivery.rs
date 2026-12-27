@@ -12,7 +12,7 @@ use diesel::{QueryResult, SqliteConnection, connection::SimpleConnection, prelud
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::{
-    helpers::{catalogs::BothCatalogs, deployment::deployment},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, deployment::deployment},
     support::transaction::transaction,
 };
 
@@ -70,7 +70,7 @@ impl Replica {
             .with_rls_exemption_function("rows_exempt")
             .with_delivery_function("rows_delivering");
         if let Some(role) = acting {
-            options = options.with_deployment(deployment([role], [])).with_acting_role(role);
+            options = options.with_deployment(deployment([role], [])).acting_as(role);
         }
         let script = BothCatalogs::default()
             .sql(schema)

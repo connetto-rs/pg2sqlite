@@ -5,7 +5,10 @@ use diesel::prelude::*;
 use pg2sqlite::{errors::Error, prelude::Pg2SqliteOptions};
 use sql_traits::structs::Deployment;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 diesel::define_sql_function! {
     /// Whether the server is delivering rows past the generated guards.
@@ -87,13 +90,13 @@ fn script(condition: &str, granted: &str) -> String {
     )
 }
 
-/// The translation for `role`'s replica.
+/// The translation of a deployment acting as `role` alone.
 fn options(role: &str) -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("server_delivery")
-        .with_deployment(Deployment::new("web", ["app", "bot"], []).expect("a valid deployment"))
-        .with_acting_role(role)
+        .with_deployment(Deployment::new("web", [role], []).expect("a valid deployment"))
+        .acting_as(role)
 }
 
 /// `role`'s replica of `script`, holding resources 1 to 3 under resource 1,

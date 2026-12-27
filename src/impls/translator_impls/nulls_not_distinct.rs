@@ -29,7 +29,7 @@ use crate::{
             resolve_declared_table_in, target_object_name,
         },
         translator_impls::{
-            expr::sqlite_collation, insert::postgres_constraint_name, unbound_rows::UnboundPart,
+            expr::sqlite_collation, insert::postgres_constraint_name, unbound_rows::Marker,
         },
     },
     traits::translator::TranslatorWithContext,
@@ -137,7 +137,7 @@ pub(crate) fn table_companions<DB: sql_traits::traits::DatabaseLike>(
             .collect::<Result<Vec<_>, _>>()?;
         let end = options.withheld().and_then(|withheld| {
             let written = unique.columns.iter().map(|column| &column.column.expr);
-            UnboundPart::of_key(written, None, true, withheld, options)
+            Marker::of_key(written, None, true, withheld, options)
         });
         companions.extend(companion_index(
             name,
@@ -160,7 +160,7 @@ pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     name: &str,
     emitted_table: &ObjectName,
     keys: &[IndexColumn],
-    end: Option<&UnboundPart>,
+    end: Option<&Marker>,
     table: Option<&DB::Table>,
     schema: &DB,
     predicate: Option<Expr>,
@@ -210,7 +210,7 @@ pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     if !nullable {
         return Ok(None);
     }
-    columns.extend(end.map(|end| index_column(end.expression())));
+    columns.extend(end.map(|end| index_column(Expr::Identifier(end.ident()))));
 
     Ok(Some(Statement::CreateIndex(CreateIndex {
         name: Some(single_name(&companion_name(name))),

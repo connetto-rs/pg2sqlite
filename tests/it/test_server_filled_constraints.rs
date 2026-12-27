@@ -15,7 +15,10 @@ use diesel::{
 use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error};
 use sqlstate::pg;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::{
+    helpers,
+    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+};
 
 diesel::table! {
     children (id) {
@@ -99,7 +102,7 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 fn insert(connection: &mut SqliteConnection, note: Option<&str>) -> QueryResult<usize> {

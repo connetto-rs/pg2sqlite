@@ -625,17 +625,21 @@ impl BodyScope {
         self.conditions.pop();
     }
 
-    /// The conjunction of every guard in force.
+    /// The conjunction of every guard in force, a guard that is `TRUE` left
+    /// out.
     pub(crate) fn current_condition(&self) -> Option<Expr> {
-        self.conditions.iter().map(|condition| Expr::Nested(Box::new(condition.clone()))).reduce(
-            |left, right| {
+        let holds = |condition: &&Expr| matches!(condition, Expr::Value(value) if value.value == Value::Boolean(true));
+        self.conditions
+            .iter()
+            .filter(|condition| !holds(condition))
+            .map(|condition| Expr::Nested(Box::new(condition.clone())))
+            .reduce(|left, right| {
                 Expr::BinaryOp {
                     left: Box::new(left),
                     op: BinaryOperator::And,
                     right: Box::new(right),
                 }
-            },
-        )
+            })
     }
 
     /// Starts recording what the statements under an `IF` write.

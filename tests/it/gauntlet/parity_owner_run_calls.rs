@@ -11,6 +11,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping, SqlState, pos
 use sqlstate::pg;
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{caller, deployment},
     postgres as postgres_harness,
@@ -178,7 +179,7 @@ fn source() -> postgres_harness::ServerDatabase {
 fn replica() -> SqliteConnection {
     let options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["app"], [caller("app.user_id", "text")]))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_session_variable(SessionVariableMapping::new("app.user_id", "owner_run_user"))
         .with_rls_audit_table_name("rls_audit")
         .with_rls_exemption_function("owner_run_exempt");

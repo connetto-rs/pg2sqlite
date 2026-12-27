@@ -15,7 +15,7 @@ use diesel::{
 };
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationWarning};
 
-use crate::helpers;
+use crate::{helpers, helpers::acting::ActingAs};
 
 diesel::table! {
     nodes (id) {
@@ -73,7 +73,7 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(helpers::deployment::deployment(["app"], []))
         .with_rls_audit_table_name("rls_audit")
-        .with_acting_role("app")
+        .acting_as("app")
         .with_delivery_function("derived_write_exempt")
 }
 

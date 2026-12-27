@@ -12,6 +12,7 @@ use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
 use super::timestamptz_harness::{Events, refusal, zoned};
+use crate::helpers::acting::ActingAs;
 
 /// The instant `at` holds.
 const AT: &str = "2026-10-25 11:00:00+00";
@@ -132,7 +133,7 @@ fn the_role_settings_choose_the_zone() {
     );
     let acting = Pg2SqliteOptions::default()
         .with_deployment(deployment().with_acting_role_settings())
-        .with_acting_role("app");
+        .acting_as("app");
     EVENTS.assert_parity_with(
         roles,
         "+02",

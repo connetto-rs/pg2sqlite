@@ -3,6 +3,7 @@
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::deployment,
     run_translated::{run_translated_default, run_translated_with},
@@ -117,7 +118,7 @@ fn returning_alias_subqueries_read_strict_rls_insert_rows() {
             .with_rls_audit_table_name("rls_violations")
             .with_rls_table_suffix(suffix)
             .with_deployment(deployment(["returning_alias_writer"], []))
-            .with_acting_role("returning_alias_writer");
+            .acting_as("returning_alias_writer");
         for (prefix, statement, expected) in [
             ("", "INSERT INTO base AS x VALUES (1, 'a'), (2, 'c')", ["a", "c"]),
             (

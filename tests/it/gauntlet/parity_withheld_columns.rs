@@ -13,7 +13,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, TranslationWarning, postgre
 use sqlstate::pg;
 
 use crate::helpers::{
-    catalogs::BothCatalogs, deployment::deployment, establish_connection,
+    acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
     postgres as postgres_harness,
 };
 
@@ -91,13 +91,6 @@ mod schema {
         }
     }
     diesel::table! {
-        priced (id) {
-            id -> Integer,
-            price -> Nullable<Integer>,
-            note -> Nullable<Text>,
-        }
-    }
-    diesel::table! {
         /// The table behind the `priced` view on the SQLite side.
         priced_rls (id) {
             id -> Integer,
@@ -108,8 +101,7 @@ mod schema {
 }
 
 use schema::{
-    asked, coded, coded_rls, codes, codes_rls, docs, docs_rls, notes, notes_rls, priced,
-    priced_rls, uses,
+    asked, coded, coded_rls, codes, codes_rls, docs, docs_rls, notes, notes_rls, priced_rls, uses,
 };
 
 const TABLES: &str = "
@@ -253,7 +245,7 @@ fn postgres() -> postgres_harness::ServerDatabase {
 fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<TranslationWarning>) {
     let options = Pg2SqliteOptions::default()
         .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice")
+        .acting_as("alice")
         .with_rls_exemption_function("write_exempt")
         .with_delivery_function("write_exempt");
     let report = BothCatalogs::default()
@@ -276,6 +268,24 @@ fn translated(tables: &str) -> (SqliteConnection, Arc<AtomicBool>, Vec<Translati
             .unwrap_or_else(|error| panic!("{error}\n{statement}"));
     }
     (connection, exempt, report.warnings)
+}
+
+/// Asserts that no replica serves alice from `tables`, which keys rows by a
+/// column computed from the `price` she may not read.
+fn assert_unread_input_refused(tables: &str) {
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(deployment(["alice"], []))
+        .acting_as("alice")
+        .with_rls_exemption_function("write_exempt")
+        .with_delivery_function("write_exempt");
+    let refused = BothCatalogs::default()
+        .sql(&format!("CREATE ROLE alice;{tables}"))
+        .expect("parse")
+        .translate(&options)
+        .expect_err(tables)
+        .to_string();
+    assert!(refused.contains("generated column net of priced from price"), "{tables} {refused}");
+    assert!(refused.contains("GRANT SELECT (price) ON priced TO alice"), "{tables} {refused}");
 }
 
 /// The replica for alice, holding the rows the server sends her, with every
@@ -474,7 +484,7 @@ fn a_replica_keeps_a_unique_index_over_readable_columns() {
 }
 
 #[test]
-fn a_replica_stores_rows_a_unique_key_over_a_generated_column_would_refuse() {
+fn a_unique_key_over_a_generated_column_with_an_unread_input_is_refused() {
     for (constraint, key, index) in [
         ("UNIQUE", "", ""),
         ("CONSTRAINT judged UNIQUE", "", ""),
@@ -486,37 +496,13 @@ fn a_replica_stores_rows_a_unique_key_over_a_generated_column_would_refuse() {
         ("", "", "CREATE UNIQUE INDEX judged ON priced (net) NULLS NOT DISTINCT;"),
         ("", "", "CREATE UNIQUE INDEX judged ON priced (net) WHERE id > 0;"),
     ] {
-        let tables = priced_tables("coalesce(price, 0) * 2", constraint, key, index, "id, note");
-        let mut postgres = postgres_harness::fresh_database();
-        postgres_harness::apply(postgres.connection(), &tables)
-            .unwrap_or_else(|error| panic!("PostgreSQL refused {tables}: {error}"));
-        diesel::insert_into(priced::table)
-            .values(&vec![
-                (priced::id.eq(1), priced::price.eq(1), priced::note.eq("n")),
-                (priced::id.eq(2), priced::price.eq(2), priced::note.eq("n")),
-            ])
-            .execute(postgres.connection())
-            .expect("store the rows");
-        // A role switch has no typed DSL form.
-        diesel::sql_query("SET ROLE alice").execute(postgres.connection()).expect("act as alice");
-
-        let (mut replica, exempt, _) = translated(&tables);
-        exempt.store(true, Ordering::Relaxed);
-        for id in [1, 2] {
-            diesel::insert_into(priced_rls::table)
-                .values((priced_rls::id.eq(id), priced_rls::note.eq("n")))
-                .execute(&mut replica)
-                .unwrap_or_else(|error| panic!("{tables} refused row {id}: {error}"));
-        }
-        exempt.store(false, Ordering::Relaxed);
-
-        let readable = priced::table.select((priced::id, priced::note)).order(priced::id);
-        let expected = vec![(1, Some("n".to_owned())), (2, Some("n".to_owned()))];
-        assert_eq!(
-            readable.load::<(i32, Option<String>)>(postgres.connection()).expect("read"),
-            expected
-        );
-        assert_eq!(readable.load::<(i32, Option<String>)>(&mut replica).expect("read"), expected);
+        assert_unread_input_refused(&priced_tables(
+            "coalesce(price, 0) * 2",
+            constraint,
+            key,
+            index,
+            "id, note",
+        ));
     }
 }
 
@@ -539,7 +525,7 @@ fn a_replica_keeps_a_unique_key_over_a_generated_column_it_computes() {
 }
 
 #[test]
-fn an_owners_upsert_names_a_unique_key_over_a_generated_column() {
+fn an_owners_upsert_on_a_generated_key_with_an_unread_input_is_refused() {
     for (constraint, index, target) in [
         ("UNIQUE", "", "(net)"),
         ("UNIQUE", "", "ON CONSTRAINT priced_net_key"),
@@ -548,7 +534,7 @@ fn an_owners_upsert_names_a_unique_key_over_a_generated_column() {
     ] {
         for action in ["DO NOTHING", "DO UPDATE SET note = 'z'"] {
             let tables = priced_tables("coalesce(price, 0) * 2", constraint, "", index, "id, note");
-            let (mut replica, ..) = translated(&format!(
+            assert_unread_input_refused(&format!(
                 "{tables}
                  CREATE TABLE asked (id INTEGER PRIMARY KEY);
                  GRANT SELECT, INSERT ON asked TO alice;
@@ -560,16 +546,6 @@ fn an_owners_upsert_names_a_unique_key_over_a_generated_column() {
                  END $$;
                  CREATE TRIGGER keep AFTER INSERT ON asked FOR EACH ROW EXECUTE FUNCTION keep();"
             ));
-            diesel::insert_into(asked::table)
-                .values(asked::id.eq(1))
-                .execute(&mut replica)
-                .unwrap_or_else(|error| panic!("{target} {action}: {error}"));
-            let kept = priced_rls::table.select((priced_rls::id, priced_rls::note));
-            assert_eq!(
-                kept.load::<(i32, Option<String>)>(&mut replica).expect("read"),
-                [(1, Some("n".to_owned()))],
-                "{target} {action}"
-            );
         }
     }
 }

@@ -17,6 +17,7 @@ use sql_traits::structs::Deployment;
 use super::timestamptz_harness::{
     Events, TS, clock_offset, expected, instant, refusal, zoned, zones,
 };
+use crate::helpers::acting::ActingAs;
 
 /// The instant `at` holds, 2026-10-24 23:30:00.25 UTC.
 const AT: &str = "2026-10-24 23:30:00.25+00";
@@ -329,9 +330,7 @@ fn the_reads_name_the_zone_they_cannot_resolve() {
         let deployment = Deployment::new("postgres", ["app"], []).expect("a valid deployment");
         let error = refusal(
             expression,
-            &Pg2SqliteOptions::default()
-                .with_deployment(deployment.clone())
-                .with_acting_role("app"),
+            &Pg2SqliteOptions::default().with_deployment(deployment.clone()).acting_as("app"),
         );
         assert!(error.contains("with_default_time_zone"), "{expression}: {error}");
         let error = refusal(expression, &zoned("Europe/Rome"));

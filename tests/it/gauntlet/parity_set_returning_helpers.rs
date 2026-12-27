@@ -11,7 +11,7 @@ use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::{apply, fresh_database};
 use sql_traits::structs::Deployment;
 
-use crate::helpers::{catalogs::BothCatalogs, postgres as postgres_harness};
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, postgres as postgres_harness};
 /// The views pass `m.id`, which the bodies' own `models m` must not capture.
 const LINES: &str = "
 CREATE TABLE models (id INTEGER PRIMARY KEY, parent_id INTEGER, depth INTEGER NOT NULL, part TEXT);
@@ -131,7 +131,7 @@ fn a_parameter_read_in_a_with_query_answers_each_call_as_postgresql_does() {
                 .with_deployment(
                     Deployment::new("postgres", ["app"], []).expect("a valid deployment"),
                 )
-                .with_acting_role("app"),
+                .acting_as("app"),
         )
         .unwrap_or_else(|error| panic!("the schema should translate: {error}"));
     let mut replica = SqliteConnection::establish(":memory:").expect("open SQLite");

@@ -1,9 +1,8 @@
 //! The `TimeZone` a request runs in, on whose calendar PostgreSQL adds the
 //! months and days of an interval to a `timestamptz`.
 //!
-//! The deployment passed with `with_deployment` and the acting role named with
-//! `with_acting_role` settle the zone, through the role settings the schema
-//! declares and the deployment's server default. Under
+//! The deployment passed with `with_deployment` settles the zone, through the
+//! role settings the schema declares and its server default. Under
 //! `with_runtime_role_function` it is the zone every acting role shares. The
 //! replica computes that calendar with SQLite's date modifiers when the zone
 //! keeps one offset, and the translation refuses it when the offset changes.
@@ -103,9 +102,9 @@ impl From<RequestTimeZone<'_>> for RequestZone {
 }
 
 /// The request's zone, from the deployment in `options` against the roles and
-/// role settings `schema` declares. It is the acting role's when `options`
-/// names one, the zone every acting role shares when a function answers the
-/// role, and the zone the connection has before any `SET ROLE` otherwise.
+/// role settings `schema` declares. It is the role's in force when `options`
+/// settle for one, the zone every acting role shares when a function answers
+/// the role, and the zone the connection has before any `SET ROLE` otherwise.
 pub(crate) fn resolve<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &Pg2SqliteOptions,
@@ -167,8 +166,7 @@ pub(crate) fn check_shared<DB: sql_traits::traits::DatabaseLike>(
         Err(ZoneUnavailable::RolesDiffer(difference)) => {
             Err(Error::forward_refusal(format!(
                 "One translation serving every acting role needs them to share a time zone, and \
-                 {difference}. Give them one zone, or translate for each role with \
-                 translate_with_manifest_as(...)."
+                 {difference}. Give them one zone."
             )))
         }
         _ => Ok(()),

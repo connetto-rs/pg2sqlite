@@ -8,7 +8,7 @@ use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection}
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 diesel::table! {
     /// What `audit_entry()` records of each entry.
@@ -73,7 +73,7 @@ const MADE_DEFINER: &str = "CREATE OR REPLACE FUNCTION audit_entry() RETURNS tri
 fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("app", ["app"], []).expect("a valid deployment"))
-        .with_acting_role("app")
+        .acting_as("app")
         .with_rls_audit_table_name("rls_audit")
 }
 

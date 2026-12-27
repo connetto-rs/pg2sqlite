@@ -6,7 +6,10 @@ use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
 use crate::{
-    helpers::raw_query::{execute, query_value},
+    helpers::{
+        acting::ActingAs,
+        raw_query::{execute, query_value},
+    },
     test_runtime_role::{
         act_as, batch, count, deliver, hosting, options, refusal, replica, replica_with,
     },
@@ -400,7 +403,7 @@ fn one_acting_role_calls_a_policy_helper_in_a_schema_it_may_not_use() {
                 Deployment::new("gateway", ["alice", "bob"], []).expect("a valid deployment"),
             )
             .with_rls_audit_table_name("rls_audit")
-            .with_acting_role("bob"),
+            .acting_as("bob"),
     )
     .expect("PostgreSQL answers bob");
 }
@@ -447,11 +450,11 @@ fn a_definer_helper_excludes_a_set_read_as_its_own_owner() {
             ),
             &Pg2SqliteOptions::default()
                 .with_deployment(
-                    Deployment::new("gateway", ["alice", "bob"], []).expect("a valid deployment"),
+                    Deployment::new("gateway", ["bob"], []).expect("a valid deployment"),
                 )
                 .with_rls_audit_table_name("rls_audit")
                 .with_rls_exemption_function("write_is_exempt")
-                .with_acting_role("bob"),
+                .acting_as("bob"),
         );
         deliver(&mut connection, "INSERT INTO blocks (id, organization) VALUES (1, 20)");
         deliver(

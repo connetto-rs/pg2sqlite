@@ -9,7 +9,7 @@ use std::{
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 /// Each child declares two keys into a parent hiding rows from `app`.
 fn schema(children: usize, children_per_parent: usize) -> String {
@@ -46,7 +46,7 @@ fn options() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("authenticator", ["app"], []).unwrap())
         .with_rls_audit_table_name("rls_audit")
-        .with_acting_role("app")
+        .acting_as("app")
 }
 
 #[test]

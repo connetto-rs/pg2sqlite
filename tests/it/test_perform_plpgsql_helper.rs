@@ -6,6 +6,7 @@ use pg2sqlite::prelude::{Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{UTC_REQUEST_ROLE, deployment},
 };
@@ -63,9 +64,7 @@ fn a_helper_the_trigger_owner_may_not_reach_raises_at_the_call() {
         .sql(&source)
         .expect("parse")
         .translate_to_sql(
-            &Pg2SqliteOptions::default()
-                .with_deployment(deployment([], []))
-                .with_acting_role("app"),
+            &Pg2SqliteOptions::default().with_deployment(deployment([], [])).acting_as("app"),
         )
         .expect("translate")
         .into_vec();

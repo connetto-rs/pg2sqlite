@@ -6,6 +6,7 @@ use pg2sqlite::prelude::{Error, Pg2SqliteOptions, postgres_error};
 use sqlstate::pg;
 
 use crate::helpers::{
+    acting::ActingAs,
     catalogs::BothCatalogs,
     deployment::{UTC_REQUEST_ROLE, deployment},
 };
@@ -28,8 +29,7 @@ fn source(helpers: &str, body: &str) -> String {
 
 /// The translation for `app`.
 fn translated(helpers: &str, body: &str) -> Result<Vec<String>, Error> {
-    let options =
-        Pg2SqliteOptions::default().with_deployment(deployment([], [])).with_acting_role("app");
+    let options = Pg2SqliteOptions::default().with_deployment(deployment([], [])).acting_as("app");
     Ok(BothCatalogs::default().sql(&source(helpers, body))?.translate_to_sql(&options)?.into_vec())
 }
 

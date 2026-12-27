@@ -23,7 +23,9 @@ use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, Set
 use sqlparser::ast::DataType;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{catalogs::BothCatalogs, jsonb_functions, postgres as postgres_harness};
+use crate::helpers::{
+    acting::ActingAs, catalogs::BothCatalogs, jsonb_functions, postgres as postgres_harness,
+};
 
 const SCHEMA: &str = "
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, team INTEGER NOT NULL);
@@ -380,7 +382,7 @@ fn options(acting: &str) -> Pg2SqliteOptions {
         .with_regex_functions(RegexFunctions::new("pg_regex_match"))
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment())
-        .with_acting_role(acting)
+        .acting_as(acting)
         .with_session_variable(SessionVariableMapping::new("app.teams", "app_teams"))
         .with_session_variable(SessionVariableMapping::new("app.owners", "app_owners"))
         .with_session_variable(SessionVariableMapping::new("app.team_ids", "app_team_ids"))

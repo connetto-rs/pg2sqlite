@@ -8,7 +8,7 @@ use diesel::{connection::SimpleConnection, prelude::*, sql_types};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use sql_traits::structs::Deployment;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 const NOTES: &str = "
 CREATE ROLE app;
@@ -25,7 +25,7 @@ fn deployment() -> Deployment {
 }
 
 fn options() -> Pg2SqliteOptions {
-    Pg2SqliteOptions::default().with_deployment(deployment()).with_acting_role("app")
+    Pg2SqliteOptions::default().with_deployment(deployment()).acting_as("app")
 }
 
 fn translated(source: &str, options: &Pg2SqliteOptions) -> pg2sqlite::script::Script<String> {

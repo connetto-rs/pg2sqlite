@@ -23,7 +23,7 @@
 use diesel::prelude::*;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::{self, catalogs::BothCatalogs, deployment::deployment};
+use crate::helpers::{self, acting::ActingAs, catalogs::BothCatalogs, deployment::deployment};
 
 /// The translation runs as `alice`, whose name `current_user` answers, so
 /// Alice can SELECT both rows, but UPDATE and DELETE only her own.
@@ -111,7 +111,7 @@ fn strict_opts() -> Pg2SqliteOptions {
         .with_rls_audit_table_name("rls_arch_audit")
         .with_strict_rls_validation()
         .with_deployment(deployment(["alice"], []))
-        .with_acting_role("alice")
+        .acting_as("alice")
 }
 
 fn run_dml(conn: &mut SqliteConnection, pg_schema: &str, pg_dml: &str) -> QueryResult<usize> {
