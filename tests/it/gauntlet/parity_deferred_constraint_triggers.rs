@@ -133,6 +133,31 @@ INSERT INTO resource_parents VALUES ('f1', 'root');
 ";
 
 #[test]
+fn checks_of_two_triggers_run_in_the_order_they_were_queued() {
+    let mut postgres = postgres();
+    let Replica { mut connection, before_commit } = replica();
+    transaction(postgres.connection(), &[], SEED).expect("seed PostgreSQL");
+    transaction(&mut connection, &before_commit, SEED).expect("seed the replica");
+    for (writes, refused) in [
+        (
+            "DELETE FROM resource_parents WHERE id = 'f1';
+             INSERT INTO resources VALUES ('p1', 'project');",
+            "resource f1 requires a parent edge",
+        ),
+        (
+            "INSERT INTO resources VALUES ('p1', 'project');
+             DELETE FROM resource_parents WHERE id = 'f1';",
+            "resource p1 requires a parent edge",
+        ),
+    ] {
+        let on_postgres = transaction(postgres.connection(), &[], writes).expect_err(writes);
+        assert!(on_postgres.to_string().contains(refused), "PostgreSQL: {on_postgres}");
+        let on_replica = transaction(&mut connection, &before_commit, writes).expect_err(writes);
+        assert!(on_replica.to_string().contains(refused), "replica: {on_replica}");
+    }
+}
+
+#[test]
 fn deferred_constraints_check_the_final_transaction_state() {
     let cases: &[(&str, &[&str], &[Outcome])] = &[
         (

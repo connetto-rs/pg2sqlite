@@ -400,7 +400,8 @@ type Written = Option<BTreeSet<String>>;
 #[derive(Default)]
 pub(crate) struct BodyWrites {
     /// The table of each trigger of the batch running an invoker function,
-    /// with what that function writes.
+    /// with what that function writes, and each updatable view with the
+    /// relation a write to it reaches.
     pub(crate) fired: Vec<(String, Written)>,
     /// What each definer function writes, in the schema's order of them.
     pub(crate) definers: Vec<Written>,

@@ -63,7 +63,7 @@ use crate::{
             normalize_declared_relation_name_for_sqlite,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
             resolve_declared_table, resolve_declared_table_in, resolve_translation_table,
-            sqlite_unqualified_object_name, unqualify_own_columns,
+            sqlite_unqualified_object_name, stored_table_name, unqualify_own_columns,
         },
         placeholder::rewrite_placeholders_for_sqlite,
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
@@ -80,8 +80,9 @@ use crate::{
             nulls_not_distinct::{companion_drop, table_companions},
             off_replica::{self, OffReplica, Write},
             overlay,
+            reentry::{self, MaintainedEvent},
             rls::{
-                generate_rls_statements_with_context, generate_view_statements,
+                generate_rls_statements_with_context, generate_view_statements, maintains,
                 rename_table_for_rls, validate_table_policies, write_guard_condition_expr,
             },
             unfired::never_firing,
@@ -778,7 +779,8 @@ fn overlay_if_derived<DB: sql_traits::traits::DatabaseLike>(
 /// Appends `BEFORE` triggers refusing the writes `grants` does not allow on
 /// `table`, a plain table, every write as read-only when it allows none. A
 /// definer body passes them, its writes held to its owner's privileges, and so
-/// do a foreign key action and a `TRUNCATE`.
+/// do a foreign key action, a `TRUNCATE` and the `UPDATE` standing for what a
+/// `BEFORE` trigger assigns to `NEW`, which PostgreSQL asks no privilege for.
 fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
     statements: &mut Vec<Statement>,
     table: &DB::Table,
@@ -802,6 +804,16 @@ fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
     };
     let definers = super::definer::definer_owners(schema, options)?;
     let owners = super::definer::and_system_frames(definers, table, schema, options)?;
+    let maintained = [MaintainedEvent::Insert, MaintainedEvent::Update]
+        .into_iter()
+        .any(|event| maintains(table, schema, options, event));
+    let written_by_caller = maintained
+        .then(|| {
+            let stored = stored_table_name(table);
+            let identity = reentry::row_identity(&stored, schema)?;
+            Ok::<_, Error>(reentry::unmarked(&reentry::marker_table(&stored), "OLD", identity))
+        })
+        .transpose()?;
     let never_updating = grants.update_refused();
     // The columns the roles updating some column may not, a role updating none
     // being refused whatever it assigns.
@@ -826,8 +838,9 @@ fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
         if roles.is_none() {
             continue;
         }
+        let caller = written_by_caller.clone().filter(|_| verb == "update");
         let condition = super::definer::unless_running(
-            write_guard_condition_expr(for_roles(&roles, None, options), options),
+            write_guard_condition_expr(for_roles(&roles, caller, options), options),
             &owners,
         );
         let trigger_name = super::rls::numbered(format!("{table_ident}{marker}_{verb}"), index);
@@ -1056,6 +1069,17 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
             );
             let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
             let options = scoped.as_ref().unwrap_or(options);
+            super::writer_check::refuse_added_checks(
+                column_def,
+                &check_triggers::CheckedTable {
+                    name: &alter_table.name,
+                    columns: vec![&column_def.name],
+                    declared: resolve_translation_table(schema, &alter_table.name)?,
+                    schema,
+                    written,
+                    options,
+                },
+            )?;
             let withheld = super::withheld::Withheld::of_named(&alter_table.name, schema, options)?;
             // No key columns, since SQLite cannot add a primary key with ALTER
             // TABLE.

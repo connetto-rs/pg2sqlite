@@ -64,7 +64,7 @@ use crate::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         replay::{is_replayable, reject_duplicated_operand},
-        role_arms::{self, Arm, Arms},
+        role_arms::{self, Arm, Arms, raising_denials},
         role_merge::merged,
         role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
@@ -111,11 +111,54 @@ impl TriggerColumn {
     ///
     /// A column the caller omitted arrives NULL, so a declared default answers
     /// for both.
-    pub(super) fn forwarded_value(&self) -> Expr {
+    ///
+    /// # Errors
+    ///
+    /// Propagates a default that cannot be translated. One that an acting role
+    /// is denied raises where that role draws it.
+    pub(super) fn forwarded_value<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Expr, Error> {
         let new_value = prefixed_column_expr("NEW", &self.name);
+        let Some(default) = &self.default else {
+            return new_value.translate_with_warnings(schema, options, emit);
+        };
+        match coalesce(new_value.clone(), default.clone())
+            .translate_with_warnings(schema, options, emit)
+        {
+            Err(error) if error.denial().is_some() => {
+                let new_value = new_value.translate_with_warnings(schema, options, emit)?;
+                let default = raising_denials(
+                    |options: &crate::options::TranslationContext<'_, DB>,
+                     emit: crate::warnings::WarningSink<'_>| {
+                        default.translate_with_warnings(schema, options, emit)
+                    },
+                    options,
+                    emit,
+                )?;
+                Ok(coalesce(new_value, default))
+            }
+            value => value,
+        }
+    }
+
+    /// The value a row leaving the column out holds in it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a default that cannot be translated.
+    pub(super) fn omitted_value<DB: sql_traits::traits::DatabaseLike>(
+        &self,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<Expr, Error> {
         match &self.default {
-            Some(default) => coalesce(new_value, default.clone()),
-            None => new_value,
+            Some(default) => default.translate_with_warnings(schema, options, emit),
+            None => Ok(Expr::Value(Value::Null.with_empty_span())),
         }
     }
 
@@ -2705,7 +2748,7 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
 const INSERT_CHECK: &str = "insert_check";
 const UPDATE_STORED_CHECK: &str = "update_stored_check";
 
-fn generated_object_name(name: &str) -> ObjectName {
+pub(super) fn generated_object_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
 
@@ -3253,6 +3296,35 @@ fn sequence_draw_gates<'a>(
     })
 }
 
+/// The value a trigger computed before its row is stored
+/// ([`insert_stamp`](super::insert_stamp)) assigns `column`, one of `columns`,
+/// those of `table`. `None` where none assigns it.
+///
+/// # Errors
+///
+/// Propagates a default that cannot be translated.
+fn stamped_value<DB: sql_traits::traits::DatabaseLike>(
+    column: &TriggerColumn,
+    (table, columns): (&DB::Table, &[TriggerColumn]),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Option<Expr>, Error> {
+    let mut held = |read: &str| {
+        match columns.iter().find(|held| held.name.eq_ignore_ascii_case(read)) {
+            Some(held) if held.is_forwarded() => held.forwarded_value(schema, options, &mut *emit),
+            Some(held) => held.omitted_value(schema, options, &mut *emit),
+            None => Ok(Expr::Value(Value::Null.with_empty_span())),
+        }
+    };
+    for stamp in options.insert_stamps_on(table) {
+        if let Some(value) = stamp.stored_value(&column.name, &mut held, options)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
 /// The insert an `INSTEAD OF INSERT` trigger hands `backing`, leaving the
 /// generated columns to it.
 ///
@@ -3260,7 +3332,7 @@ fn sequence_draw_gates<'a>(
 ///
 /// Propagates a default that cannot be translated.
 fn forwarding_insert<DB: sql_traits::traits::DatabaseLike>(
-    backing: &str,
+    (table, backing): (&DB::Table, &str),
     columns: &[TriggerColumn],
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -3270,7 +3342,12 @@ fn forwarding_insert<DB: sql_traits::traits::DatabaseLike>(
         columns.iter().filter(|column| column.is_forwarded()).collect();
     let values = written
         .iter()
-        .map(|column| column.forwarded_value().translate_with_warnings(schema, options, emit))
+        .map(|column| {
+            match stamped_value(column, (table, columns), schema, options, &mut *emit)? {
+                Some(value) => Ok(value),
+                None => column.forwarded_value(schema, options, &mut *emit),
+            }
+        })
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(ast_builder::insert(
         generated_object_name(backing),
@@ -3360,7 +3437,8 @@ fn generate_insert_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
         .chain(guard)
         .collect::<Vec<_>>();
     body.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Insert));
-    let forwarded = forwarding_insert(&ctx.inner_table_name, &columns, schema, options, emit)?;
+    let forwarded =
+        forwarding_insert((table, &ctx.inner_table_name), &columns, schema, options, emit)?;
     let trigger_name = format!("{table_name}_insert_trigger");
     if !marks_forwarding(table, schema, options)? {
         body.push(forwarded);
@@ -3736,7 +3814,7 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
 /// trigger so this function can reach the maintenance assignments through
 /// the batch's schema, which has functions and tables but not triggers. A
 /// synthetic `CreateTrigger` supplies the written trigger facts.
-fn maintains<DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn maintains<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -4240,7 +4318,13 @@ fn forwarding_view_triggers<DB: sql_traits::traits::DatabaseLike>(
     let columns = trigger_columns(table, schema, options)?;
     let mut insert: Vec<Statement> = refusal.into_iter().cloned().collect();
     insert.extend(refuse_computed_write_statements(&columns, table_name, GuardKind::Insert));
-    insert.push(forwarding_insert(&ctx.inner_table_name, &columns, schema, options, emit)?);
+    insert.push(forwarding_insert(
+        (table, &ctx.inner_table_name),
+        &columns,
+        schema,
+        options,
+        emit,
+    )?);
 
     let mut update: Vec<Statement> = refusal.into_iter().cloned().collect();
     let mut delete: Vec<Statement> = refusal.into_iter().cloned().collect();

@@ -202,7 +202,7 @@ impl<'d, 'o, DB: sql_traits::traits::DatabaseLike> Decider<'d, 'o, DB> {
     }
 
     /// The boolean `expr` answers on every request, when it is one.
-    fn truth(&self, expr: &Expr) -> Option<bool> {
+    pub(crate) fn truth(&self, expr: &Expr) -> Option<bool> {
         let evaluation =
             evaluate(expr, &PostgreSqlDialect {}, &mut self.context(), &Guarantees::new());
         constant_boolean(&evaluation.ok()?)
