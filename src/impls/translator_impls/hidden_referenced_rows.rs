@@ -953,8 +953,8 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Key<'s, DB> {
     }
 }
 
-/// Where each foreign key a schema holds sits among the keys of its tables in
-/// schema order, worked out once for the schema.
+/// Where each foreign key a schema holds sits among them in the order they were
+/// created, worked out once for the schema.
 pub(crate) struct KeyIndex {
     /// Each key, by the position of its table among the schema's tables and
     /// its position among the table's keys.
@@ -979,7 +979,8 @@ impl KeyIndex {
     ///
     /// # Errors
     ///
-    /// Fails as [`Key::of`] does.
+    /// Fails as [`Key::of`] does, or when the creation order of a key does not
+    /// resolve.
     fn of<DB: sql_traits::traits::DatabaseLike>(
         schema: &DB,
         options: &TranslationContext<'_, DB>,
@@ -995,22 +996,27 @@ impl KeyIndex {
             triggers: BTreeMap::new(),
             referencing: OnceCell::new(),
         };
+        let mut created = Vec::new();
         for (table_position, table) in schema.tables().enumerate() {
             for (key_position, key) in Key::of(table, schema, options)?.into_iter().enumerate() {
-                let position = index.keys.len();
-                let names = key.names();
-                for event in [Event::Delete, Event::Update] {
-                    index
-                        .triggers
-                        .entry(names.trigger(event).to_ascii_lowercase())
-                        .or_insert((position, event == Event::Update));
-                }
-                index
-                    .named
-                    .entry((table.stored_table_name().into_owned(), key.name().to_owned()))
-                    .or_insert(position);
-                index.keys.push((table_position, key_position, key.kept));
+                let order = key.constraint.creation_order(schema)?;
+                created.push((order, table_position, key_position, key));
             }
+        }
+        created.sort_by_key(|(order, ..)| *order);
+        for (position, (_, table_position, key_position, key)) in created.into_iter().enumerate() {
+            let names = key.names();
+            for event in [Event::Delete, Event::Update] {
+                index
+                    .triggers
+                    .entry(names.trigger(event).to_ascii_lowercase())
+                    .or_insert((position, event == Event::Update));
+            }
+            index
+                .named
+                .entry((key.table.stored_table_name().into_owned(), key.name().to_owned()))
+                .or_insert(position);
+            index.keys.push((table_position, key_position, key.kept));
         }
         let index = Rc::new(index);
         let mut cache = cache.borrow_mut();
