@@ -115,6 +115,7 @@ use crate::{
             overlay,
             rls::{delivery_condition_expr, hiding_policies, roles_missing_rows},
             withheld::Withheld,
+            writer_check::owner_differs,
         },
     },
     options::TranslationContext,
@@ -309,8 +310,9 @@ fn guards_writes<DB: sql_traits::traits::DatabaseLike>(
 /// Whether `actions`, which `child` declares, write rows past the
 /// guards of `child` as triggers, run under a key action frame. They do where
 /// the replica guards the writes reaching `child`, and where they fire an
-/// invoker trigger on `child` that has to run as an owner other than the
-/// acting role, which SQLite's own action cannot tell from the role's write.
+/// invoker trigger on `child` that has to run, or update rows a check has to
+/// judge, as an owner other than the acting role, which SQLite's own action
+/// cannot tell from the role's write.
 fn acts_past_guards<DB: sql_traits::traits::DatabaseLike>(
     child: &DB::Table,
     target: &ObjectName,
@@ -321,7 +323,8 @@ fn acts_past_guards<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<bool, Error> {
     if !writes_referencing_rows(actions)
         || !(guards_writes(child, schema, options)?
-            || fires_owned_triggers(child, actions, columns, schema, options)?)
+            || fires_owned_triggers(child, actions, columns, schema, options)?
+            || updates_checked_rows(child, actions, schema, options)?)
     {
         return Ok(false);
     }
@@ -406,6 +409,25 @@ fn fires_owned_triggers<DB: sql_traits::traits::DatabaseLike>(
     Ok(definer::invoker_triggers(child, schema, options)?
         .into_iter()
         .any(|trigger| definer::fires_on(&trigger.events, &events)))
+}
+
+/// Whether an action in `actions` updates rows of `child` that its owner, other
+/// than the acting role, checks differently.
+fn updates_checked_rows<DB: sql_traits::traits::DatabaseLike>(
+    child: &DB::Table,
+    [on_delete, on_update]: [ReferentialAction; 2],
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    let updates = writes_rows(on_update)
+        || (on_delete != ReferentialAction::Cascade && writes_rows(on_delete));
+    if !updates {
+        return Ok(false);
+    }
+    match definer::action_owner(child, schema, options)? {
+        Some(owner) => owner_differs(child, owner, schema, options),
+        None => Ok(false),
+    }
 }
 
 /// Whether a foreign key action writes `table` past its guards.

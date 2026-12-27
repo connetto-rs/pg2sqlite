@@ -2273,6 +2273,104 @@ fn a_key_action_is_checked_as_the_table_owner() {
     assert_eq!(count(&mut connection, "SELECT count(*) FROM c WHERE p IS NULL"), 1);
 }
 
+/// `p` and the table `c` referencing it with `key` under `check`, both owned
+/// by `own`.
+fn checked_action(key: &str, check: &str) -> String {
+    format!(
+        "CREATE ROLE own BYPASSRLS;
+         CREATE FUNCTION only_own() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'only' $$;
+         REVOKE ALL ON FUNCTION only_own() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION only_own() TO own;
+         CREATE TABLE p (id INT PRIMARY KEY);
+         CREATE TABLE c (id INT PRIMARY KEY, p INT DEFAULT 9 REFERENCES p {key}, CHECK ({check}));
+         ALTER TABLE p OWNER TO own;
+         ALTER TABLE c OWNER TO own;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON p, c TO alice, bob;"
+    )
+}
+
+#[test]
+fn a_key_action_firing_no_trigger_is_checked_as_the_table_owner() {
+    for (key, check, action, kept) in [
+        (
+            "ON DELETE SET NULL",
+            "coalesce(p, 0) = 1 OR current_user = 'own'",
+            "DELETE FROM p WHERE id = 1",
+            "",
+        ),
+        (
+            "ON DELETE SET DEFAULT",
+            "coalesce(p, 0) = 1 OR current_user = 'own'",
+            "DELETE FROM p WHERE id = 1",
+            "9",
+        ),
+        (
+            "ON UPDATE CASCADE",
+            "coalesce(p, 0) = 1 OR current_user = 'own'",
+            "UPDATE p SET id = 5 WHERE id = 1",
+            "5",
+        ),
+    ] {
+        let mut connection = replica(&checked_action(key, check));
+        act_as(Some("alice"));
+        for write in ["INSERT INTO p VALUES (1), (9)", "INSERT INTO c VALUES (1, 1)"] {
+            execute(&mut connection, write, [])
+                .unwrap_or_else(|error| panic!("{error}\n{write}\n{check}"));
+        }
+        let refused = refused_write(&mut connection, "UPDATE c SET p = 9");
+        assert!(refused.contains("violates check constraint"), "{key} {check}: {refused}");
+        execute(&mut connection, action, [])
+            .unwrap_or_else(|error| panic!("{error}\n{key} {check}"));
+        let held: String = query_value(&mut connection, "SELECT coalesce(p, '') || '' FROM c", [])
+            .expect("read c");
+        assert_eq!(held, kept, "{key} {check}");
+    }
+}
+
+#[test]
+fn a_key_action_calls_what_the_table_owner_may_call() {
+    let sql = format!(
+        "{} CREATE FUNCTION refer() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS
+              $$ BEGIN INSERT INTO c VALUES (NEW.id, NEW.id); RETURN NULL; END $$;
+            ALTER FUNCTION refer() OWNER TO own;
+            CREATE TRIGGER refer AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION refer();",
+        checked_action("ON DELETE SET NULL", "only_own() = 'only'")
+    );
+    let mut connection = replica(&sql);
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO p VALUES (1)", []).expect("own refers to it");
+    let refused = refused_write(&mut connection, "INSERT INTO c VALUES (2, 1)");
+    assert!(refused.contains("permission denied for function only_own"), "{refused}");
+    execute(&mut connection, "DELETE FROM p", []).expect("own may call it");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM c WHERE p IS NULL"), 1);
+}
+
+#[test]
+fn a_key_action_the_table_owner_may_not_make_is_refused() {
+    let sql = checked_action("ON DELETE SET NULL", "coalesce(p, 0) = 1 OR current_user <> 'own'");
+    let mut connection = replica(&sql);
+    act_as(Some("alice"));
+    for write in ["INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1, 1), (2, NULL)"] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    let refused = refused_write(&mut connection, "DELETE FROM p");
+    assert!(refused.contains("violates check constraint"), "{refused}");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM p"), 1);
+    execute(&mut connection, "UPDATE c SET p = NULL", []).expect("alice may");
+}
+
+#[test]
+fn a_key_action_every_role_checks_alike_stays_the_key_of_sqlite() {
+    for (key, check) in [
+        ("ON DELETE SET NULL", "id > 0"),
+        ("ON DELETE CASCADE", "p IS NOT NULL OR current_user = 'own'"),
+    ] {
+        let translated =
+            joined(&batch(&checked_action(key, check)).translate(&options()).expect("translate"));
+        assert!(translated.contains(key), "{translated}");
+    }
+}
+
 /// `log` with the column `who`, `only_own()` as [`drawing`] has it, and the
 /// function `s()` running `body` for each row `event` writes on `log`. `s()`
 /// runs as `own` where `definer` is true.

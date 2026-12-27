@@ -9,20 +9,72 @@
 
 use alloc::borrow::Cow;
 
-use sql_traits::traits::{CheckConstraintLike, TableLike};
-use sqlparser::ast::{ColumnDef, ColumnOption, CreateTable};
+use sql_traits::traits::{CheckConstraintLike, RoleLike, TableLike};
+use sqlparser::ast::{ColumnDef, ColumnOption, CreateTable, Expr};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
-    impls::translator_impls::{
-        check_triggers::{CheckedTable, TriggerConstraint, check_slots, without},
-        clock_check::judged_as_written,
-        withheld::binding_readers,
+    impls::{
+        session_variable::served_roles,
+        translator_impls::{
+            check_triggers::{CheckedTable, TriggerConstraint, check_slots, without},
+            clock_check::judged_as_written,
+            definer::ActionOwner,
+            withheld::binding_readers,
+        },
     },
+    options::TranslationContext,
+    traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
+
+/// Whether `owner`, as whom a foreign key action writes `table`, evaluates a
+/// check of `table` otherwise than an acting role does. A check that does not
+/// translate stays for the table translation.
+///
+/// # Errors
+///
+/// Propagates a failed schema lookup.
+pub(crate) fn owner_differs<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    owner: ActionOwner<'_, DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    let scope = crate::options::table_column_scope(Some(table), schema);
+    // The statement whose translation asks lends the check no name or role.
+    let outside = options.helper_body();
+    let scoped = scope.as_ref().map(|scope| outside.with_scope(scope));
+    let options = scoped.as_ref().unwrap_or(&*outside);
+    let evaluated = |expression: &Expr, role: ActionOwner<'_, DB>| {
+        let read = sqlparser_expr_eval::minimal_parentheses(expression.clone())
+            .translate_with_warnings(
+                schema,
+                &options.with_running_as(role).without_subqueries().with_catalog_expression(),
+                &mut |_| {},
+            );
+        match read {
+            Ok(read) => Some(Ok(read)),
+            Err(error) => error.denial().map(|denied| Err(denied.to_string())),
+        }
+    };
+    let roles = served_roles(schema, options)?;
+    for check in table.check_constraints(schema)? {
+        if !check.is_enforced() {
+            continue;
+        }
+        let expression = check.expression(schema);
+        let Some(as_owner) = evaluated(expression, owner) else { continue };
+        if roles.iter().copied().filter(|role| role.name() != owner.name()).any(|role| {
+            evaluated(expression, ActionOwner::Declared(role)).is_some_and(|read| read != as_owner)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Refuses a check of `column`, added to an existing table, that the roles
 /// writing the table evaluate differently.
