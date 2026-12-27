@@ -3833,7 +3833,7 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
 /// trigger so this function can reach the maintenance assignments through
 /// the batch's schema, which has functions and tables but not triggers. A
 /// synthetic `CreateTrigger` supplies the written trigger facts.
-fn maintains<DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn maintains<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,

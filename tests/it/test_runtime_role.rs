@@ -2384,3 +2384,43 @@ fn a_stamp_calls_what_the_role_it_runs_as_may() {
     assert!(refused.contains("permission denied for function only_own"), "{refused}");
     execute(&mut connection, "INSERT INTO log (id) VALUES (2)", []).expect("alice may call it");
 }
+
+/// PostgreSQL asks no `UPDATE` privilege for what a `BEFORE` trigger assigns
+/// to `NEW`. `alice` holds `granted` on `stamped`, and `bob` every privilege.
+#[test]
+fn a_stamp_needs_no_update_privilege() {
+    let secured = "ALTER TABLE stamped ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY everyone ON stamped USING (true) WITH CHECK (true);";
+    for (granted, security, updates_id) in [
+        ("SELECT, INSERT", "", false),
+        ("SELECT, INSERT", secured, false),
+        ("SELECT, INSERT, UPDATE (id)", "", true),
+        ("SELECT, INSERT, UPDATE (id)", secured, true),
+    ] {
+        let case = format!("{granted} {security}");
+        let mut connection = replica(&format!(
+            "CREATE TABLE stamped (id INT PRIMARY KEY, who TEXT);
+             GRANT {granted} ON stamped TO alice;
+             GRANT SELECT, INSERT, UPDATE ON stamped TO bob;
+             CREATE FUNCTION s() RETURNS trigger LANGUAGE plpgsql AS $$ {STAMP} $$;
+             CREATE TRIGGER stamp BEFORE INSERT OR UPDATE ON stamped
+               FOR EACH ROW EXECUTE FUNCTION s();
+             {security}"
+        ));
+        let who = "SELECT who FROM stamped";
+        act_as(Some("alice"));
+        execute(&mut connection, "INSERT INTO stamped (id) VALUES (5)", [])
+            .unwrap_or_else(|error| panic!("{error}\n{case}"));
+        assert_eq!(query_value::<String>(&mut connection, who, []).unwrap(), "alice", "{case}");
+        let refused = refused_write(&mut connection, "UPDATE stamped SET who = 'bob'");
+        assert!(refused.contains("permission denied for table stamped"), "{case}: {refused}");
+        act_as(Some("bob"));
+        execute(&mut connection, "UPDATE stamped SET who = 'x'", []).expect("bob updates");
+        assert_eq!(query_value::<String>(&mut connection, who, []).unwrap(), "bob", "{case}");
+        act_as(Some("alice"));
+        let moved = execute(&mut connection, "UPDATE stamped SET id = 6", []);
+        assert_eq!(moved.is_ok(), updates_id, "{case}: {moved:?}");
+        let expected = if updates_id { "alice" } else { "bob" };
+        assert_eq!(query_value::<String>(&mut connection, who, []).unwrap(), expected, "{case}");
+    }
+}
