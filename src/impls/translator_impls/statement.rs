@@ -675,7 +675,34 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     statements.extend(referenced_sides);
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
+    let table = last_ident_value_or_display(&create_table.name);
+    let is_written_through_view = statements.iter().any(|statement| {
+        matches!(statement, Statement::CreateTrigger(trigger)
+            if trigger.period == Some(TriggerPeriod::InsteadOf)
+                && last_ident_value_or_display(&trigger.table_name).eq_ignore_ascii_case(&table))
+    });
+    if is_written_through_view {
+        emit(uncounted_writes(table));
+    }
     Ok(statements)
+}
+
+/// The warning a table held as a view earns, whose writes SQLite does not
+/// count.
+fn uncounted_writes(table: String) -> crate::warnings::TranslationWarning {
+    crate::warnings::TranslationWarning::LossyDowngrade {
+        construct: "affected row count".to_owned(),
+        from: "the rows written".to_owned(),
+        to: "zero".to_owned(),
+        location: crate::warnings::DowngradeLocation::Object(
+            crate::warnings::DeclaredObject::Table { name: table },
+        ),
+        reason: "The replica holds the table as a view whose INSTEAD OF triggers do the write, \
+                 and SQLite leaves the rows such a trigger writes out of changes(). RETURNING on \
+                 the view answers every row the statement visits, those a policy keeps from \
+                 being written included. Read the rows back to learn what a write did."
+            .to_owned(),
+    }
 }
 
 /// Refuses a constraint of `create_table` judged on the stored row when the
