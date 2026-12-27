@@ -953,6 +953,15 @@ fn split_before_insert_maintenance_trigger<DB: sql_traits::traits::DatabaseLike>
     Some((insert_trigger, non_insert_trigger))
 }
 
+/// `trigger`, one assigning `NEW`, as it fires on `INSERT` alone.
+pub(super) fn insert_half<DB: sql_traits::traits::DatabaseLike>(
+    trigger: &CreateTrigger,
+    schema: &DB,
+) -> CreateTrigger {
+    split_before_insert_maintenance_trigger(trigger, schema)
+        .map_or_else(|| trigger.clone(), |(insert, _)| insert)
+}
+
 impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
     type SQLiteEntry = Vec<(Option<DropTrigger>, CreateTrigger)>;
 
@@ -1221,6 +1230,29 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             schema,
             &redirected_source_table_name,
         )?;
+        let mut maybe_drop_trigger = if or_replace {
+            Some(DropTrigger {
+                if_exists: true,
+                trigger_name: trigger_slots::owned_name(&name, &source_table_name, schema)?,
+                table_name: None,
+                option: None,
+            })
+        } else {
+            None
+        };
+        if maintenance_insert_event && let Some(stamp) = options.insert_stamp(self) {
+            let (condition, message) = stamp.refusal(options);
+            let guard = ast_builder::trigger_definition(
+                trigger_slots::owned_name(&name, &source_table_name, schema)?,
+                redirected_table_name,
+                TriggerPeriod::Before,
+                TriggerEvent::Insert,
+                true,
+                condition,
+                vec![ast_builder::raise_statement("ABORT", Some(&message), None)],
+            );
+            return Ok(vec![(maybe_drop_trigger, guard)]);
+        }
 
         let plain = !is_maintenance_trigger
             && matches!(period, Some(TriggerPeriod::Before | TriggerPeriod::After));
@@ -1275,16 +1307,6 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
             events.iter().map(|event| vec![event.clone()]).collect()
         } else {
             vec![events.clone()]
-        };
-        let mut maybe_drop_trigger = if or_replace {
-            Some(DropTrigger {
-                if_exists: true,
-                trigger_name: trigger_slots::owned_name(&name, &source_table_name, schema)?,
-                table_name: None,
-                option: None,
-            })
-        } else {
-            None
         };
         let source_table = resolve_translation_table(schema, &source_table_name)?;
         let mut parts = Vec::with_capacity(part_events.len());
