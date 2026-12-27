@@ -446,7 +446,7 @@
       <rect width="370" height="40" rx="5" fill="#1e293b"/>
       <use href="#icon-sqlite" x="340" y="9" width="22" height="22"/>
       <text font-family="SF Mono, monospace" font-size="10" fill="#e2e8f0" xml:space="preserve">
-        <tspan x="14" y="25">WHERE id IN (SELECT rowid FROM </tspan><tspan fill="#4ade80">t_fts</tspan><tspan> WHERE </tspan><tspan fill="#4ade80">MATCH</tspan><tspan>)</tspan>
+        <tspan x="14" y="25">WHERE id IN (SELECT rowid FROM </tspan><tspan fill="#4ade80">idx_fts</tspan><tspan> WHERE </tspan><tspan fill="#4ade80">MATCH</tspan><tspan>)</tspan>
       </text>
     </g>
   </g>

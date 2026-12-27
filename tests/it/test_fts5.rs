@@ -134,7 +134,7 @@ fn test_fts5_multi_column_search() -> Result<(), Box<dyn std::error::Error>> {
 
     let results = diesel::sql_query(
         "SELECT a.id FROM articles a \
-         WHERE a.id IN (SELECT rowid FROM articles_fts WHERE articles_fts MATCH 'uniquetitle')",
+         WHERE a.id IN (SELECT rowid FROM idx_articles_search_fts WHERE idx_articles_search_fts MATCH 'uniquetitle')",
     )
     .load::<ArticleResult>(&mut connection)?;
     assert_eq!(results.len(), 1);
@@ -143,7 +143,7 @@ fn test_fts5_multi_column_search() -> Result<(), Box<dyn std::error::Error>> {
     // Search should find term in summary
     let results = diesel::sql_query(
         "SELECT a.id FROM articles a \
-         WHERE a.id IN (SELECT rowid FROM articles_fts WHERE articles_fts MATCH 'uniquesummary')",
+         WHERE a.id IN (SELECT rowid FROM idx_articles_search_fts WHERE idx_articles_search_fts MATCH 'uniquesummary')",
     )
     .load::<ArticleResult>(&mut connection)?;
     assert_eq!(results.len(), 1);
@@ -152,7 +152,7 @@ fn test_fts5_multi_column_search() -> Result<(), Box<dyn std::error::Error>> {
     // Search should find term in content
     let results = diesel::sql_query(
         "SELECT a.id FROM articles a \
-         WHERE a.id IN (SELECT rowid FROM articles_fts WHERE articles_fts MATCH 'uniquecontent')",
+         WHERE a.id IN (SELECT rowid FROM idx_articles_search_fts WHERE idx_articles_search_fts MATCH 'uniquecontent')",
     )
     .load::<ArticleResult>(&mut connection)?;
     assert_eq!(results.len(), 1);
@@ -181,7 +181,7 @@ fn test_fts5_triggers_update_delete() -> Result<(), Box<dyn std::error::Error>> 
 
     let results = diesel::sql_query(
         "SELECT d.id FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'initial')",
+         WHERE d.id IN (SELECT rowid FROM idx_documents_search_fts WHERE idx_documents_search_fts MATCH 'initial')",
     )
     .load::<DocResult>(&mut connection)?;
     assert_eq!(results.len(), 1, "Should find 'initial' after insert");
@@ -194,7 +194,7 @@ fn test_fts5_triggers_update_delete() -> Result<(), Box<dyn std::error::Error>> 
     // 'initial' should no longer be found
     let results = diesel::sql_query(
         "SELECT d.id FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'initial')",
+         WHERE d.id IN (SELECT rowid FROM idx_documents_search_fts WHERE idx_documents_search_fts MATCH 'initial')",
     )
     .load::<DocResult>(&mut connection)?;
     assert_eq!(results.len(), 0, "Should NOT find 'initial' after update");
@@ -202,7 +202,7 @@ fn test_fts5_triggers_update_delete() -> Result<(), Box<dyn std::error::Error>> 
     // 'modified' should now be found
     let results = diesel::sql_query(
         "SELECT d.id FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'modified')",
+         WHERE d.id IN (SELECT rowid FROM idx_documents_search_fts WHERE idx_documents_search_fts MATCH 'modified')",
     )
     .load::<DocResult>(&mut connection)?;
     assert_eq!(results.len(), 1, "Should find 'modified' after update");
@@ -214,7 +214,7 @@ fn test_fts5_triggers_update_delete() -> Result<(), Box<dyn std::error::Error>> 
     // 'modified' should no longer be found
     let results = diesel::sql_query(
         "SELECT d.id FROM documents d \
-         WHERE d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH 'modified')",
+         WHERE d.id IN (SELECT rowid FROM idx_documents_search_fts WHERE idx_documents_search_fts MATCH 'modified')",
     )
     .load::<DocResult>(&mut connection)?;
     assert_eq!(results.len(), 0, "Should NOT find 'modified' after delete");

@@ -44,7 +44,7 @@ use crate::{
             view_writes,
         },
     },
-    options::TranslationContext,
+    options::{FtsIndex, TranslationContext},
     sqlstate::message_prefix,
 };
 
@@ -245,7 +245,30 @@ struct Companion<'a> {
 }
 
 impl<'a> Companion<'a> {
-    /// The companions of `table`, those of its full-text index and of its
+    /// The FTS5 table standing for `index`, a full-text index on `table`, and
+    /// its keys table when it has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lookup errors resolving the table's key meets.
+    fn of_index<DB: DatabaseLike>(
+        index: &'a FtsIndex,
+        table: &'a DB::Table,
+        schema: &'a DB,
+    ) -> Result<Vec<Self>, Error> {
+        let mut companions = Vec::new();
+        let mut columns: Vec<&str> = index.columns().iter().map(String::as_str).collect();
+        match FtsKey::of(table, schema, index.name())? {
+            FtsKey::Rowid(key) => columns.push(key),
+            FtsKey::Mapped { keys_table, columns } => {
+                companions.push(Self { name: keys_table, columns });
+            }
+        }
+        companions.push(Self { name: fts_table_name(index.name()), columns });
+        Ok(companions)
+    }
+
+    /// The companions of `table`, those of its full-text indexes and of its
     /// vector columns.
     ///
     /// # Errors
@@ -258,15 +281,8 @@ impl<'a> Companion<'a> {
     ) -> Result<Vec<Self>, Error> {
         let mut companions = Vec::new();
         let base = table.table_name();
-        let mut indexed: Vec<&str> = options.fts_columns(base).collect();
-        if !indexed.is_empty() {
-            match FtsKey::of(table, schema, base)? {
-                FtsKey::Rowid(key) => indexed.push(key),
-                FtsKey::Mapped { keys_table, columns } => {
-                    companions.push(Self { name: keys_table, columns });
-                }
-            }
-            companions.push(Self { name: fts_table_name(base), columns: indexed });
+        for index in options.fts_indexes(base) {
+            companions.append(&mut Self::of_index(index, table, schema)?);
         }
         for column in table.columns(schema)? {
             let indexed = column.data_type(schema).vector(schema).is_some_and(|vector| {
@@ -307,14 +323,16 @@ pub(crate) enum RefusedToSearch {
 }
 
 impl RefusedToSearch {
-    /// What a search of `columns` through the full-text index of `table` reads
-    /// that the record refuses some role `options` translate for.
+    /// What a search of `columns` through `index`, a full-text index on
+    /// `table`, reads that the record refuses some role `options` translate
+    /// for.
     ///
     /// # Errors
     ///
     /// Returns the lookup errors resolving the roles or the table meets.
     pub(crate) fn of<DB: DatabaseLike>(
         columns: &[String],
+        index: &FtsIndex,
         table: &DB::Table,
         schema: &DB,
         options: &TranslationContext<'_, DB>,
@@ -323,7 +341,7 @@ impl RefusedToSearch {
         if roles.is_empty() {
             return Ok(Self::Nothing);
         }
-        let companions = Companion::of(table, schema, options)?;
+        let companions = Companion::of_index(index, table, schema)?;
         let key: Vec<&str> =
             table.primary_key_columns(schema)?.map(ColumnLike::column_name).collect();
         let mut refused = Self::Nothing;

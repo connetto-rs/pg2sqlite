@@ -200,7 +200,7 @@ fn keys_column(column: &str) -> String {
 }
 
 impl<'db> FtsKey<'db> {
-    /// The key of `table`, whose FTS5 index is named after `base_name`.
+    /// The key of `table` for its full-text index `index_name`.
     ///
     /// # Errors
     ///
@@ -209,15 +209,16 @@ impl<'db> FtsKey<'db> {
     pub(crate) fn of<DB: sql_traits::traits::DatabaseLike>(
         table: &'db <DB as DatabaseLike>::Table,
         schema: &'db DB,
-        base_name: &str,
+        index_name: &str,
     ) -> Result<Self, Error> {
         let key: Vec<_> = table.primary_key_columns(schema)?.collect();
         match *key.as_slice() {
             [] => {
                 Err(Error::forward_refusal(format!(
-                    "A full-text index on '{base_name}' cannot be translated, because FTS5 ties \
-                     its rows to the table's through the primary key and '{base_name}' has none. \
-                     Declare a primary key."
+                    "A full-text index on '{table}' cannot be translated, because FTS5 ties its \
+                     rows to the table's through the primary key and '{table}' has none. Declare \
+                     a primary key.",
+                    table = table.table_name(),
                 )))
             }
             [column] if is_rowid_type(column.data_type(schema), schema) => {
@@ -225,7 +226,7 @@ impl<'db> FtsKey<'db> {
             }
             _ => {
                 Ok(Self::Mapped {
-                    keys_table: fts_keys_table_name(base_name),
+                    keys_table: fts_keys_table_name(index_name),
                     columns: key.iter().map(|&column| column.column_name()).collect(),
                 })
             }
@@ -400,7 +401,7 @@ fn qualified(row: &Ident, column: &str) -> Expr {
 /// Neither stores a second copy of the text, and so the sync triggers remove
 /// a row with the FTS5 `'delete'` command, which takes the indexed values.
 fn create_fts5_virtual_table(
-    base_name: &str,
+    fts_name: &str,
     content_table: &str,
     key: &FtsKey<'_>,
     columns: &[String],
@@ -419,7 +420,7 @@ fn create_fts5_virtual_table(
         .collect();
 
     Statement::CreateVirtualTable {
-        name: plain_name(&fts_table_name(base_name)),
+        name: plain_name(fts_name),
         if_not_exists: false,
         module_name: Ident::new("fts5"),
         module_args,
@@ -437,11 +438,10 @@ fn create_fts5_virtual_table(
 /// word the old and new text share stays.
 fn create_fts5_triggers(
     trigger_table: &str,
-    fts_table_base: &str,
+    fts_name: &str,
     key: &FtsKey<'_>,
     columns: &[String],
 ) -> Vec<Statement> {
-    let fts_name = fts_table_name(fts_table_base);
     let new = Ident::new("new");
     let old = Ident::new("old");
     let target_columns = || {
@@ -452,7 +452,7 @@ fn create_fts5_triggers(
             .chain(columns.iter().map(|column| qualified(&new, column)))
             .collect();
         let insert = ast_builder::insert(
-            plain_name(&fts_name),
+            plain_name(fts_name),
             target_columns().collect(),
             ast_builder::values(vec![values]),
         );
@@ -471,15 +471,15 @@ fn create_fts5_triggers(
             .chain(columns.iter().map(|column| qualified(&old, column)))
             .collect();
         let delete = ast_builder::insert(
-            plain_name(&fts_name),
-            core::iter::once(plain_name(&fts_name)).chain(target_columns()).collect(),
+            plain_name(fts_name),
+            core::iter::once(plain_name(fts_name)).chain(target_columns()).collect(),
             ast_builder::values(vec![values]),
         );
         core::iter::once(delete).chain(key.forget(&old)).collect::<Vec<_>>()
     };
     let trigger = |event: TriggerEvent, statements: Vec<Statement>| {
         ast_builder::trigger(
-            plain_name(&sync_trigger_name(&fts_name, &event)),
+            plain_name(&sync_trigger_name(fts_name, &event)),
             plain_name(trigger_table),
             TriggerPeriod::After,
             event,
@@ -496,9 +496,11 @@ fn create_fts5_triggers(
     ]
 }
 
-/// Generate all FTS5 statements: the keys table of a mapped key, the virtual
-/// table, the sync triggers and the backfill of the rows already present.
+/// Generate all FTS5 statements of the full-text index `index_name`: the keys
+/// table of a mapped key, the virtual table, the sync triggers and the
+/// backfill of the rows already present.
 fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
+    index_name: &str,
     table_name: &ObjectName,
     columns: &[String],
     schema: &DB,
@@ -515,7 +517,8 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
             "Could not find table '{base_name}' in schema for FTS5 index creation"
         ))
     })?;
-    let key = FtsKey::of(table, schema, &base_name)?;
+    let key = FtsKey::of(table, schema, index_name)?;
+    let fts_name = fts_table_name(index_name);
     if super::overlay::is_overlaid(table, options) {
         return Err(super::overlay::refusal(
             table.table_name(),
@@ -525,8 +528,8 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
     let trigger_table_name = resolve_trigger_table_name(&base_name, table, schema, options)?;
 
     let mut statements: Vec<Statement> = key.create_keys_table().into_iter().collect();
-    statements.push(create_fts5_virtual_table(&base_name, &trigger_table_name, &key, columns));
-    statements.extend(create_fts5_triggers(&trigger_table_name, &base_name, &key, columns));
+    statements.push(create_fts5_virtual_table(&fts_name, &trigger_table_name, &key, columns));
+    statements.extend(create_fts5_triggers(&trigger_table_name, &fts_name, &key, columns));
 
     let from_table = |projection: Vec<Expr>| {
         make_query(
@@ -554,7 +557,7 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
         .chain(columns.iter().map(|column| plain_name(column)))
         .collect();
     statements.push(ast_builder::insert(
-        plain_name(&fts_table_name(&base_name)),
+        plain_name(&fts_name),
         target_columns,
         from_table(projection),
     ));
@@ -722,7 +725,14 @@ fn translate_full_text_index<DB: sql_traits::traits::DatabaseLike>(
     let keys = index.columns.iter().map(|key| &key.column.expr);
     let columns =
         fts_index_columns(index.using.as_ref(), keys, schema).map_err(Error::forward_refusal)?;
-    let statements = create_fts5_statements(&index.table_name, &columns, schema, options)?;
+    let name = index.name.as_ref().ok_or_else(|| {
+        Error::forward_refusal(format!(
+            "The full-text index on {} has no name to give its FTS5 table. Name the index.",
+            index.table_name
+        ))
+    })?;
+    let name = last_ident_value_or_display(name);
+    let statements = create_fts5_statements(&name, &index.table_name, &columns, schema, options)?;
     if let Some(predicate) = &index.predicate {
         emit(crate::warnings::TranslationWarning::LossyDrop {
             construct: "partial full-text index predicate".to_string(),
