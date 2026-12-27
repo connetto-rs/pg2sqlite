@@ -4,7 +4,7 @@
 //! 3.55.0 refuses one numbering a cursor past 1000, so a guard repeating a
 //! condition for each role runs out of them.
 
-use core::ops::ControlFlow;
+use core::{cell::Ref, ops::ControlFlow};
 
 use sql_traits::utils::walk::{WalkMut, walk_relations, walk_relations_mut};
 use sqlparser::ast::{BinaryOperator, Expr, Ident, ObjectName, Query, Statement};
@@ -32,7 +32,7 @@ pub(crate) fn merged<DB: sql_traits::traits::DatabaseLike>(
     if options.get_runtime_role_function().is_none() || terms.len() < 2 {
         return terms;
     }
-    let sources = Sources { functions: options.helper_functions().clone(), options };
+    let sources = Sources { known: options.helper_functions().len(), options };
     let mut nodes: Vec<Node> = Vec::new();
     for (roles, term) in terms {
         let term = Node::whole(roles, term, &sources);
@@ -51,13 +51,18 @@ pub(crate) fn merged<DB: sql_traits::traits::DatabaseLike>(
 
 /// What the relations the conditions read answer.
 struct Sources<'c, 'o, DB: sql_traits::traits::DatabaseLike> {
-    functions: Vec<HelperFunction>,
+    /// How many helper functions the conditions may read, the ones recorded
+    /// before the merge.
+    known: usize,
     options: &'c TranslationContext<'o, DB>,
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Sources<'_, '_, DB> {
-    fn function(&self, name: &str) -> Option<&HelperFunction> {
-        self.functions.iter().find(|function| function.name == name)
+    fn function(&self, name: &str) -> Option<Ref<'_, HelperFunction>> {
+        Ref::filter_map(self.options.helper_functions(), |functions| {
+            functions.iter().take(self.known).find(|function| function.name == name)
+        })
+        .ok()
     }
 
     fn sets(&self) -> Option<&SharedSets> {
@@ -98,9 +103,11 @@ impl<DB: sql_traits::traits::DatabaseLike> Sources<'_, '_, DB> {
         let functions: Option<Vec<_>> =
             by.iter().map(|(roles, name)| Some((roles, self.function(name)?))).collect();
         if let Some(functions) = functions {
-            let (_, first) = functions[0];
+            let (_, first) = &functions[0];
             // The hash ends the name after the helper's own.
             let helper = first.name.rsplit_once('_').map_or(&*first.name, |(helper, _)| helper);
+            let helper = helper.to_owned();
+            let (parameters, columns) = (first.parameters.clone(), first.columns.clone());
             let bodies = functions
                 .iter()
                 .filter_map(|(roles, function)| {
@@ -112,10 +119,11 @@ impl<DB: sql_traits::traits::DatabaseLike> Sources<'_, '_, DB> {
                     }
                 })
                 .collect();
+            drop(functions);
             return self.options.record_helper_function(
-                helper,
-                first.parameters.clone(),
-                first.columns.clone(),
+                &helper,
+                parameters,
+                columns,
                 role_arms::united(bodies, self.options),
             );
         }
