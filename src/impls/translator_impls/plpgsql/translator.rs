@@ -26,7 +26,7 @@ use super::{
     callee::substitute,
     cte_builder::CteBuilder,
     per_row::unassigned_row,
-    raise::raise_statement,
+    raise::{raise_statement, raises},
     returns::without_early_returns,
     scope::{
         Binding, BodyScope, BoundValue, RowValue, TriggerFacts, UnreadField, expand_relation, fold,
@@ -49,6 +49,7 @@ use crate::{
         translator_impls::{
             condition_injection::inject_condition_into_dml_statement,
             data_type::translate_data_type,
+            decided::Decider,
             definer,
             off_replica::{self, OffReplica},
             statement,
@@ -1244,6 +1245,10 @@ impl PlPgSqlTranslator {
     /// a branch assigned reaches the statements after it as a `CASE` over the
     /// branch conditions. A PL/pgSQL helper a condition calls runs before the
     /// condition is tested, when every earlier condition failed.
+    ///
+    /// A branch whose condition is decided false, such as a `TG_OP` test naming
+    /// another event, never runs and is left out. One decided true is the
+    /// `ELSE` of the branches before it.
     fn translate_if<DB: sql_traits::traits::DatabaseLike>(
         function: &str,
         conditional: &If,
@@ -1257,25 +1262,9 @@ impl PlPgSqlTranslator {
         // helpers write is no write under the `IF`.
         let mut first = match conditional.branches.first() {
             Some(Branch { condition, .. }) => {
-                result.extend(Self::privilege_refusal(
-                    Checked::Query(condition),
-                    scope,
-                    schema,
-                    options,
-                )?);
-                let mut written = Self::prepare(
-                    embedded::expression(condition).into_owned(),
-                    scope,
-                    schema,
-                    options,
-                )?;
-                result.extend(Self::inline_helper_calls(
-                    &mut written,
-                    scope,
-                    schema,
-                    options,
-                    emit,
-                )?);
+                let (written, before) =
+                    Self::prepare_condition(condition, scope, schema, options, emit)?;
+                result.extend(before);
                 Some(written)
             }
             None => None,
@@ -1286,30 +1275,32 @@ impl PlPgSqlTranslator {
         // Each condition is recorded where it is tested, so an assignment
         // under the `IF` leaves the merge reading the values it tested.
         let tested_from = scope.tested_count();
-        let mut assigned: Vec<Vec<Binding>> = Vec::new();
+        let mut assigned: Vec<Option<Vec<Binding>>> = Vec::new();
+        let mut last = &conditional.otherwise;
+        let decider = Decider { schema, options, bound: &|_| None };
 
         for Branch { condition, statements } in &conditional.branches {
             scope.restore_scoped(&outer);
             let written = if let Some(written) = first.take() {
                 written
             } else {
-                let mut written = Self::prepare(
-                    embedded::expression(condition).into_owned(),
-                    scope,
-                    schema,
-                    options,
-                )?;
                 scope.push_condition(conjunction(negated.iter().cloned()));
-                let refusal =
-                    Self::privilege_refusal(Checked::Query(condition), scope, schema, options);
-                let inlined = Self::inline_helper_calls(&mut written, scope, schema, options, emit);
+                let prepared = Self::prepare_condition(condition, scope, schema, options, emit);
                 scope.pop_condition();
-                result.extend(refusal?);
-                result.extend(inlined?);
+                let (written, before) = prepared?;
+                result.extend(before);
                 // What the helpers wrote holds in every later branch.
                 outer = scope.scoped_bindings();
                 written
             };
+            match decider.truth(&written) {
+                Some(false) => continue,
+                Some(true) => {
+                    last = statements;
+                    break;
+                }
+                None => {}
+            }
             let translated = Self::translate_condition(&written, scope, schema, options, emit)?;
             scope.record_tested(written);
             let guard = if negated.is_empty() {
@@ -1325,18 +1316,19 @@ impl PlPgSqlTranslator {
                 result.extend(Self::translate_node(function, node, scope, schema, options, emit)?);
             }
             scope.pop_condition();
-            assigned.push(Self::assignments_made(scope, &outer));
+            // What follows the `IF` never runs after a branch that raises.
+            assigned.push((!raises(statements)).then(|| Self::assignments_made(scope, &outer)));
             // A `NULL` condition is not true, so it leaves the later branches
             // to run, as in PostgreSQL.
             negated.push(Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(translated)))));
         }
 
-        let otherwise = if conditional.otherwise.is_empty() {
+        let otherwise = if last.is_empty() {
             None
         } else {
             scope.push_condition(conjunction(negated.into_iter()));
             scope.restore_scoped(&outer);
-            for node in &conditional.otherwise {
+            for node in last {
                 result.extend(Self::translate_node(function, node, scope, schema, options, emit)?);
             }
             scope.pop_condition();
@@ -1346,8 +1338,8 @@ impl PlPgSqlTranslator {
         let branches: Vec<(Option<Expr>, Vec<Binding>)> = scope
             .take_tested(tested_from)
             .into_iter()
-            .map(Some)
             .zip(assigned)
+            .filter_map(|(condition, assignments)| Some((Some(condition), assignments?)))
             .chain(otherwise.map(|assignments| (None, assignments)))
             .collect();
         let written = scope.end_if();
@@ -1361,6 +1353,25 @@ impl PlPgSqlTranslator {
         Ok(result)
     }
 
+    /// An `IF` condition ready to be tested, with the statements that run
+    /// before it, its privilege refusal and then the helpers it calls.
+    fn prepare_condition<DB: sql_traits::traits::DatabaseLike>(
+        condition: &Query,
+        scope: &mut BodyScope,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+        emit: crate::warnings::WarningSink<'_>,
+    ) -> Result<(Expr, Vec<Statement>), Error> {
+        let mut before: Vec<Statement> =
+            Self::privilege_refusal(Checked::Query(condition), scope, schema, options)?
+                .into_iter()
+                .collect();
+        let mut written =
+            Self::prepare(embedded::expression(condition).into_owned(), scope, schema, options)?;
+        before.extend(Self::inline_helper_calls(&mut written, scope, schema, options, emit)?);
+        Ok((written, before))
+    }
+
     /// What the branch just translated assigned, against the bindings before
     /// the `IF`.
     fn assignments_made(scope: &BodyScope, outer: &[Binding]) -> Vec<Binding> {
@@ -1369,6 +1380,8 @@ impl PlPgSqlTranslator {
 
     /// Binds each variable a branch assigned to a `CASE` over the branch
     /// conditions, falling back to the value before the `IF` when none ran.
+    /// A branch assigning it nothing gives that value too, ahead of the
+    /// branches after it that assign it.
     ///
     /// The conditions and values are the PostgreSQL ones, translated where
     /// the binding is read.
@@ -1387,7 +1400,7 @@ impl PlPgSqlTranslator {
         }
 
         for name in names {
-            let mut otherwise = outer
+            let earlier = outer
                 .iter()
                 .chain(scope.persistent_binding(name))
                 .find(|binding| binding.name == name)
@@ -1396,15 +1409,23 @@ impl PlPgSqlTranslator {
                     |binding| binding.value.clone(),
                 );
             let mut arms: Vec<(Expr, BoundValue)> = Vec::new();
+            let mut arms_assigned = 0;
+            let mut otherwise = None;
             for (condition, assignments) in branches {
-                let Some(assigned) = assignments.iter().find(|binding| binding.name == name) else {
-                    continue;
-                };
+                let assigned = assignments.iter().find(|binding| binding.name == name);
+                let value = assigned.map_or(&earlier, |binding| &binding.value);
                 match condition {
-                    Some(condition) => arms.push((condition.clone(), assigned.value.clone())),
-                    None => otherwise = assigned.value.clone(),
+                    Some(condition) => arms.push((condition.clone(), value.clone())),
+                    None => otherwise = assigned.map(|binding| binding.value.clone()),
+                }
+                if assigned.is_some() {
+                    arms_assigned = arms.len();
                 }
             }
+            // The `ELSE` gives the earlier value to the branches after the
+            // last one assigning.
+            arms.truncate(arms_assigned);
+            let otherwise = otherwise.unwrap_or(earlier);
             scope.bind_merged(Binding {
                 name: name.to_string(),
                 value: Self::merged_value(arms, otherwise),
@@ -1413,8 +1434,11 @@ impl PlPgSqlTranslator {
     }
 
     /// The `CASE` choosing among `arms` by condition with `otherwise` as its
-    /// `ELSE`, unreadable when any value is.
+    /// `ELSE`, unreadable when any value is, and `otherwise` itself for no arm.
     fn merged_value(arms: Vec<(Expr, BoundValue)>, otherwise: BoundValue) -> BoundValue {
+        if arms.is_empty() {
+            return otherwise;
+        }
         if arms
             .iter()
             .map(|(_, value)| value)
