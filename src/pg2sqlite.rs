@@ -1974,6 +1974,13 @@ impl Pg2Sqlite {
         let initial_triggers = context.seed_table_triggers(initial_schema);
         trackers.shape_triggers.clone_from(&initial_triggers);
         context.settle_batch_triggers(statements, &initial_triggers);
+        let stamps = crate::impls::translator_impls::insert_stamp::find(
+            statements,
+            initial_schema,
+            &*snapshots.schema,
+            context,
+        )?;
+        context.set_insert_stamps(stamps);
 
         let mut warnings = Vec::new();
         let mut translated = Vec::with_capacity(statements.len());
