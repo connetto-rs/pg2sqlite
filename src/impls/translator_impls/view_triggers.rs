@@ -20,10 +20,9 @@ use sqlparser::ast::{
 use sqlstate::pg;
 
 use super::{
-    create_trigger::{TranslateAs, maintained_value, translate_for_writers},
+    create_trigger::{maintained_value, translate_raising},
     cte::unused_cte_name,
     definer,
-    expr::raised_error,
     plpgsql::{PlPgSqlTranslator, TriggerFacts},
     trigger_slots,
     view_table::{SplitRoles, ViewShape, ViewTable, writes_past_replica},
@@ -43,8 +42,7 @@ use crate::{
         object_name::{diagnostic_relation_target, lookup_target},
         privileges::RoleTable,
         query_builder::{from_relation, plain_table_factor, single_expr_query},
-        role_arms::{self, Arm},
-        role_set::{RoleSet, for_roles, role_choice, role_test},
+        role_set::{RoleSet, for_roles, role_test},
         session_variable,
         shared_helpers::ColumnRewrites,
         translator_impls::rls::{delivery_condition_expr, numbered, write_guard_condition_expr},
@@ -554,6 +552,30 @@ pub(super) fn written_past_caller<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     Ok(false)
+}
+
+/// Whether an insert through `view` writes `table`, which it does unless the
+/// view's owner may insert none of the columns the view passes through.
+///
+/// # Errors
+///
+/// Returns the lookup errors resolving the view runs into.
+pub(super) fn inserts_into_table<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    table: &trigger_slots::TableKey,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    let Some(base) = view.updatable_base(schema)? else { return Ok(false) };
+    let WrittenRelation::Table { table: written, columns, .. } = base.relation else {
+        return Ok(false);
+    };
+    if trigger_slots::TableKey::from(written) != *table {
+        return Ok(false);
+    }
+    let Runner::Owner(owner) = runner(view, schema, options)? else { return Ok(true) };
+    let grants = RoleTable::of(written, Some(owner), schema)?;
+    Ok(columns.iter().flatten().any(|column| grants.inserts(column.column_name())))
 }
 
 /// What `role` holds on the output columns of `view`, `width` of them.
@@ -1069,37 +1091,6 @@ impl sqlparser::ast::VisitorMut for PreOrderReplacements {
         self.position += 1;
         core::ops::ControlFlow::Continue(())
     }
-}
-
-/// What `translate` answers for the acting roles, raising PostgreSQL's refusal
-/// when one of them it denies evaluates it.
-///
-/// # Errors
-///
-/// Fails as [`role_arms::per_role`] does, a denial of every role included.
-fn raising_denials<DB: sql_traits::traits::DatabaseLike>(
-    translate: &TranslateAs<'_, DB>,
-    options: &TranslationContext<'_, DB>,
-    emit: crate::warnings::WarningSink<'_>,
-) -> Result<Expr, Error> {
-    let arms = role_arms::per_role(None, options, &mut |_| {}, translate)?;
-    let mut denied = arms
-        .into_iter()
-        .filter_map(|(roles, arm)| {
-            match arm {
-                Arm::Denied(message) => Some((roles, raised_error(&message))),
-                Arm::Answer(_) => None,
-            }
-        })
-        .peekable();
-    let Some((refused, _)) = denied.peek() else { return translate(options, emit) };
-    let every = refused.every();
-    let denied: Vec<_> = denied.collect();
-    let answered = denied.iter().fold(every, |held, (roles, _)| held.without(roles));
-    let answer = translate(&role_arms::in_force_among(&answered, options), emit)?;
-    Ok(denied
-        .into_iter()
-        .fold(answer, |otherwise, (roles, raise)| role_choice(&roles, &raise, otherwise, options)))
 }
 
 /// What the name standing for a default an insert draws starts with.
@@ -1760,16 +1751,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
             maintained_value(&rewrites, column.column_name(), &default, schema, options, emit)
         };
         let view_name = ObjectName::from(vec![quoted(&self.view.stored_view_name())]);
-        let evaluate = |options: &TranslationContext<'_, DB>,
-                        emit: crate::warnings::WarningSink<'_>| {
-            if options.running_as().is_some() {
-                translate(options, emit)
-            } else {
-                raising_denials(&translate, options, emit)
-            }
-        };
-        let read =
-            translate_for_writers(&evaluate, (&view_name, None), None, schema, options, emit)?;
+        let read = translate_raising(&translate, (&view_name, None), schema, options, emit)?;
         let alike = translate(&options.with_running_as(owner), &mut |_| {})
             .is_ok_and(|owned| owned == read);
         Ok((!alike).then_some(read))

@@ -155,6 +155,40 @@ pub(crate) fn firing_besides<T, DB: sql_traits::traits::DatabaseLike>(
     translate(&in_force_among(&firing, options).firing_for(&firing, left.is_some()))
 }
 
+/// What `translate` answers for the acting roles, raising PostgreSQL's refusal
+/// when one of them it denies evaluates it.
+///
+/// # Errors
+///
+/// Fails as `translate` does, a denial excepted.
+pub(crate) fn raising_denials<DB: sql_traits::traits::DatabaseLike>(
+    translate: impl Fn(&TranslationContext<'_, DB>, WarningSink<'_>) -> Result<Expr, Error>,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let arms = match per_role(None, options, &mut |_| {}, &translate) {
+        Ok(arms) => arms,
+        Err(error) => return error.denial().map(raised_error).ok_or(error),
+    };
+    let mut denied = arms
+        .into_iter()
+        .filter_map(|(roles, arm)| {
+            match arm {
+                Arm::Denied(message) => Some((roles, raised_error(&message))),
+                Arm::Answer(_) => None,
+            }
+        })
+        .peekable();
+    let Some((refused, _)) = denied.peek() else { return translate(options, emit) };
+    let every = refused.every();
+    let denied: Vec<_> = denied.collect();
+    let answered = denied.iter().fold(every, |held, (roles, _)| held.without(roles));
+    let answer = translate(&in_force_among(&answered, options), emit)?;
+    Ok(denied
+        .into_iter()
+        .fold(answer, |otherwise, (roles, raise)| role_choice(&roles, &raise, otherwise, options)))
+}
+
 /// The answer of `arms` where every role asked gets the same one, and `arms`
 /// again otherwise.
 pub(crate) fn alike<T>(mut arms: Arms<T>) -> Result<T, Arms<T>> {

@@ -644,3 +644,26 @@ fn a_trigger_left_to_the_server_for_every_role_firing_it_is_left_off() {
     let mut connection = limited(&checked);
     refused_as(&mut connection, "alice", "INSERT INTO seats VALUES (1, 2, 'a')", "no limit");
 }
+
+#[test]
+fn a_stamp_beside_a_split_trigger_is_computed_before_the_row_is_stored() {
+    let stamp = "ALTER TABLE seats ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY seats_all ON seats TO alice, bob USING (true);
+        CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.label := 'stamped'; RETURN NEW; END $$;
+        CREATE TRIGGER seats_stamp BEFORE INSERT ON seats FOR EACH ROW EXECUTE FUNCTION stamp();";
+    let batch = seats(CHECK, &format!("{stamp}{GUARD}"));
+    assert_eq!(left(&batch, "seats_guard").len(), 1, "bob leaves the guard to the server");
+    let mut connection = limited(&batch);
+    for (role, id) in [("alice", 1), ("bob", 2)] {
+        run_as(&mut connection, role, &format!("INSERT INTO seats VALUES ({id}, 1, 'mine')"))
+            .expect("the organization has a limit");
+        let label: String =
+            query_value(&mut connection, &format!("SELECT label FROM seats WHERE id = {id}"), [])
+                .expect("read the row");
+        assert_eq!(label, "stamped", "{role}");
+    }
+    let past = execute(&mut connection, "INSERT INTO seats_rls VALUES (3, 1, 'mine')", [])
+        .expect_err("the row holds no stamp");
+    assert!(past.to_string().contains("seats_stamp"), "{past}");
+}
