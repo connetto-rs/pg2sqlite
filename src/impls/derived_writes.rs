@@ -288,16 +288,16 @@ pub(crate) fn left_to_server<'s, DB: sql_traits::traits::DatabaseLike>(
 /// Why the replica leaves `trigger`, whose function runs `chain`, to the
 /// server for the role in force, or `None` when it keeps it: what a
 /// statement its function chain runs finds decides a branch, a raise, an
-/// assigned or returned value, `FOUND`, or a value written to a table the
-/// acting role reads, and the statement
+/// assigned or returned value, `FOUND`, or a value or a row written to a table
+/// the acting role reads that finding more would not write, and the statement
 /// reads, as the owner of a `SECURITY DEFINER` function in the chain, a
 /// table the replica leaves off, or a table the replica holds whose policies
 /// may hide rows from the acting role, reaching rows those policies may
 /// hide. The owner reads past those policies on the server, while the
 /// replica holds only the rows the acting role reads, so the trigger would
-/// judge the write on a partial copy. A read that only picks the rows a
-/// write changes or inserts runs on the rows the replica holds, and the rows
-/// the server writes besides arrive with the sync.
+/// judge the write on a partial copy. A read whose missing rows only leave out
+/// rows a write changes or inserts runs on the rows the replica holds, and the
+/// rows the server writes besides arrive with the sync.
 ///
 /// Whether such a read reaches only rows the acting role reads is
 /// [`TriggerLike::unconfined_definer_read`]'s answer for the whole chain
@@ -385,9 +385,9 @@ fn declaring_destination_functions<'d, DB: sql_traits::traits::DatabaseLike>(
     Cow::Owned(deployment.clone().with_functions_touching_no_table(names))
 }
 
-/// Whether what `read` finds decides an outcome for `role`, or a value
-/// written to a table `role` receives rows of. The replica makes no other
-/// write for it.
+/// Whether what `read` finds decides an outcome for `role`, or its missing
+/// rows alter what is written to a table `role` receives rows of. The replica
+/// makes no other write for it.
 ///
 /// # Errors
 ///
@@ -398,7 +398,7 @@ fn settles<DB: sql_traits::traits::DatabaseLike>(
     role: &DB::Role,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    if read.decides || !read.valued {
+    if read.decides || !read.alters {
         return Ok(read.decides);
     }
     let Some(target) = &read.target else { return Ok(true) };

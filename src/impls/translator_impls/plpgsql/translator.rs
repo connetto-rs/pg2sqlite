@@ -37,7 +37,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expression_type::type_name,
+        expression_type::{parse_type_name, type_name},
         function_helpers::simple_function_expr,
         object_name::last_ident_value_or_display,
         privileges::{Checked, unheld_table},
@@ -48,6 +48,7 @@ use crate::{
         shared_helpers::{minor_unit_scale, scale_decimal_literal, scale_of},
         translator_impls::{
             condition_injection::inject_condition_into_dml_statement,
+            data_type::translate_data_type,
             definer,
             off_replica::{self, OffReplica},
             statement,
@@ -2865,7 +2866,7 @@ impl PlPgSqlTranslator {
             let expr = match &binding.value {
                 BoundValue::Expr(expr) => expr,
                 BoundValue::Stored { expression, .. } => {
-                    scope.bind(&binding.name, form.reference(&binding.name, expression));
+                    scope.bind(&binding.name, form.reference(&binding.name, expression, false));
                     values.push((binding.name.clone(), expression.clone()));
                     continue;
                 }
@@ -2901,11 +2902,39 @@ impl PlPgSqlTranslator {
                 scope.refuse(&binding.name, &error.to_string());
                 continue;
             }
-            scope.bind(&binding.name, form.reference(&binding.name, &value));
+            let bare = Self::reads_untexted_column(&value, schema, &reserved_options);
+            scope.bind(&binding.name, form.reference(&binding.name, &value, bare));
             values.push((binding.name.clone(), value));
         }
 
         (values, scope)
+    }
+
+    /// Whether `value` is a column of the trigger's `NEW` or `OLD` row that
+    /// SQLite does not store as text. A read of it is constant while the
+    /// trigger runs, and a text one would bring the column's collation into
+    /// the comparisons it stands in.
+    fn reads_untexted_column<DB: sql_traits::traits::DatabaseLike>(
+        value: &Expr,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) -> bool {
+        let Expr::CompoundIdentifier(parts) = value else { return false };
+        let [row, _] = parts.as_slice() else { return false };
+        if !(row.value.eq_ignore_ascii_case("NEW") || row.value.eq_ignore_ascii_case("OLD")) {
+            return false;
+        }
+        let Ok(Some(name)) = type_name(value, schema, options) else { return false };
+        parse_type_name(&name).is_some_and(|data_type| {
+            matches!(
+                translate_data_type(
+                    crate::impls::type_kind::written_type(&data_type, schema).as_ref(),
+                    schema,
+                    options,
+                ),
+                Ok(DataType::Blob(_) | DataType::Integer(_) | DataType::Real)
+            )
+        })
     }
 
     /// `value` as a variable declared as `declaration` holds it, converted to
@@ -2985,7 +3014,8 @@ impl PlPgSqlTranslator {
 /// Both forms are scalar subqueries. SQLite evaluates a subquery that reads
 /// nothing from the enclosing row once per statement, even when it calls a
 /// non-deterministic function, which is what a PL/pgSQL variable assigned once
-/// and read many times means.
+/// and read many times means. SQLite compiles each subquery apart, so
+/// [`Self::Inline`] reads a value that needs none as it is.
 #[derive(Clone, Copy)]
 enum ReferenceForm {
     /// `(SELECT val FROM v)`, for a statement that carries the variable CTEs.
@@ -2996,8 +3026,9 @@ enum ReferenceForm {
 }
 
 impl ReferenceForm {
-    /// The expression a reader of `name` is rewritten to.
-    fn reference(self, name: &str, value: &Expr) -> Expr {
+    /// The expression a reader of `name` is rewritten to. `bare` tells that
+    /// `value` reads alike with and without a subquery around it.
+    fn reference(self, name: &str, value: &Expr, bare: bool) -> Expr {
         match self {
             Self::Cte => CteBuilder::variable_reference(name),
             Self::Inline => {
@@ -3005,6 +3036,7 @@ impl ReferenceForm {
                     // Already a subquery, so wrapping it adds a level and no
                     // meaning.
                     Expr::Subquery(_) => value.clone(),
+                    column if bare => column.clone(),
                     other => {
                         Expr::Subquery(Box::new(single_expr_query(other.clone(), Vec::new(), None)))
                     }
