@@ -7,7 +7,7 @@
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, deployment::deployment};
 
 diesel::table! {
     /// What the logging triggers saw.
@@ -149,4 +149,108 @@ fn a_delivered_delete_runs_the_cascade_beside_its_trigger_alone() {
     deliver(&mut connection, SESSIONS);
     connection.batch_execute("DELETE FROM users").expect("delete");
     assert_eq!((seen(&mut connection), sessions(&mut connection)), (vec![1], vec![]));
+}
+
+/// `users`, `zebra` and `apple` referencing them with a cascade once `keys`
+/// ran, and a trigger on each logging 1 for a deleted `zebra` and 2 for a
+/// deleted `apple`.
+fn with_logged_cascades(keys: &str) -> String {
+    format!(
+        "CREATE TABLE log (seen INT);
+         CREATE TABLE users (id INT PRIMARY KEY);
+         {keys}
+         CREATE FUNCTION log_zebra() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (1); RETURN NULL; END $$;
+         CREATE FUNCTION log_apple() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (2); RETURN NULL; END $$;
+         CREATE TRIGGER logged_zebra AFTER DELETE ON zebra
+           FOR EACH ROW EXECUTE FUNCTION log_zebra();
+         CREATE TRIGGER logged_apple AFTER DELETE ON apple
+           FOR EACH ROW EXECUTE FUNCTION log_apple();"
+    )
+}
+
+#[test]
+fn cascades_run_in_the_order_their_keys_were_created() {
+    let mut connection = replica(&with_logged_cascades(
+        "CREATE TABLE zebra (id INT REFERENCES users ON DELETE CASCADE);
+         CREATE TABLE apple (id INT REFERENCES users ON DELETE CASCADE);",
+    ));
+    connection
+        .batch_execute(
+            "INSERT INTO users VALUES (1); INSERT INTO apple VALUES (1);
+             INSERT INTO zebra VALUES (1); DELETE FROM users;",
+        )
+        .expect("delete");
+    assert_eq!(seen(&mut connection), [1, 2]);
+}
+
+#[test]
+fn cascades_past_hidden_rows_run_in_the_order_their_keys_were_created() {
+    for (tables, added, expected) in [
+        (
+            "CREATE TABLE zebra (id INT REFERENCES users ON DELETE CASCADE);
+             CREATE TABLE apple (id INT REFERENCES users ON DELETE CASCADE);",
+            "",
+            [1, 2],
+        ),
+        (
+            "CREATE TABLE apple (id INT REFERENCES users ON DELETE CASCADE);
+             CREATE TABLE zebra (id INT);",
+            "ALTER TABLE zebra ADD FOREIGN KEY (id) REFERENCES users ON DELETE CASCADE;",
+            [2, 1],
+        ),
+        (
+            "CREATE TABLE apple (id INT);
+             CREATE TABLE zebra (id INT REFERENCES users ON DELETE CASCADE);",
+            "ALTER TABLE apple ADD FOREIGN KEY (id) REFERENCES users ON DELETE CASCADE;",
+            [1, 2],
+        ),
+    ] {
+        let secured = format!(
+            "CREATE ROLE app; ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY held ON users TO app USING (id <> 0); {tables}
+             GRANT SELECT, INSERT, DELETE ON users, zebra, apple, log TO app; {added}"
+        );
+        let options = delivering()
+            .with_deployment(deployment(["app"], []))
+            .with_rls_audit_table_name("rls_audit")
+            .with_rls_exemption_function("delivery_exempt")
+            .acting_as("app");
+        let mut connection = replica_with(&with_logged_cascades(&secured), &options);
+        deliver(&mut connection, "INSERT INTO users_rls (id) VALUES (1)");
+        connection
+            .batch_execute(
+                "INSERT INTO apple VALUES (1); INSERT INTO zebra VALUES (1); DELETE FROM users;",
+            )
+            .unwrap_or_else(|error| panic!("{error}\n{tables} {added}"));
+        assert_eq!(seen(&mut connection), expected, "{tables} {added}");
+    }
+}
+
+#[test]
+fn a_key_added_again_after_a_rollback_cascades() {
+    for table in ["sessions", "users"] {
+        let added = format!(
+            "ALTER TABLE {table} ADD COLUMN owner INT REFERENCES users (id) ON DELETE CASCADE;"
+        );
+        let mut connection = replica(&format!(
+            "CREATE TABLE users (id INT PRIMARY KEY);
+             CREATE TABLE sessions (id INT PRIMARY KEY, user_id INT);
+             BEGIN; {added} ROLLBACK; {added}"
+        ));
+        connection
+            .batch_execute(&format!(
+                "PRAGMA foreign_keys = ON; INSERT INTO users (id) VALUES (1);
+                 INSERT INTO sessions (id, user_id) VALUES (2, 1);
+                 INSERT INTO {table} (id, owner) VALUES (3, 1); DELETE FROM users WHERE id = 1;"
+            ))
+            .unwrap_or_else(|error| panic!("{error}\n{table}"));
+        let left: i64 = diesel::dsl::sql::<diesel::sql_types::BigInt>(&format!(
+            "SELECT count(*) FROM {table} WHERE id = 3"
+        ))
+        .get_result(&mut connection)
+        .expect("count");
+        assert_eq!(left, 0, "{table}");
+    }
 }
