@@ -25,7 +25,7 @@ use sqlparser_plpgsql::embedded::{
 use super::{
     columns::{Columns, columns_read},
     is_builtin, parsed_body,
-    values::value_relations,
+    values::altering_relations,
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -58,9 +58,9 @@ pub(super) struct Read {
     /// function assigns or returns, or `FOUND`. A read that only picks the
     /// rows a write changes or inserts decides none of these.
     pub(super) decides: bool,
-    /// Whether what the read finds settles a value the statement writes, as
-    /// [`value_relations`] answers.
-    pub(super) valued: bool,
+    /// Whether rows the read misses make the statement write a value or a row
+    /// it would not write with them, as [`altering_relations`] answers.
+    pub(super) alters: bool,
     pub(super) emitted: Emitted,
 }
 
@@ -254,7 +254,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
                 through: names.iter().chain(&read.through[recorded.depth..]).cloned().collect(),
                 definer: caller_definer.or(own_definer),
                 decides: read.decides,
-                valued: read.valued,
+                alters: read.alters,
                 emitted: read.emitted.clone(),
             };
             self.chain.reads.push(repeated);
@@ -390,8 +390,8 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
 
     /// Reads `statement` as [`Self::kept_where`] does.
     fn statement(&mut self, statement: &Statement, decides: bool) -> Result<(), Error> {
-        let values = value_relations(statement, self.schema);
-        self.kept_where(statement, decides, &values, &Emitted::of(statement))
+        let altering = altering_relations(statement, self.schema);
+        self.kept_where(statement, decides, &altering, &Emitted::of(statement))
     }
 
     /// Reads a node the replica's trigger always holds, as
@@ -404,13 +404,13 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
     /// of `OLD` and `NEW` the trigger's own function reads in it, the
     /// helpers it calls, which run before it, the relations it names, and
     /// whether the function reads `FOUND`. Its reads decide an outcome when
-    /// `decides` says, those of `values` settle a value it writes, and the
-    /// replica's trigger holds it as `emitted` says.
+    /// `decides` says, those of `altering` alter what it writes where they miss
+    /// rows, and the replica's trigger holds it as `emitted` says.
     fn kept_where<N: Walk>(
         &mut self,
         node: &N,
         decides: bool,
-        values: &BTreeSet<String>,
+        altering: &BTreeSet<String>,
         emitted: &Emitted,
     ) -> Result<(), Error> {
         let written = written_relations(node);
@@ -430,7 +430,7 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
         for relation in relations {
             let columns = columns.remove(&relation).unwrap_or(Columns::Row);
             self.chain.reads.push(Read {
-                valued: values.contains(&relation),
+                alters: altering.contains(&relation),
                 relation,
                 columns,
                 through: names.clone(),
