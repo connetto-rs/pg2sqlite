@@ -100,7 +100,6 @@ fn every_helper_the_translation_adds_is_listed_with_its_kind() {
             helper("notes_pg2sqlite_reentries", Placement::Main, HelperKind::ReentryMarker),
             helper("notes_pg2sqlite_forwards", Placement::Main, HelperKind::ForwardingMarker),
             helper("notes_pg2sqlite_records", Placement::Main, HelperKind::TriggerRecords),
-            helper("notes_check_pg2sqlite_rows", Placement::Main, HelperKind::DeferredFirings),
             helper(
                 "note_bodies_search_pg2sqlite_fts_keys",
                 Placement::Main,

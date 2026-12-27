@@ -409,7 +409,7 @@ fn generated_prelude<'s, DB: crate::catalog::Catalog>(
         .any(definer::uses_stack)
         .then(|| ("the definer owner stack", definer::stack_table()));
     let deferred_queue = (!context.deferred_triggers().is_empty())
-        .then(deferred_constraint::queue_tables)
+        .then(|| deferred_constraint::queue_tables(translated.iter().flatten()))
         .into_iter()
         .flatten()
         .map(|statement| ("the deferred constraint check queue", statement));
@@ -476,6 +476,7 @@ fn finish_script(script: &mut Script, warnings: &mut Vec<crate::warnings::Transl
         .chain(script.connection.iter_mut().flatten())
         .chain(script.functions.iter_mut().map(|function| &mut function.body))
         .chain(script.before_commit.iter_mut())
+        .chain(script.pending_checks.iter_mut())
     {
         crate::impls::sqlite_precedence::group_operands(statement);
         crate::impls::sqlite_keywords::quote_reserved_identifiers(statement);
@@ -1961,6 +1962,13 @@ impl Pg2Sqlite {
         let initial_triggers = context.seed_table_triggers(initial_schema);
         trackers.shape_triggers.clone_from(&initial_triggers);
         context.settle_batch_triggers(statements, &initial_triggers);
+        let stamps = crate::impls::translator_impls::insert_stamp::find(
+            statements,
+            initial_schema,
+            &*snapshots.schema,
+            context,
+        )?;
+        context.set_insert_stamps(stamps);
 
         let mut warnings = Vec::new();
         let mut translated = Vec::with_capacity(statements.len());
@@ -2140,11 +2148,15 @@ impl Pg2Sqlite {
             attached,
             refusals,
         );
-        let before_commit = (!context.deferred_triggers().is_empty())
-            .then(deferred_constraint::drain)
-            .into_iter()
-            .collect();
-        let mut script = Script { setup: Vec::new(), files, connection, before_commit, functions };
+        let defers_checks = !context.deferred_triggers().is_empty();
+        let mut script = Script {
+            setup: Vec::new(),
+            files,
+            connection,
+            before_commit: defers_checks.then(deferred_constraint::drain).into_iter().collect(),
+            pending_checks: defers_checks.then(deferred_constraint::pending),
+            functions,
+        };
         finish_script(&mut script, &mut warnings);
         Ok((PreparedTranslation { script, warnings }, read))
     }

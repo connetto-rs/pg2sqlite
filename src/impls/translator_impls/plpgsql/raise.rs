@@ -7,7 +7,9 @@ use ::sqlstate::{SqlState, pg};
 use sqlparser::ast::{BinaryOperator, Expr, Ident, Statement, Value};
 use sqlparser_plpgsql::{
     condition::errcode,
-    embedded::{self, Condition, Raise, RaiseLevel, RaiseOption, RaiseOptionKind},
+    embedded::{
+        self, Block, Condition, If, Node, NodeKind, Raise, RaiseLevel, RaiseOption, RaiseOptionKind,
+    },
 };
 
 #[cfg(not(feature = "std"))]
@@ -22,6 +24,22 @@ use crate::{
 /// Why a `USING` option other than `ERRCODE` and `MESSAGE` is dropped.
 const UNCARRIED_OPTION: &str = "SQLite's RAISE(ABORT) reports a message alone, which carries the \
                                 SQLSTATE and the message and no other field of the error";
+
+/// Whether every path through `nodes` that does not return raises an error.
+pub(super) fn raises(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| {
+        match &node.kind {
+            NodeKind::Raise(raise) => raise.level == RaiseLevel::Exception,
+            NodeKind::Block(Block { statements, handlers, .. }) => {
+                handlers.is_empty() && raises(statements)
+            }
+            NodeKind::If(If { branches, otherwise }) => {
+                raises(otherwise) && branches.iter().all(|branch| raises(&branch.statements))
+            }
+            _ => false,
+        }
+    })
+}
 
 /// The statement a `RAISE` becomes, or `None` for a level that only reports
 /// a message, which a SQLite trigger has nowhere to send.
