@@ -52,6 +52,17 @@ impl Engines {
     /// Holds both engines to refusing `dml` with a message starting with
     /// `refusal`, or to accepting it when `None`, and to the same rows after.
     pub(super) fn agree(&mut self, dml: &str, refusal: Option<&str>) {
+        self.answer(dml, refusal, refusal);
+    }
+
+    /// Holds both engines to refusing `dml` through a constraint each declares
+    /// itself, `server` and `replica` being in their own messages, and to the
+    /// same rows after.
+    pub(super) fn constrained(&mut self, dml: &str, server: &str, replica: &str) {
+        self.answer(dml, Some(server), Some(replica));
+    }
+
+    fn answer(&mut self, dml: &str, on_server: Option<&str>, on_replica: Option<&str>) {
         let server = apply(self.postgres.connection(), dml).err().map(|error| error.to_string());
         let schema =
             Pg2Sqlite::default().sql(&self.batch).expect("parse").build_schema().expect("schema");
@@ -67,21 +78,30 @@ impl Engines {
             let message = postgres_error(&error).map(|refused| refused.message().to_owned());
             message.unwrap_or(error)
         });
-        for (engine, answer) in [("PostgreSQL", server), ("the replica", replica)] {
+        for (engine, answer, refusal) in
+            [("PostgreSQL", server, on_server), ("the replica", replica, on_replica)]
+        {
             match (refusal, &answer) {
                 (None, None) => {}
                 (Some(refusal), Some(answer)) if answer.contains(refusal) => {}
                 _ => panic!("{engine} answers {answer:?} to {dml}, not {refusal:?}"),
             }
         }
-        let rows = items::table.order(items::id);
+        // A key of another integer width decodes as one type.
+        let id = diesel::dsl::sql::<diesel::sql_types::Integer>("CAST(id AS INTEGER)");
+        let rows = items::table.order(items::id).select((id, items::tag, items::note));
         // The replica's view hides what the SELECT policies hide, as they do
         // from app.
         assert_eq!(
-            rows.load::<Row>(&mut self.sqlite).expect("read the replica"),
+            rows.clone().load::<Row>(&mut self.sqlite).expect("read the replica"),
             rows.load::<Row>(self.postgres.connection()).expect("read items"),
             "after {dml}"
         );
+    }
+
+    /// How many rows of `items` the replica holds.
+    pub(super) fn held(&mut self) -> i64 {
+        items::table.count().get_result(&mut self.sqlite).expect("count items")
     }
 }
 

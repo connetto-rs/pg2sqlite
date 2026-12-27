@@ -449,6 +449,39 @@ fn a_key_the_trigger_sets_is_stored() {
     engines.agree("INSERT INTO items VALUES (1, 'mine', NULL)");
 }
 
+/// `items` under a trigger assigning `value` to the key.
+fn keyed_by(value: &str) -> Engines {
+    let stamp = format!(
+        "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.id := {value}; RETURN NEW; END $$;"
+    );
+    let trigger = STAMPED.replace(" OR UPDATE OF tag", "");
+    Engines::new(&format!("{TABLE}{stamp}{trigger}"), options())
+}
+
+#[test]
+fn a_key_left_out_is_stamped_from_the_other_columns() {
+    let mut engines = keyed_by("length(NEW.note)");
+    assert!(engines.is_guarded());
+    engines.agree("INSERT INTO items (tag, note) VALUES ('a', 'four')");
+    engines.agree("INSERT INTO items (id, note) VALUES (9, 'three')");
+    let unkeyed = "INSERT INTO items (tag) VALUES ('a')";
+    for refused in
+        [apply(engines.postgres.connection(), unkeyed), engines.sqlite.batch_execute(unkeyed)]
+    {
+        let error = refused.expect_err("the trigger supplies no key").to_string();
+        assert!(error.contains("violates not-null constraint"), "{error}");
+    }
+    engines.agree_on_rows(unkeyed);
+}
+
+#[test]
+fn a_key_left_out_is_supplied_by_a_trigger_reading_it() {
+    let mut engines = keyed_by("coalesce(NEW.id, 7)");
+    engines.agree("INSERT INTO items (tag) VALUES ('a')");
+    engines.agree("INSERT INTO items (id, tag) VALUES (8, 'b')");
+}
+
 /// A function assigning `assignments` to a row of `items`, and its trigger.
 fn assigning(assignments: &str) -> String {
     format!(

@@ -412,6 +412,7 @@ mod test_varchar_cast;
 mod test_vector_dimensionless;
 mod test_view_output_names;
 mod test_view_tables;
+mod test_view_write_counts;
 mod test_views;
 mod test_volatile_variable_values;
 mod test_window_functions;

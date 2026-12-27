@@ -32,8 +32,12 @@
 //! stronger than discovering it at run time.
 
 use alloc::borrow::Cow;
+use core::ops::ControlFlow;
 
-use sql_traits::traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike};
+use sql_traits::{
+    traits::{DatabaseLike, ForeignKeyLike, TableLike, ViewLike},
+    utils::walk::walk_relations_mut,
+};
 use sqlparser::ast::{
     AlterTable, AlterTableOperation, AlterTableType, AlterType, AlterTypeOperation, AlterView,
     AlterViewOperation, BeginTransactionKind, BinaryOperator, CascadeOption, ColumnDef,
@@ -56,6 +60,7 @@ use crate::{
         },
         object_name::{
             append_suffix, last_ident, last_ident_value_or_display,
+            normalize_declared_relation_name_for_sqlite,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
             resolve_declared_table, resolve_declared_table_in, resolve_translation_table,
             sqlite_unqualified_object_name, stored_table_name, unqualify_own_columns,
@@ -72,7 +77,7 @@ use crate::{
             condition_injection::inject_condition_into_dml_statement,
             create_trigger::{TriggerRelation, written_trigger_relation},
             hidden_referenced_rows::{self, declared},
-            nulls_not_distinct::{companion_drops, table_companions},
+            nulls_not_distinct::{companion_drop, table_companions},
             off_replica::{self, OffReplica, Write},
             overlay,
             reentry::{self, MaintainedEvent},
@@ -514,6 +519,49 @@ fn drop_label(object_type: ObjectType) -> &'static str {
     }
 }
 
+/// Names the relation of `create_table` in the views and triggers of
+/// `statements`, its translation, with the database it lives in when a
+/// temporary relation of `schema` shadows it. An unqualified name reaches the
+/// temporary one.
+///
+/// # Errors
+///
+/// Propagates a name SQLite has no form for.
+fn qualify_shadowed<DB: sql_traits::traits::DatabaseLike>(
+    statements: &mut [Statement],
+    create_table: &sqlparser::ast::CreateTable,
+    schema: &DB,
+) -> Result<(), Error> {
+    let qualified = normalize_declared_relation_name_for_sqlite(
+        schema,
+        &create_table.name,
+        create_table.temporary,
+    )?;
+    if create_table.temporary || qualified.0.len() == 1 {
+        return Ok(());
+    }
+    let Some(shadowed) = last_ident(&qualified) else { return Ok(()) };
+    let qualify = |name: &mut ObjectName| {
+        if let [ObjectNamePart::Identifier(only)] = name.0.as_slice()
+            && only.value.eq_ignore_ascii_case(&shadowed.value)
+        {
+            *name = qualified.clone();
+        }
+    };
+    for statement in statements {
+        match statement {
+            Statement::CreateView(view) => qualify(&mut view.name),
+            Statement::CreateTrigger(trigger) => qualify(&mut trigger.table_name),
+            _ => continue,
+        }
+        let _: ControlFlow<()> = walk_relations_mut(statement, |name| {
+            qualify(name);
+            ControlFlow::Continue(())
+        });
+    }
+    Ok(())
+}
+
 fn translate_create_table<DB: sql_traits::traits::DatabaseLike>(
     create_table: &sqlparser::ast::CreateTable,
     schema: &DB,
@@ -676,7 +724,34 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     statements.extend(referenced_sides);
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
+    let table = last_ident_value_or_display(&create_table.name);
+    let is_written_through_view = statements.iter().any(|statement| {
+        matches!(statement, Statement::CreateTrigger(trigger)
+            if trigger.period == Some(TriggerPeriod::InsteadOf)
+                && last_ident_value_or_display(&trigger.table_name).eq_ignore_ascii_case(&table))
+    });
+    if is_written_through_view {
+        emit(uncounted_writes(table));
+    }
     Ok(statements)
+}
+
+/// The warning a table held as a view earns, whose writes SQLite does not
+/// count.
+fn uncounted_writes(table: String) -> crate::warnings::TranslationWarning {
+    crate::warnings::TranslationWarning::LossyDowngrade {
+        construct: "affected row count".to_owned(),
+        from: "the rows written".to_owned(),
+        to: "zero".to_owned(),
+        location: crate::warnings::DowngradeLocation::Object(
+            crate::warnings::DeclaredObject::Table { name: table },
+        ),
+        reason: "The replica holds the table as a view whose INSTEAD OF triggers do the write, \
+                 and SQLite leaves the rows such a trigger writes out of changes(). RETURNING on \
+                 the view answers every row the statement visits, those a policy keeps from \
+                 being written included. Read the rows back to learn what a write did."
+            .to_owned(),
+    }
 }
 
 /// Refuses a constraint of `create_table` judged on the stored row when the
@@ -2158,7 +2233,9 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
         }
         let mut translated: Vec<Statement> = match self {
             Self::CreateTable(create_table) => {
-                translate_create_table(create_table, schema, options, emit)?
+                let mut statements = translate_create_table(create_table, schema, options, emit)?;
+                qualify_shadowed(&mut statements, create_table, schema)?;
+                statements
             }
             Self::CreateIndex(create_index) => {
                 match role_access_for_object_name(&create_index.table_name, schema, options)? {
@@ -2381,14 +2458,18 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                         }
                         // SQLite drops one object per statement.
                         let mut statements = Vec::with_capacity(kept.len());
+                        let mut companions = Vec::new();
                         for name in kept.iter() {
+                            let emitted =
+                                normalize_schema_qualified_object_name_for_sqlite(schema, name)?;
+                            companions.extend(companion_drop(name, &emitted, written));
                             statements.push(ast_builder::drop_object(
                                 *object_type,
-                                normalize_schema_qualified_object_name_for_sqlite(schema, name)?,
+                                emitted,
                                 *if_exists,
                             ));
                         }
-                        statements.extend(companion_drops(&kept, written));
+                        statements.extend(companions);
                         statements
                     }
                     // These never reached the output, so a drop removes nothing

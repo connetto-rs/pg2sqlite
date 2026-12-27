@@ -24,7 +24,8 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         ColumnDef, ColumnOption, CreateTable, CreateTrigger, Expr, ForeignKeyConstraint,
-        FunctionSecurity, ObjectName, ReferentialAction, Statement, TriggerEvent, TriggerPeriod,
+        FunctionSecurity, ObjectName, ReferentialAction, SelectItem, SetExpr, Statement,
+        TriggerEvent, TriggerPeriod,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -913,16 +914,6 @@ pub(crate) fn marked<DB: sql_traits::traits::DatabaseLike>(
     function: &str,
     options: &TranslationContext<'_, DB>,
 ) -> Vec<Statement> {
-    let call = |step: i64| {
-        crate::impls::ast_builder::select_expression_statement(
-            crate::impls::function_helpers::simple_function_expr(
-                function,
-                vec![crate::impls::function_helpers::integer_literal(step)],
-                None,
-            ),
-            None,
-        )
-    };
     let mut marked = Vec::with_capacity(statements.len() + 2);
     let mut open = false;
     for statement in statements {
@@ -930,13 +921,37 @@ pub(crate) fn marked<DB: sql_traits::traits::DatabaseLike>(
             matches!(statement, Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))
                 && !super::translator_impls::body_storage::is_internal_write(&statement, options);
         if writes != open {
-            marked.push(call(if writes { 1 } else { -1 }));
+            marked.push(mark(function, if writes { 1 } else { -1 }));
             open = writes;
         }
         marked.push(statement);
     }
     if open {
-        marked.push(call(-1));
+        marked.push(mark(function, -1));
     }
     marked
+}
+
+/// `SELECT function(step)`.
+fn mark(function: &str, step: i64) -> Statement {
+    crate::impls::ast_builder::select_expression_statement(
+        crate::impls::function_helpers::simple_function_expr(
+            function,
+            vec![crate::impls::function_helpers::integer_literal(step)],
+            None,
+        ),
+        None,
+    )
+}
+
+/// Whether `closing` ends a run of writes [`marked`] put between calls and
+/// `opening` begins another under the same function.
+pub(crate) fn reopens(closing: &Statement, opening: &Statement) -> bool {
+    let Statement::Query(query) = opening else { return false };
+    let SetExpr::Select(select) = query.body.as_ref() else { return false };
+    let [SelectItem::UnnamedExpr(Expr::Function(call))] = select.projection.as_slice() else {
+        return false;
+    };
+    let function = crate::impls::object_name::last_ident_value_or_display(&call.name);
+    *opening == mark(&function, 1) && *closing == mark(&function, -1)
 }

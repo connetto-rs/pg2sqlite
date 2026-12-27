@@ -80,6 +80,36 @@ GRANT SELECT ON sealed TO alice;";
 const SEARCH: &str = "SELECT id FROM docs \
      WHERE to_tsvector('english', body) @@ to_tsquery('english', 'secret')";
 
+/// A role refused the columns of one index still reads the other one.
+#[test]
+fn each_full_text_index_is_refused_for_its_own_columns() {
+    let declared = "
+CREATE TABLE letters (id INT PRIMARY KEY, title TEXT, body TEXT);
+CREATE INDEX letters_title ON letters USING GIN (to_tsvector('english', title));
+CREATE INDEX letters_body ON letters USING GIN (to_tsvector('english', body));
+GRANT SELECT ON letters TO alice;
+GRANT SELECT (id, title) ON letters TO bob;";
+    let mut connection = replica(declared);
+    deliver(&mut connection, "INSERT INTO letters VALUES (1, 'open', 'sealed')");
+    let search = |column: &str, word: &str| {
+        translated(
+            declared,
+            &format!(
+                "SELECT id FROM letters \
+                 WHERE to_tsvector('english', {column}) @@ to_tsquery('english', '{word}')"
+            ),
+        )
+    };
+    let (title, body) = (search("title", "open"), search("body", "sealed"));
+    authorize(&mut connection, "alice");
+    assert_eq!((rows(&mut connection, &title), rows(&mut connection, &body)), (1, 1));
+    authorize(&mut connection, "bob");
+    assert_eq!(rows(&mut connection, &title), 1);
+    for refused in [body.as_str(), "SELECT rowid FROM letters_body_fts"] {
+        query(&mut connection, refused, []).expect_err(refused);
+    }
+}
+
 /// `sql` translated against the schema `declared` leaves.
 fn later(declared: &str, sql: &str) -> Vec<String> {
     let schema = batch(declared).batch().build_schema().expect("schema");
@@ -124,14 +154,26 @@ fn docs() -> SqliteConnection {
 fn a_role_reads_no_index_holding_a_column_it_may_not_read() {
     let mut connection = docs();
     let reads = [
-        ("docs", "SELECT count(*) FROM docs_fts".to_owned()),
-        ("docs", "SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'secret'".to_owned()),
-        ("docs", "SELECT body FROM docs_fts".to_owned()),
-        ("docs", "SELECT id FROM docs WHERE id IN (SELECT rowid FROM docs_fts('secret'))".into()),
-        ("docs", "WITH kept AS (SELECT * FROM docs_fts) SELECT count(*) FROM kept".to_owned()),
+        ("docs", "SELECT count(*) FROM docs_search_fts".to_owned()),
+        (
+            "docs",
+            "SELECT rowid FROM docs_search_fts WHERE docs_search_fts MATCH 'secret'".to_owned(),
+        ),
+        ("docs", "SELECT body FROM docs_search_fts".to_owned()),
+        (
+            "docs",
+            "SELECT id FROM docs WHERE id IN (SELECT rowid FROM docs_search_fts('secret'))".into(),
+        ),
+        (
+            "docs",
+            "WITH kept AS (SELECT * FROM docs_search_fts) SELECT count(*) FROM kept".to_owned(),
+        ),
         ("docs", translated(DOCS, SEARCH)),
         ("docs", "SELECT id FROM found_as_caller".to_owned()),
-        ("pages", "SELECT rowid FROM pages_fts WHERE pages_fts MATCH 'secret'".to_owned()),
+        (
+            "pages",
+            "SELECT rowid FROM pages_search_fts WHERE pages_search_fts MATCH 'secret'".to_owned(),
+        ),
         ("sealed", "SELECT count(*) FROM sealed".to_owned()),
     ];
     authorize(&mut connection, "alice");
@@ -156,7 +198,7 @@ fn a_role_reads_what_its_columns_and_an_owner_s_search_answer() {
             ("SELECT id FROM found", 1),
             ("SELECT slug FROM found_pages", 1),
             ("SELECT title FROM docs", 2),
-            ("SELECT key_slug FROM pages_pg2sqlite_fts_keys", 2),
+            ("SELECT key_slug FROM pages_search_pg2sqlite_fts_keys", 2),
         ] {
             assert_eq!(rows(&mut connection, read), expected, "{role}: {read}");
         }
@@ -264,7 +306,7 @@ fn a_source_may_not_take_the_name_of_the_search() {
         "WITH pg2sqlite_full_text_search AS (SELECT id FROM docs) \
          SELECT id FROM pg2sqlite_full_text_search",
         "SELECT id FROM docs WHERE id IN (WITH \"PG2SQLITE_full_text_search\" AS \
-         (SELECT rowid FROM docs_fts) SELECT * FROM \"PG2SQLITE_full_text_search\")",
+         (SELECT rowid FROM docs_search_fts) SELECT * FROM \"PG2SQLITE_full_text_search\")",
         "INSERT INTO docs (id) WITH pg2sqlite_full_text_search AS (SELECT 9 AS id) \
          SELECT id FROM pg2sqlite_full_text_search",
     ] {
@@ -395,5 +437,6 @@ fn a_second_connection_serves_every_role_over_an_attached_table() {
     run(&mut second, script.connect().expect("connects").map(ToString::to_string).collect());
     assert_each_role_holds_its_row(&mut second);
     authorize(&mut second, "bob");
-    query(&mut second, "SELECT body FROM shared.notes_fts", []).expect_err("an attached index");
+    query(&mut second, "SELECT body FROM shared.notes_search_fts", [])
+        .expect_err("an attached index");
 }

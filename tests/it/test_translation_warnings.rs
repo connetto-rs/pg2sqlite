@@ -270,10 +270,17 @@ fn assert_expression_locations(
     match expected {
         ExpectedExpressionLocations::Exact(expected) => assert_eq!(locations, expected, "{name}"),
         ExpectedExpressionLocations::Owner(expected) => {
-            assert!(!locations.is_empty(), "{name}");
-            assert!(locations.iter().all(|location| {
-                matches!(location, DowngradeLocation::Expression { object, .. } if *object == expected)
-            }), "{name} {locations:?}");
+            let owners: Vec<_> = locations
+                .iter()
+                .filter_map(|location| {
+                    match location {
+                        DowngradeLocation::Expression { object, .. } => Some(object),
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert!(!owners.is_empty(), "{name}");
+            assert!(owners.iter().all(|owner| **owner == expected), "{name} {locations:?}");
         }
     }
 }

@@ -106,6 +106,9 @@ mod parity_numeric;
 #[path = "gauntlet/parity_query.rs"]
 mod parity_query;
 
+#[path = "gauntlet/parity_shadowed_tables.rs"]
+mod parity_shadowed_tables;
+
 #[path = "gauntlet/parity_index_names.rs"]
 mod parity_index_names;
 
@@ -142,6 +145,9 @@ mod parity_uuid_text;
 
 #[path = "gauntlet/parity_fts_columns.rs"]
 mod parity_fts_columns;
+
+#[path = "gauntlet/parity_fts_indexes.rs"]
+mod parity_fts_indexes;
 
 #[path = "gauntlet/parity_fts_keys.rs"]
 mod parity_fts_keys;

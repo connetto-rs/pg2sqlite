@@ -8,11 +8,11 @@
 use alloc::borrow::Cow;
 
 use sql_traits::{
-    traits::{ColumnCollation, ColumnLike, IndexLike, TableLike},
-    utils::identifier_resolution::identifiers_match,
+    traits::{ColumnCollation, ColumnLike, IndexLike, TableIndexLike, TableLike},
+    utils::identifier_resolution::{identifiers_match, is_temporary_schema},
 };
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, CreateIndex, CreateTable, Expr, IndexColumn,
+    ColumnDef, ColumnOption, ColumnOptionDef, CreateIndex, CreateTable, Expr, Ident, IndexColumn,
     NullsDistinctOption, ObjectName, ObjectNamePart, ObjectType, OrderByExpr, OrderByOptions,
     Statement, TableConstraint, UniqueConstraint,
 };
@@ -22,6 +22,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        ast_builder,
         expr_helpers::is_null,
         function_helpers::{integer_literal, simple_function_expr},
         object_name::{
@@ -231,41 +232,50 @@ pub(crate) fn companion_index<DB: sql_traits::traits::DatabaseLike>(
     })))
 }
 
-/// Drops of the companions of the `NULLS NOT DISTINCT` indexes `names` reach.
-pub(crate) fn companion_drops<DB: sql_traits::traits::DatabaseLike>(
-    names: &[ObjectName],
+/// The drop of the companion of the `NULLS NOT DISTINCT` index `name` reaches
+/// in `schema`, `None` when it reaches no such index. `emitted` is the name
+/// the index itself is dropped by.
+pub(crate) fn companion_drop<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    emitted: &ObjectName,
     schema: &DB,
-) -> Vec<Statement> {
-    names
-        .iter()
-        .filter_map(last_ident)
-        .filter_map(|written| {
-            schema.indexes().find_map(|index| {
-                let stored = index.name()?;
-                (index.is_unique()
-                    && !index.nulls_distinct()
-                    && identifiers_match(
-                        stored,
-                        index.name_is_quoted(),
-                        &written.value,
-                        written.quote_style.is_some(),
-                    ))
-                .then(|| {
-                    Statement::Drop {
-                        object_type: ObjectType::Index,
-                        // An index whose keys cannot be NULL has no companion.
-                        if_exists: true,
-                        names: vec![single_name(&companion_name(stored))],
-                        cascade: false,
-                        restrict: false,
-                        purge: false,
-                        temporary: false,
-                        table: None,
-                    }
-                })
+) -> Option<Statement> {
+    let written = last_ident(name)?;
+    let namesakes = || {
+        schema.indexes().filter(|index| {
+            index.name().is_some_and(|stored| {
+                identifiers_match(
+                    stored,
+                    index.name_is_quoted(),
+                    &written.value,
+                    written.quote_style.is_some(),
+                )
             })
         })
-        .collect()
+    };
+    let is_temporary = |index: &DB::Index| index.table(schema).is_temporary();
+    // An unqualified name reaches a temporary index first.
+    let temporary = match name.0.as_slice() {
+        [namespace, _, ..] => {
+            namespace.as_ident().is_some_and(|namespace| {
+                is_temporary_schema(&namespace.value, namespace.quote_style.is_some())
+            })
+        }
+        _ => namesakes().any(is_temporary),
+    };
+    let index = namesakes().find(|index| is_temporary(index) == temporary)?;
+    if !index.is_unique() || index.nulls_distinct() {
+        return None;
+    }
+    let companion = ObjectNamePart::Identifier(quoted_ident(&companion_name(index.name()?)));
+    let mut parts = emitted.0.clone();
+    parts.pop();
+    if temporary && parts.is_empty() {
+        parts.push(ObjectNamePart::Identifier(Ident::new("temp")));
+    }
+    parts.push(companion);
+    // An index whose keys cannot be NULL has no companion.
+    Some(ast_builder::drop_object(ObjectType::Index, ObjectName(parts), true))
 }
 
 fn companion_name(name: &str) -> String {

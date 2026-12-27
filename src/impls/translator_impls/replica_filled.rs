@@ -21,8 +21,8 @@ use sql_traits::{
     traits::{CheckConstraintLike, ColumnLike, TableLike},
 };
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, CreateTable, CreateTrigger, DropTrigger, Ident, ObjectType, Statement,
-    TriggerPeriod,
+    ColumnDef, ColumnOption, CreateTable, CreateTrigger, DropTrigger, Expr, Ident, ObjectType,
+    Statement, TriggerPeriod,
 };
 
 #[cfg(not(feature = "std"))]
@@ -44,6 +44,7 @@ use crate::{
             reentry::MaintainedEvent,
             rls::{judges_stored_row, prefixed_column_expr},
             statement::negate,
+            supplied_key::{SuppliedKey, is_placeholder, supplied_keys_of},
             trigger_slots::TableKey,
         },
     },
@@ -59,6 +60,8 @@ pub(crate) struct Filled {
     /// Whether a policy judges the stored row, so that every constraint waits
     /// for it.
     after_policies: bool,
+    /// The primary key columns an insert may leave to a trigger.
+    supplied: Vec<SuppliedKey>,
 }
 
 impl Filled {
@@ -102,7 +105,8 @@ impl Filled {
             }
             filled.extend(computed);
         }
-        Ok(Self { columns: filled, after_policies })
+        let supplied = supplied_keys_of(create_table, schema, options)?;
+        Ok(Self { columns: filled, after_policies, supplied })
     }
 
     /// Whether a constraint reading `columns` is judged on the stored row.
@@ -139,7 +143,7 @@ impl Filled {
         let taken =
             check_slots(create_table, |check| self.judges_stored(&checked.reads(&check.expr)));
         let not_null = self.not_null(create_table);
-        if taken.is_empty() && not_null.is_empty() {
+        if taken.is_empty() && not_null.is_empty() && self.supplied.is_empty() {
             return Ok((Cow::Borrowed(create_table), Vec::new()));
         }
 
@@ -174,31 +178,33 @@ impl Filled {
         }
         for (column_index, option_index) in not_null {
             let column = &create_table.columns[column_index].name;
-            constraints.push(TriggerConstraint {
-                // PostgreSQL's name for the constraint.
-                name: format!("{relation}_{}_not_null", column.value),
-                message: crate::write_guard::not_null_violation(&column.value, relation),
-                broken: is_null(prefixed_column_expr("NEW", &column.value)),
-                reads: vec![column.clone()],
-                insert: Enforced::Always,
-                update: Enforced::Always,
-                judged: Judged::Stored,
-                is_check: false,
-            });
+            let broken = is_null(prefixed_column_expr("NEW", &column.value));
+            constraints.push(stored_not_null(column.clone(), relation, broken));
             slots.push(Slot::Column(column_index, option_index));
+        }
+        for key in &self.supplied {
+            let Some(placeholder) = key.placeholder.clone() else { continue };
+            let broken = is_placeholder(prefixed_column_expr("NEW", &key.column), placeholder);
+            constraints.push(stored_not_null(Ident::new(&key.column), relation, broken));
         }
         Ok((Cow::Owned(without(create_table, slots)), constraints))
     }
 
     /// The slots of each `NOT NULL` of `create_table` judged on the stored
-    /// row, never that of its primary key.
+    /// row, never that of its primary key, nor that of a supplied key, which
+    /// takes its placeholder through it.
     fn not_null(&self, create_table: &CreateTable) -> Vec<(usize, usize)> {
         create_table
             .columns
             .iter()
             .enumerate()
             .filter(|(_, column)| {
-                self.judges_stored(core::slice::from_ref(&column.name)) && !is_primary_key(column)
+                self.judges_stored(core::slice::from_ref(&column.name))
+                    && !is_primary_key(column)
+                    && !self.supplied.iter().any(|key| {
+                        key.placeholder.is_some()
+                            && key.column.eq_ignore_ascii_case(&column.name.value)
+                    })
             })
             .filter_map(|(column_index, column)| {
                 column
@@ -208,6 +214,22 @@ impl Filled {
                     .map(|option_index| (column_index, option_index))
             })
             .collect()
+    }
+}
+
+/// The `NOT NULL` of `column` of `relation`, judged on the stored row, which
+/// `broken` holds for where it is violated.
+fn stored_not_null(column: Ident, relation: &str, broken: Expr) -> TriggerConstraint {
+    TriggerConstraint {
+        // PostgreSQL's name for the constraint.
+        name: format!("{relation}_{}_not_null", column.value),
+        message: crate::write_guard::not_null_violation(&column.value, relation),
+        broken,
+        reads: vec![column],
+        insert: Enforced::Always,
+        update: Enforced::Always,
+        judged: Judged::Stored,
+        is_check: false,
     }
 }
 
@@ -253,7 +275,7 @@ pub(crate) fn filled_on<DB: sql_traits::traits::DatabaseLike>(
 /// # Errors
 ///
 /// Fails as `answer` does.
-fn for_each_role<DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn for_each_role<DB: sql_traits::traits::DatabaseLike>(
     key: &TableKey,
     options: &TranslationContext<'_, DB>,
     mut answer: impl FnMut(&TranslationContext<'_, DB>) -> Result<(), Error>,
