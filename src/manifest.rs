@@ -263,12 +263,9 @@ pub enum HelperKind {
     ForwardingMarker,
     /// The per-row records a framed `AFTER UPDATE` trigger reads.
     TriggerRecords,
-    /// The firings one `DEFERRABLE INITIALLY DEFERRED` constraint trigger
-    /// queued, with the `OLD` and `NEW` values its body reads.
-    DeferredFirings,
-    /// The queue of deferred constraint trigger firings not yet checked,
-    /// which [`Script::before_commit`](crate::script::Script::before_commit)
-    /// drains.
+    /// The queue of deferred constraint trigger firings not yet checked, each
+    /// with the `OLD` and `NEW` values its body reads, which
+    /// [`Script::before_commit`](crate::script::Script::before_commit) drains.
     DeferredChecks,
     /// The always empty table a queued firing's deferred foreign key names,
     /// so a commit fails while a firing is still queued.
