@@ -2182,6 +2182,91 @@ fn a_check_judges_a_definer_body_as_its_owner() {
     }
 }
 
+/// [`drawing`] with the functions `acting()`, reading the current role, and
+/// `outer_acting()`, calling it.
+fn drawing_the_role(columns: &str, body: &str) -> String {
+    format!(
+        "CREATE FUNCTION acting() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT current_user::TEXT $$;
+         CREATE FUNCTION outer_acting() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT acting() $$;
+         {}",
+        drawing(columns, body)
+    )
+}
+
+#[test]
+fn a_check_calling_a_function_that_reads_the_role_judges_the_writer() {
+    let body = "INSERT INTO t VALUES (1)";
+    let own_write = "INSERT INTO log (id) VALUES (2)";
+    for (check, accepted, refused) in [
+        ("who TEXT, CHECK (acting() = 'own')", body, own_write),
+        ("who TEXT CHECK (outer_acting() = 'own')", body, own_write),
+        ("who TEXT, CHECK (acting() = 'alice')", own_write, body),
+    ] {
+        let mut connection = replica(&drawing_the_role(check, LOG_THE_ID));
+        act_as(Some("alice"));
+        execute(&mut connection, accepted, []).unwrap_or_else(|error| panic!("{error}\n{check}"));
+        let message = refused_write(&mut connection, refused);
+        assert!(message.contains("violates check constraint"), "{check}: {message}");
+        assert_eq!(count(&mut connection, "SELECT count(*) FROM log"), 1, "{check}");
+    }
+}
+
+#[test]
+fn a_definer_body_calling_a_function_that_reads_the_role_reads_its_owner() {
+    for (columns, body) in [
+        ("who TEXT", "INSERT INTO log VALUES (NEW.id, acting());"),
+        ("who TEXT", "INSERT INTO log VALUES (NEW.id, outer_acting());"),
+        ("who TEXT DEFAULT acting()", LOG_THE_ID),
+    ] {
+        let mut connection = replica(&drawing_the_role(columns, body));
+        act_as(Some("alice"));
+        execute(&mut connection, "INSERT INTO t VALUES (1)", [])
+            .unwrap_or_else(|error| panic!("{error}\n{body}"));
+        let who: String = query_value(&mut connection, "SELECT who FROM log", []).expect("a row");
+        assert_eq!(who, "own", "{columns} {body}");
+    }
+}
+
+#[test]
+fn a_definer_body_calling_a_function_that_counts_the_rows_of_the_role_counts_its_owners() {
+    let sql = format!(
+        "{} CREATE TABLE held (id INT PRIMARY KEY, owned_by TEXT);
+         GRANT SELECT, INSERT ON held TO alice, bob, own;
+         CREATE FUNCTION held_rows() RETURNS BIGINT LANGUAGE sql STABLE
+           AS $$ SELECT count(*) FROM held WHERE owned_by = current_user $$;",
+        drawing("who TEXT", "INSERT INTO log VALUES (NEW.id, held_rows()::TEXT);")
+    );
+    let mut connection = replica(&sql);
+    act_as(Some("alice"));
+    for write in
+        ["INSERT INTO held VALUES (1, 'own'), (2, 'own'), (3, 'alice')", "INSERT INTO t VALUES (1)"]
+    {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM log WHERE who = '2'"), 1);
+}
+
+#[test]
+fn a_key_action_checks_a_function_that_reads_the_role_as_the_table_owner() {
+    let sql = format!(
+        "CREATE FUNCTION acting() RETURNS TEXT LANGUAGE sql STABLE
+           AS $$ SELECT current_user::TEXT $$;
+         {}",
+        checked_action("ON DELETE SET NULL", "coalesce(p, 0) = 1 OR acting() = 'own'")
+    );
+    let mut connection = replica(&sql);
+    act_as(Some("alice"));
+    for write in ["INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1, 1)"] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    let refused = refused_write(&mut connection, "UPDATE c SET p = NULL");
+    assert!(refused.contains("violates check constraint"), "{refused}");
+    execute(&mut connection, "DELETE FROM p", []).expect("the action writes as own");
+    assert_eq!(count(&mut connection, "SELECT count(*) FROM c WHERE p IS NULL"), 1);
+}
+
 #[test]
 fn a_check_added_with_a_column_is_refused_where_a_body_writes_as_its_owner() {
     let added = |check: &str| {
