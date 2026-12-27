@@ -34,6 +34,7 @@ use crate::{
         role_set::{RoleSet, for_roles},
         shared_helpers::ColumnRewrites,
     },
+    sqlstate::message_prefix,
     traits::translator::TranslatorWithContext,
 };
 
@@ -167,13 +168,17 @@ fn maintained_writes<DB: sql_traits::traits::DatabaseLike>(
     Ok(statements)
 }
 
-/// `writes`, or the abort raising PostgreSQL's message where they are denied.
+/// `writes`, or the abort raising PostgreSQL's error where they are denied.
 fn or_denial(
     writes: Result<Vec<Statement>, crate::errors::Error>,
 ) -> Result<Vec<Statement>, crate::errors::Error> {
     writes.or_else(|error| {
         match error.denial() {
-            Some(message) => Ok(vec![ast_builder::raise_statement("ABORT", Some(message), None)]),
+            Some(message) => {
+                let message =
+                    format!("{}{message}", message_prefix(sqlstate::pg::INSUFFICIENT_PRIVILEGE));
+                Ok(vec![ast_builder::raise_statement("ABORT", Some(&message), None)])
+            }
             None => Err(error),
         }
     })
