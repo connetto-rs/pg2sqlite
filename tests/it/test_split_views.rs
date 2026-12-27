@@ -257,6 +257,48 @@ fn a_view_over_the_view_reads_and_writes_each_roles_rows() {
     }
 }
 
+/// PostgreSQL hands an `INSTEAD OF` trigger every write it takes, those through
+/// a view above that was there first included.
+#[test]
+fn an_instead_of_trigger_below_reaches_a_split_view_created_before_it() {
+    let shown = "CREATE TABLE asked (resource INTEGER PRIMARY KEY, shouted TEXT);
+         GRANT ALL ON asked TO alice, bob, mover;
+         CREATE VIEW shown WITH (security_invoker = true) AS
+           SELECT id AS resource, parent_id, note || '!' AS shouted FROM resources;
+         ALTER VIEW shown OWNER TO mover;
+         GRANT ALL ON shown TO alice, bob;";
+    let near = "CREATE VIEW near WITH (check_option = cascaded) AS
+           SELECT resource, parent_id, shouted FROM shown WHERE parent_id < 9;
+         ALTER VIEW near OWNER TO mover;
+         GRANT SELECT, INSERT, UPDATE ON near TO alice, bob;";
+    let trigger = "CREATE FUNCTION ask() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO asked VALUES (NEW.resource, NEW.shouted); RETURN NEW; END $$;
+         CREATE TRIGGER ask INSTEAD OF INSERT ON shown
+             FOR EACH ROW EXECUTE FUNCTION ask();";
+    // SQLite's order among the triggers of one table and event is what counts.
+    let [early, late] = [(trigger, near), (near, trigger)].map(|(first, second)| {
+        let mut connection = replica(&format!("{shown}{first}{second}"));
+        assert_eq!(
+            count(&mut connection, "SELECT count(*) FROM sqlite_schema WHERE name = 'near_rls'"),
+            1
+        );
+        authorize(&mut connection, "alice");
+        execute(&mut connection, "INSERT INTO shown VALUES (1, 3, 'direct')", [])
+            .unwrap_or_else(|error| panic!("{error}"));
+        connection.remove_authorizer();
+        let taken = "SELECT resource || shouted AS value FROM asked ORDER BY resource";
+        assert_eq!(rows(&mut connection, taken), "1direct");
+        rows(
+            &mut connection,
+            "SELECT sql AS value FROM sqlite_schema
+             WHERE type = 'trigger' AND tbl_name IN ('near', 'near_rls')
+             ORDER BY tbl_name, name LIKE '%_view_insert%', rowid",
+        )
+    });
+    assert_eq!(late, early);
+    assert!(late.contains("near_view_insert"), "{late}");
+}
+
 /// `bob` may not read `resource_moves`, so the view over it reaches him from
 /// the server, and `alice` computes it over rows she receives.
 #[test]

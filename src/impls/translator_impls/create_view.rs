@@ -165,6 +165,19 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
         })
     }
 
+    /// The definition of `view`, called `name`, as the schema stores it, read
+    /// from the temporary schema when `temporary`.
+    fn stored(view: &'a DB::View, name: &'a dyn core::fmt::Display, temporary: bool) -> Self {
+        Self {
+            name,
+            query: view.definition(),
+            stored: Some(view),
+            temporary,
+            security_invoker: view.is_security_invoker(),
+            security_barrier: view.is_security_barrier(),
+        }
+    }
+
     /// The owner of a view no acting role may read or write, the role
     /// PostgreSQL then evaluates it as whenever a body reads it. `None` for a
     /// view an acting role reaches itself, and for one reading as its caller.
@@ -250,6 +263,22 @@ pub(super) fn checked_body<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
     let source = Source::declared(view, options.written_schema().unwrap_or(schema), schema)?;
+    let body = body(&source, schema, options, true, &mut |_| {})?;
+    Ok(body.unfiltered.then_some(body.query))
+}
+
+/// [`checked_body`] of `view` as the schema stores it.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+pub(super) fn stored_checked_body<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Query>, Error> {
+    let name = view.view_name();
+    let source = Source::stored(view, &name, view.is_temporary());
     let body = body(&source, schema, options, true, &mut |_| {})?;
     Ok(body.unfiltered.then_some(body.query))
 }
@@ -423,14 +452,7 @@ pub(super) fn view_rows<DB: sql_traits::traits::DatabaseLike>(
         ViewShape::Table(_) | ViewShape::Off => return Ok(None),
     };
     let name = view.view_name();
-    let source = Source {
-        name: &name,
-        query: view.definition(),
-        stored: Some(view),
-        temporary,
-        security_invoker: view.is_security_invoker(),
-        security_barrier: view.is_security_barrier(),
-    };
+    let source = Source::stored(view, &name, temporary);
     let computing = split.as_ref().map(|roles| roles.computing(options));
     let mut body =
         body(&source, schema, computing.as_ref().unwrap_or(options), checked, &mut |_| {})?;

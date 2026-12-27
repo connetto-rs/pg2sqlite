@@ -1790,7 +1790,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         view: &str,
         fires: impl Fn(&sqlparser::ast::TriggerEvent) -> bool,
     ) -> bool {
-        self.catalogs.table_triggers.iter().any(|trigger| {
+        self.live_table_triggers().iter().any(|trigger| {
             trigger.period == Some(sqlparser::ast::TriggerPeriod::InsteadOf)
                 && trigger.table.name == view
                 && trigger.events.iter().any(&fires)

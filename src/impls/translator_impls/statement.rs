@@ -164,6 +164,7 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
         }
         return Ok(());
     }
+    let mut rewritten = super::view_triggers::rewritten_by(create_trigger, schema, options)?;
     firing_besides(left.as_ref(), never.as_ref(), options, |options| {
         if super::deferred_constraint::is_deferred(create_trigger) {
             statements.extend(super::deferred_constraint::translate(
@@ -174,7 +175,7 @@ fn append_translated_create_trigger_statements<DB: sql_traits::traits::DatabaseL
             )?);
             return Ok(());
         }
-        statements.extend(super::view_triggers::superseded(create_trigger, schema, options)?);
+        statements.append(&mut rewritten);
         for (maybe_drop_trigger, translated_trigger) in
             create_trigger.translate_with_warnings(schema, options, emit)?
         {
@@ -393,22 +394,9 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
     if let Some((roles, view, name)) = &split {
         let rows = core::mem::replace(&mut *translated.query, ast_builder::values(Vec::new()));
         *translated.query = roles.rows(*view, rows, schema, options)?;
-        let table = ViewTable::of(*view, schema)?;
-        let split = (&roles.delivered, true);
-        let made = table.statements(*view, name, split, schema, options, emit)?;
-        let columns = made.iter().find_map(|statement| {
-            match statement {
-                Statement::CreateTable(created) => Some(created.columns.clone()),
-                _ => None,
-            }
-        });
-        delivered = Some(DeliveredRows {
-            roles,
-            name,
-            columns: columns.unwrap_or(table.columns),
-            key: table.key,
-        });
+        let (made, rows) = DeliveredRows::of(*view, roles, name, schema, options, emit)?;
         statements.extend(made);
+        delivered = Some(rows);
     }
     let triggers = match declared {
         Some(view) => {
@@ -2436,7 +2424,7 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                     &drop_trigger.trigger_name,
                     drop_trigger.table_name.as_ref().map(super::trigger_slots::table_key).as_ref(),
                 );
-                vec![Statement::DropTrigger(sqlparser::ast::DropTrigger {
+                let mut statements = vec![Statement::DropTrigger(sqlparser::ast::DropTrigger {
                     if_exists: drop_trigger.if_exists || left_out,
                     trigger_name: match &drop_trigger.table_name {
                         Some(table) => {
@@ -2455,7 +2443,11 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                     },
                     table_name: None, // SQLite doesn't use ON table_name
                     option: None,     // SQLite doesn't support CASCADE/RESTRICT
-                })]
+                })];
+                if let Some(table) = &drop_trigger.table_name {
+                    statements.extend(super::view_triggers::restored_on(table, schema, options)?);
+                }
+                statements
             }
             // Outcome 3, warn and drop. Grouped by the reason each drop cannot
             // change a result.
