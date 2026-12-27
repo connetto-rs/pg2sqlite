@@ -42,8 +42,8 @@ use crate::{
         expr_helpers::is_null,
         object_name::{last_ident_value_or_display, reads_column, resolve_declared_table},
         translator_impls::{
-            check_triggers::{Enforced, Judged, TriggerConstraint, and},
-            clock_check::{constraint_name, read_through_new, reads_clock},
+            check_triggers::{CheckedTable, Enforced, Judged, TriggerConstraint, and},
+            clock_check::{constraint_name, reads_clock},
             column_option::warn_no_inherit_dropped,
             create_trigger::{merge_conditions, translate_when},
             key_derived::ServerFilled,
@@ -53,7 +53,6 @@ use crate::{
         },
     },
     options::TranslationContext,
-    traits::translator::TranslatorWithContext,
     warnings::{TranslationWarning, WarningSink},
 };
 
@@ -73,11 +72,9 @@ type Firing<'f> = Option<Vec<(&'f str, Expr)>>;
 /// answers the triggers enforcing them on the writes those triggers do not
 /// fire on.
 ///
-/// `stored` is the table as `written` holds it, `schema`, the batch's, holds
-/// the triggers' functions, and `written`, the schema the statement was
-/// written against, the table's checks with the names PostgreSQL gives them.
-/// `relation` is the table's name as PostgreSQL reports it. `options` is the
-/// table's scope, which every check reads its columns from.
+/// `stored` is the table as the schema the statement was written against
+/// holds it, `schema`, the batch's, holds the triggers' functions, and
+/// `relation` is the table's name as PostgreSQL reports it.
 ///
 /// # Errors
 ///
@@ -88,15 +85,16 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     create_table: &'t CreateTable,
     (stored, relation): (Option<&DB::Table>, &str),
     held_checks: &mut [Option<&DB::CheckConstraint>],
-    (schema, written): (&DB, &DB),
-    options: &TranslationContext<'_, DB>,
+    checked: &CheckedTable<'_, '_, DB>,
+    schema: &DB,
     emit: WarningSink<'_>,
 ) -> Result<(Cow<'t, CreateTable>, Vec<TriggerConstraint>), Error> {
+    let CheckedTable { columns, written, options, .. } = checked;
+    let (written, options) = (*written, *options);
     let filled = server_filled(create_table, schema, options)?;
     if filled.is_empty() {
         return Ok((Cow::Borrowed(create_table), Vec::new()));
     }
-    let columns: Vec<&Ident> = create_table.columns.iter().map(|column| &column.name).collect();
     let column_checks =
         create_table.columns.iter().flat_map(|column| &column.options).filter_map(|option| {
             match &option.option {
@@ -112,7 +110,7 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     });
     let has_checks = column_checks
         .chain(table_checks)
-        .any(|check| !check_fillers(check, &columns, &filled).is_empty());
+        .any(|check| !check_fillers(check, columns, &filled).is_empty());
     let not_null: Vec<_> = create_table
         .columns
         .iter()
@@ -127,8 +125,7 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     let declared = resolve_declared_table(schema, written, create_table)?
         .expect("the batch holding the filling triggers declares their table");
     let derived = ServerFilled::of(declared, &TriggerEvent::Insert, schema, options)?;
-    let site =
-        Site { table, relation, stored, written, options, columns: &columns, derived: &derived };
+    let site = Site { table, relation, stored, checked, derived: &derived };
     let mut enforced = Vec::new();
     for held in held_checks {
         let Some(check) = *held else { continue };
@@ -155,7 +152,7 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
         let nullable = is_nullable_filled(column, &filled);
         column.options.retain(|option| {
             match &option.option {
-                ColumnOption::Check(check) => check_fillers(check, &columns, &filled).is_empty(),
+                ColumnOption::Check(check) => check_fillers(check, columns, &filled).is_empty(),
                 ColumnOption::NotNull => !nullable,
                 _ => true,
             }
@@ -163,7 +160,7 @@ pub(crate) fn split<'t, DB: sql_traits::traits::DatabaseLike>(
     }
     kept.constraints.retain(|constraint| {
         match constraint {
-            TableConstraint::Check(check) => check_fillers(check, &columns, &filled).is_empty(),
+            TableConstraint::Check(check) => check_fillers(check, columns, &filled).is_empty(),
             _ => true,
         }
     });
@@ -177,9 +174,7 @@ struct Site<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
     /// The table's name as PostgreSQL reports it.
     relation: &'a str,
     stored: Option<&'a DB::Table>,
-    written: &'a DB,
-    options: &'a TranslationContext<'o, DB>,
-    columns: &'a [&'a Ident],
+    checked: &'a CheckedTable<'a, 'o, DB>,
     /// The table's columns the triggers left to the server fill, as an
     /// `INSERT` reads them.
     derived: &'a ServerFilled,
@@ -201,13 +196,10 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
         name: String,
         emit: WarningSink<'_>,
     ) -> Result<Option<TriggerConstraint>, Error> {
-        let Self { table, relation, stored, written, options, columns, derived } = self;
-        let reads: Vec<Ident> = columns
-            .iter()
-            .filter(|column| reads_column(expression, column))
-            .map(|column| (*column).clone())
-            .collect();
-        let (insert, update) = fired(fillings, *stored, *written, options);
+        let Self { table, relation, stored, checked, derived } = self;
+        let options = checked.options;
+        let reads = checked.reads(expression);
+        let (insert, update) = fired(fillings, *stored, checked.written, options);
         let filled: Vec<String> = reads
             .iter()
             .map(fold)
@@ -215,12 +207,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             .collect();
         let referencing = derived.fixing(&filled);
         let condition = if insert.is_some() || update.is_some() || referencing.is_some() {
-            let subquery_free = options.without_subqueries();
-            match expression.translate_with_warnings(
-                *written,
-                &subquery_free.with_catalog_expression(),
-                emit,
-            ) {
+            match checked.condition(expression, emit) {
                 Ok(condition) => Some(condition),
                 Err(_) if options.is_remove_unsupported_check_constraints_enabled() => None,
                 Err(error) => return Err(error),
@@ -249,9 +236,8 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
             .filter(|condition| !reads_clock(condition))
             .map(|_| reads.as_slice());
         emit(left_to_server("CHECK", name.clone(), table, fillings, (&insert, &update), changing));
-        let Some(mut condition) = condition else { return Ok(None) };
+        let Some(condition) = condition else { return Ok(None) };
         warn_no_inherit_dropped("CHECK ... NO INHERIT", "CHECK", no_inherit, emit);
-        read_through_new(&mut condition, columns);
         let (insert, update) = enforcement(insert, update, changing);
         Ok(Some(TriggerConstraint {
             message: crate::write_guard::check_violation(relation, &name),
@@ -290,7 +276,6 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
                 .map(Ident::new);
             reads.iter().cloned().chain(moved).collect()
         });
-        read_through_new(&mut condition, self.columns);
         emit(
             derived
                 .rewrite(&mut condition, "NEW", ("CHECK", &name))
@@ -317,9 +302,9 @@ impl<DB: sql_traits::traits::DatabaseLike> Site<'_, '_, DB> {
         fillings: &[Filling<'_, '_>],
         emit: WarningSink<'_>,
     ) -> Option<TriggerConstraint> {
-        let Self { table, relation, stored, written, options, .. } = self;
+        let Self { table, relation, stored, checked, .. } = self;
         let reads = vec![column.name.clone()];
-        let (insert, update) = fired(fillings, *stored, *written, options);
+        let (insert, update) = fired(fillings, *stored, checked.written, checked.options);
         let reported = column.name.value.clone();
         let changing = Some(reads.as_slice());
         emit(left_to_server("NOT NULL", reported, table, fillings, (&insert, &update), changing));

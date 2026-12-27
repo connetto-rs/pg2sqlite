@@ -1012,6 +1012,17 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
             );
             let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
             let options = scoped.as_ref().unwrap_or(options);
+            super::writer_check::refuse_added_checks(
+                column_def,
+                &check_triggers::CheckedTable {
+                    name: &alter_table.name,
+                    columns: vec![&column_def.name],
+                    declared: resolve_translation_table(schema, &alter_table.name)?,
+                    schema,
+                    written,
+                    options,
+                },
+            )?;
             let withheld = super::withheld::Withheld::of_named(&alter_table.name, schema, options)?;
             // No key columns, since SQLite cannot add a primary key with ALTER
             // TABLE.

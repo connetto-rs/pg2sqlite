@@ -30,7 +30,7 @@ use crate::{
         },
         privileges::names_table_with_backing,
         query_builder::{plain_table_with_joins, single_expr_query},
-        role_arms::in_force_among,
+        role_arms::{in_force_among, raising_denials},
         role_set::{RoleSet, for_roles},
         shared_helpers::ColumnRewrites,
     },
@@ -554,11 +554,11 @@ fn writers_of<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// An owner an invoker body runs as, after the frames it runs in.
-type FiringOwner<'s, DB> = (Vec<&'s str>, super::definer::ActionOwner<'s, DB>);
+pub(super) type FiringOwner<'s, DB> = (Vec<&'s str>, super::definer::ActionOwner<'s, DB>);
 
 /// Each owner an invoker body on `table_name` runs as, with the frames of the
 /// definer bodies whose writes fire it and of a foreign key action firing it.
-fn firing_owners<'s, DB: sql_traits::traits::DatabaseLike>(
+pub(super) fn firing_owners<'s, DB: sql_traits::traits::DatabaseLike>(
     table_name: &sqlparser::ast::ObjectName,
     table: Option<&DB::Table>,
     schema: &'s DB,
@@ -737,6 +737,30 @@ pub(super) fn translate_for_writers<DB: sql_traits::traits::DatabaseLike>(
         conditions: owned,
         else_result: acting.map(Box::new),
     })
+}
+
+/// [`translate_for_writers`] for every acting role, raising PostgreSQL's
+/// refusal when a role `translate` denies evaluates the expression.
+///
+/// # Errors
+///
+/// Fails as [`translate_for_writers`] does, a denial excepted.
+pub(super) fn translate_raising<DB: sql_traits::traits::DatabaseLike>(
+    translate: &TranslateAs<'_, DB>,
+    relation: (&ObjectName, Option<&DB::Table>),
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    let evaluate = |options: &crate::options::TranslationContext<'_, DB>,
+                    emit: crate::warnings::WarningSink<'_>| {
+        if options.running_as().is_some() {
+            translate(options, emit)
+        } else {
+            raising_denials(translate, options, emit)
+        }
+    };
+    translate_for_writers(&evaluate, relation, None, schema, options, emit)
 }
 
 /// The condition a `BEFORE` or `AFTER` trigger translated from PostgreSQL

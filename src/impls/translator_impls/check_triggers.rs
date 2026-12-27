@@ -2,7 +2,9 @@
 //! table, in place of the table's own `CHECK` or `NOT NULL`.
 //!
 //! A constraint leaves the table when SQLite cannot hold it there, as a check
-//! reading the clock ([`clock_check`](super::clock_check)), when the replica
+//! reading the clock ([`clock_check`](super::clock_check)), when a write made
+//! as another role than the acting one meets a different condition
+//! ([`writer_check`](super::writer_check)), when the replica
 //! can judge it on some writes only, as a constraint reading a column that a
 //! trigger left to the server fills on others ([`server_filled`]), or when
 //! SQLite would judge it before a `BEFORE` trigger the replica runs after the
@@ -30,8 +32,9 @@ use sql_traits::{
     utils::walk::walk_expressions_mut,
 };
 use sqlparser::ast::{
-    BinaryOperator, CreateTable, Cte, Expr, Ident, ObjectName, Statement, TriggerEvent,
-    TriggerPeriod, With, helpers::attached_token::AttachedToken,
+    BinaryOperator, CheckConstraint, ColumnOption, CreateTable, Cte, Expr, Ident, ObjectName,
+    Statement, TableConstraint, TriggerEvent, TriggerPeriod, With,
+    helpers::attached_token::AttachedToken,
 };
 
 #[cfg(not(feature = "std"))]
@@ -40,20 +43,26 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
-        object_name::{last_ident_value_or_display, quoted_ident, resolve_declared_table},
+        object_name::{
+            last_ident_value_or_display, quoted_ident, reads_column, resolve_declared_table,
+        },
         query_builder::{aliased_table_factor, from_relation, single_expr_query},
         role_arms::{self, Arm},
         role_set::{RoleSet, for_roles},
         translator_impls::{
-            clock_check::split_clock_checks,
+            clock_check::{read_through_new, split_clock_checks},
+            create_trigger::{firing_owners, translate_raising},
             reentry::{marker_table, unmarked},
             replica_filled::Filled,
             rls::delivery_condition_expr,
             server_filled,
             trigger_slots::TableKey,
+            writer_check::split_writer_checks,
         },
     },
     options::TranslationContext,
+    traits::translator::TranslatorWithContext,
+    warnings::WarningSink,
 };
 
 const VERB_INSERT: &str = "insert";
@@ -104,6 +113,138 @@ pub(crate) struct TriggerConstraint {
     /// Whether the constraint is a `CHECK`, which PostgreSQL judges by name
     /// after every `NOT NULL` in column order.
     pub(crate) is_check: bool,
+}
+
+/// Where a constraint sits in its table's definition.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Slot {
+    /// The option at `.1` of the column at `.0`.
+    Column(usize, usize),
+    /// The entry at `.0` of the constraint list.
+    Table(usize),
+}
+
+/// The slots of the enforced checks of `create_table` that `taken` picks.
+pub(crate) fn check_slots(
+    create_table: &CreateTable,
+    mut taken: impl FnMut(&CheckConstraint) -> bool,
+) -> Vec<Slot> {
+    let mut slots = Vec::new();
+    let mut take = |slot: Slot, check: &CheckConstraint| {
+        if check.enforced != Some(false) && taken(check) {
+            slots.push(slot);
+        }
+    };
+    for (column_index, column) in create_table.columns.iter().enumerate() {
+        for (option_index, option) in column.options.iter().enumerate() {
+            if let ColumnOption::Check(check) = &option.option {
+                take(Slot::Column(column_index, option_index), check);
+            }
+        }
+    }
+    for (index, constraint) in create_table.constraints.iter().enumerate() {
+        if let TableConstraint::Check(check) = constraint {
+            take(Slot::Table(index), check);
+        }
+    }
+    slots
+}
+
+/// `create_table` without the constraints at `slots`.
+pub(crate) fn without(create_table: &CreateTable, mut slots: Vec<Slot>) -> CreateTable {
+    let mut kept = create_table.clone();
+    // Last first, so every earlier slot keeps its position.
+    slots.sort_unstable();
+    for slot in slots.into_iter().rev() {
+        match slot {
+            Slot::Column(column, option) => drop(kept.columns[column].options.remove(option)),
+            Slot::Table(index) => drop(kept.constraints.remove(index)),
+        }
+    }
+    kept
+}
+
+/// The table whose checks triggers judge.
+pub(crate) struct CheckedTable<'a, 'o, DB: sql_traits::traits::DatabaseLike> {
+    pub(crate) name: &'a ObjectName,
+    pub(crate) columns: Vec<&'a Ident>,
+    /// The table as `schema` declares it.
+    pub(crate) declared: Option<&'a DB::Table>,
+    /// The batch's schema, holding the triggers.
+    pub(crate) schema: &'a DB,
+    /// The schema the statement was written against, holding the checks.
+    pub(crate) written: &'a DB,
+    /// The table's scope.
+    pub(crate) options: &'a TranslationContext<'o, DB>,
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> CheckedTable<'_, '_, DB> {
+    /// The columns `expression` reads.
+    pub(crate) fn reads(&self, expression: &Expr) -> Vec<Ident> {
+        self.columns
+            .iter()
+            .filter(|column| reads_column(expression, column))
+            .map(|column| (*column).clone())
+            .collect()
+    }
+
+    /// The check `expression` over the written row, read through `NEW`, as
+    /// each role writing the table evaluates it, raising PostgreSQL's refusal
+    /// for one it denies.
+    ///
+    /// # Errors
+    ///
+    /// Fails as the translation of `expression` does.
+    pub(crate) fn condition(
+        &self,
+        expression: &Expr,
+        emit: WarningSink<'_>,
+    ) -> Result<Expr, Error> {
+        translate_raising(
+            &|options, emit| self.translate(expression, options, emit),
+            (self.name, self.declared),
+            self.schema,
+            self.options,
+            emit,
+        )
+    }
+
+    /// `expression` as the role `options` names evaluates it.
+    fn translate(
+        &self,
+        expression: &Expr,
+        options: &TranslationContext<'_, DB>,
+        emit: WarningSink<'_>,
+    ) -> Result<Expr, Error> {
+        let subquery_free = options.without_subqueries();
+        let mut condition = sqlparser_expr_eval::minimal_parentheses(expression.clone())
+            .translate_with_warnings(
+                self.written,
+                &subquery_free.with_catalog_expression(),
+                emit,
+            )?;
+        read_through_new(&mut condition, &self.columns);
+        Ok(condition)
+    }
+
+    /// Whether a role other than the acting ones writes the table.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`firing_owners`] does.
+    pub(crate) fn has_other_writers(&self) -> Result<bool, Error> {
+        Ok(!firing_owners(self.name, self.declared, self.schema, self.options)?.is_empty())
+    }
+
+    /// Whether some role writing the table evaluates `expression` otherwise
+    /// than the acting roles do. A check that does not translate stays for the
+    /// table translation.
+    pub(crate) fn differs_by_writer(&self, expression: &Expr) -> bool {
+        self.condition(expression, &mut |_| {}).is_ok_and(|condition| {
+            self.translate(expression, self.options, &mut |_| {})
+                .map_or_else(|error| error.denial().is_some(), |acting| acting != condition)
+        })
+    }
 }
 
 /// The verbs naming the triggers a constraint enforced on `insert` and on
@@ -264,27 +405,36 @@ fn split_alike<'t, DB: sql_traits::traits::DatabaseLike>(
     // lists them in.
     named.sort_by(|first, second| first.0.cmp(&second.0));
     let mut checks: Vec<_> = named.into_iter().map(|(_, check)| Some(check)).collect();
+    let checked = CheckedTable {
+        name: &create_table.name,
+        columns: create_table.columns.iter().map(|column| &column.name).collect(),
+        declared: resolve_declared_table(schema, written, create_table)?,
+        schema,
+        written,
+        options,
+    };
     let (table, mut constraints) = server_filled::split(
         create_table,
         (stored, relation),
         &mut checks,
-        (schema, written),
-        options,
+        &checked,
+        schema,
         emit,
     )?;
-    let (table, clock) = then(table, |table| {
-        split_clock_checks(table, (stored, &mut checks), written, options, emit)
-    })?;
+    let (table, clock) =
+        then(table, |table| split_clock_checks(table, (stored, &mut checks), &checked, emit))?;
     constraints.extend(clock);
+    let (table, by_writer) =
+        then(table, |table| split_writer_checks(table, (stored, &mut checks), &checked, emit))?;
+    constraints.extend(by_writer);
     let filled = Filled::of(create_table, after_policies, schema, options)?;
     for constraint in &mut constraints {
         if filled.judges_stored(&constraint.reads) {
             constraint.judged = Judged::Stored;
         }
     }
-    let (table, stored_checks) = then(table, |table| {
-        filled.split(table, (stored, relation), &mut checks, written, options, emit)
-    })?;
+    let (table, stored_checks) =
+        then(table, |table| filled.split(table, (stored, relation), &mut checks, &checked, emit))?;
     constraints.extend(stored_checks);
     Ok((table, constraints))
 }
