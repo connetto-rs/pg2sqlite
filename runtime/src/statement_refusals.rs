@@ -106,8 +106,8 @@ struct Refused {
 
 impl StatementRefusals {
     /// Records that `access` is refused with `message`, replacing the message
-    /// recorded for it before. A refused `SELECT` naming no column refuses a
-    /// read of every column.
+    /// recorded for it before. A refused `SELECT` or `UPDATE` naming no column
+    /// refuses the command on every column.
     pub fn insert(&mut self, access: Access<'_>, message: String) {
         match self.position(access) {
             Ok(position) => self.refusals[position].message = message,
@@ -160,8 +160,10 @@ impl StatementRefusals {
         self.position(access)
             .or_else(|absent| {
                 match access.command {
-                    Command::Select => self.position(Access { column: None, ..access }),
-                    _ => Err(absent),
+                    Command::Select | Command::Update => {
+                        self.position(Access { column: None, ..access })
+                    }
+                    Command::Insert | Command::Delete => Err(absent),
                 }
             })
             .ok()
@@ -244,14 +246,15 @@ mod with_diesel {
 
     diesel::table! {
         /// The refusals a translation records, [`TABLE`]. A row naming a role
-        /// alone says the record covers that role.
+        /// alone says the record covers that role, and one naming a command and
+        /// no column refuses the command on every column.
         pg2sqlite_statement_refusals (id) {
             id -> Integer,
             role -> Text,
             database_name -> Nullable<Text>,
             relation -> Nullable<Text>,
             command -> Nullable<Text>,
-            column_name -> Nullable<Text>,
+            only_column -> Nullable<Text>,
             message -> Nullable<Text>,
         }
     }
@@ -302,7 +305,7 @@ mod with_diesel {
                     pg2sqlite_statement_refusals::database_name,
                     pg2sqlite_statement_refusals::relation,
                     pg2sqlite_statement_refusals::command,
-                    pg2sqlite_statement_refusals::column_name,
+                    pg2sqlite_statement_refusals::only_column,
                     pg2sqlite_statement_refusals::message,
                 ))
                 .load(connection)?;
