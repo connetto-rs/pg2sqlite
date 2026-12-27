@@ -4,7 +4,7 @@
 
 use core::fmt::Write;
 
-use pg2sqlite::prelude::Pg2SqliteOptions;
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, TranslationWarning, UuidRepresentation};
 
 use super::parity_filled_policies::Engines;
 use crate::helpers::catalogs::BothCatalogs;
@@ -89,6 +89,150 @@ fn a_constraint_judges_the_row_at_its_assigned_key() {
     engines.agree("UPDATE items SET tag = 'x'", Some("items_tag_check"));
     engines.agree("UPDATE items SET tag = 'd'", None);
     engines.agree("UPDATE items SET tag = 'e'", Some("items_id_check"));
+}
+
+const UNSET: Option<&str> = Some("violates not-null constraint");
+
+#[test]
+fn a_trigger_supplies_an_integer_key_the_insert_leaves_out() {
+    for fill in ["NEW.id := coalesce(NEW.id, 7)", "NEW.id := 7"] {
+        let mut engines = assigned(COLUMNS, "INSERT", &[fill], "");
+        engines.agree("INSERT INTO items (tag) VALUES ('a')", None);
+        engines.agree("UPDATE items SET id = NULL", UNSET);
+    }
+    let mut engines =
+        assigned(COLUMNS, "INSERT", &["NEW.id := coalesce(NEW.id, length(NEW.tag))"], "");
+    engines.agree("INSERT INTO items (tag) VALUES ('a'), ('bb')", None);
+    engines.agree("INSERT INTO items (id, tag) VALUES (NULL, 'ccc'), (9, 'd')", None);
+    engines.agree("INSERT INTO items (tag) VALUES (NULL)", UNSET);
+}
+
+#[test]
+fn a_key_left_out_reads_as_null_until_a_trigger_supplies_it() {
+    let refusing = "
+        CREATE FUNCTION early() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.id IS NULL AND NEW.tag = 'no' THEN RAISE EXCEPTION 'no key'; END IF;
+        RETURN NEW; END $$;
+        CREATE TRIGGER early BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION early();
+        CREATE FUNCTION supply() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.id := length(NEW.tag); RETURN NEW; END $$;
+        CREATE TRIGGER supply BEFORE INSERT ON items
+            FOR EACH ROW WHEN (NEW.id IS NULL) EXECUTE FUNCTION supply();";
+    let mut engines = assigned(
+        "tag TEXT, note TEXT, CHECK (id < 4)",
+        "UPDATE",
+        &["NEW.note := 'updated'"],
+        refusing,
+    );
+    engines.agree("INSERT INTO items (tag) VALUES ('no')", Some("no key"));
+    engines.agree("INSERT INTO items (tag) VALUES ('yes')", None);
+    engines.agree("INSERT INTO items (tag) VALUES ('four')", Some("items_id_check"));
+    engines.agree("INSERT INTO items VALUES (2, 'no')", None);
+    engines.agree("UPDATE items SET tag = 'x'", None);
+}
+
+#[test]
+fn a_policy_judges_the_key_a_trigger_supplies() {
+    let policy = "
+        ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY every ON items USING (true) WITH CHECK (id < 3);";
+    let mut engines = Engines::new(
+        &batch("INT", COLUMNS, "INSERT", &["NEW.id := coalesce(NEW.id, length(NEW.tag))"], policy),
+        Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"),
+    );
+    engines.agree("INSERT INTO items (tag) VALUES ('a')", None);
+    engines.agree(
+        "INSERT INTO items (tag) VALUES ('four')",
+        Some("new row violates row-level security policy"),
+    );
+}
+
+#[test]
+fn a_trigger_supplies_a_key_of_each_type() {
+    let blob = UuidRepresentation::Blob;
+    let text = UuidRepresentation::Text;
+    let uuid = "'0b0e8c1e-6f0a-4c53-9d0c-3a1f0d5e7b11'";
+    for (key, value, representation) in [
+        ("TEXT", "'k'", text),
+        ("VARCHAR(3)", "'k'", text),
+        ("SMALLINT", "7", text),
+        ("NUMERIC(6, 2)", "7.25", text),
+        ("DATE", "'2026-01-02'", text),
+        ("TIMESTAMP", "'2026-01-02 03:04:05'", text),
+        ("mood", "'calm'", text),
+        ("UUID", uuid, text),
+        ("UUID", uuid, blob),
+    ] {
+        let keyed = format!(
+            "CREATE TYPE mood AS ENUM ('calm');
+             CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, note TEXT);
+             CREATE TABLE keyed (id {key}, part INT, tag TEXT, PRIMARY KEY (id, part));
+             GRANT ALL ON items, keyed TO app;
+             CREATE FUNCTION supply() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF NEW.id IS NULL AND NEW.tag <> 'unset' THEN NEW.id := {value}; END IF;
+             RETURN NEW; END $$;
+             CREATE TRIGGER supply BEFORE INSERT ON keyed
+                 FOR EACH ROW EXECUTE FUNCTION supply();"
+        );
+        let options = Pg2SqliteOptions::default().with_uuid_representation(representation);
+        let mut engines = Engines::new(&keyed, options);
+        engines.agree("INSERT INTO keyed (part, tag) VALUES (1, 'a')", None);
+        engines.agree(
+            &format!("INSERT INTO items SELECT part, tag FROM keyed WHERE id = {value}"),
+            None,
+        );
+        assert_eq!(engines.held(), 1, "{key}");
+        engines.agree("INSERT INTO keyed (part, tag) VALUES (2, 'unset')", UNSET);
+        engines.agree("UPDATE keyed SET id = NULL", UNSET);
+    }
+}
+
+/// Every value SQLite could store there is a key of these types.
+#[test]
+fn a_key_with_no_spare_value_is_warned_about() {
+    for key in ["BIGINT", "DOUBLE PRECISION", "BYTEA"] {
+        let schema = batch(key, COLUMNS, "INSERT", &["NEW.id := coalesce(NEW.id, NULL)"], "");
+        let warnings = BothCatalogs::default()
+            .sql(&format!("CREATE ROLE app;{schema}"))
+            .expect("parse")
+            .translate_with_report(&Pg2SqliteOptions::default())
+            .expect("translate")
+            .warnings;
+        let warned = warnings.iter().any(|warning| {
+            matches!(warning, TranslationWarning::LossyDowngrade { construct, .. }
+                if construct == "PRIMARY KEY")
+        });
+        assert!(warned, "{key}: {warnings:?}");
+    }
+}
+
+#[test]
+fn returning_a_key_the_trigger_supplies_is_refused() {
+    let schema = Pg2Sqlite::default()
+        .sql(&format!(
+            "CREATE ROLE app;{}",
+            batch("INT", COLUMNS, "INSERT", &["NEW.id := coalesce(NEW.id, 7)"], "")
+        ))
+        .expect("parse")
+        .build_schema()
+        .expect("schema");
+    for (insert, refused) in [
+        ("INSERT INTO items (tag) VALUES ('a') RETURNING id", true),
+        ("INSERT INTO items (tag) VALUES ('a') RETURNING *", true),
+        ("INSERT INTO items (tag) VALUES ('a') RETURNING tag", false),
+        ("INSERT INTO items (id, tag) VALUES (1, 'a') RETURNING id", false),
+    ] {
+        let answer = Pg2Sqlite::default()
+            .sql(insert)
+            .expect("parse")
+            .translate_to_sql_with_schema(&schema, &Pg2SqliteOptions::default());
+        match answer {
+            Ok(_) => assert!(!refused, "{insert}"),
+            Err(error) => {
+                assert!(refused && error.to_string().contains("RETURNING reads id"), "{error}");
+            }
+        }
+    }
 }
 
 /// SQLite numbers the rows of these keys by their `rowid`, so the trigger
