@@ -440,7 +440,8 @@ pub(crate) fn unheld_view_privilege<DB: sql_traits::traits::DatabaseLike>(
 /// What `acting` may not write through `view`, each command it may
 /// not run as a whole and each output column it may not update, with
 /// PostgreSQL's `42501` message, as [`view_refusal`] answers each. An insert
-/// is listed only when it is refused whichever columns it fills.
+/// is listed only when it is refused whichever columns it fills, and an update
+/// refused with one message on every column is listed as a whole.
 ///
 /// # Errors
 ///
@@ -462,13 +463,24 @@ pub(crate) fn view_write_refusals<DB: sql_traits::traits::DatabaseLike>(
             refusals.push((command, None, message));
         }
     }
-    for (position, name) in output_names(view, schema)?.into_iter().enumerate() {
+    let names = output_names(view, schema)?;
+    let outputs = names.len();
+    let mut updates = Vec::new();
+    for (position, name) in names.into_iter().enumerate() {
         let Some(name) = name else { continue };
         let needs = Needs { update: vec![position], ..none() };
         if let Some(message) = view_refusal(view, acting, Event::Update, needs, schema, options)? {
-            refusals.push((Command::Update, Some(name), message));
+            updates.push((Command::Update, Some(name), message));
         }
     }
+    let alike = updates.windows(2).all(|pair| pair[0].2 == pair[1].2);
+    if alike && updates.len() == outputs {
+        updates.truncate(1);
+        for (_, column, _) in &mut updates {
+            *column = None;
+        }
+    }
+    refusals.append(&mut updates);
     Ok(refusals)
 }
 

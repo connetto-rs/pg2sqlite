@@ -50,7 +50,7 @@ use crate::{
 
 /// The record's columns, in the order a row lists them.
 const COLUMNS: [&str; 6] =
-    ["role", "database_name", "relation", "command", "column_name", "message"];
+    ["role", "database_name", "relation", "command", "only_column", "message"];
 
 /// The rows one `INSERT` of the record writes at most. SQLite compiles 7
 /// opcodes a row and refuses a statement over a connection's limit, so the
@@ -68,8 +68,8 @@ pub(crate) struct Record {
     roles: Option<Vec<(String, Vec<Refusal>)>>,
 }
 
-/// One recorded refusal of `command` on `relation`, of `column` for an
-/// `UPDATE`, and for a `SELECT` of one column alone.
+/// One recorded refusal of `command` on `relation`, of an `UPDATE` or a
+/// `SELECT` on `column` alone when it names one.
 struct Refusal {
     relation: String,
     command: Command,
@@ -152,11 +152,12 @@ impl Record {
                 });
             };
             // A read of no column, as `count(*)`, needs `SELECT` on one.
-            if !grants.reads_any() {
+            if grants.reads_any() {
+                for column in grants.unreadable() {
+                    refuse(Command::Select, Some(column));
+                }
+            } else {
                 refuse(Command::Select, None);
-            }
-            for column in grants.unreadable() {
-                refuse(Command::Select, Some(column));
             }
             if !grants.inserts_any() {
                 refuse(Command::Insert, None);
@@ -164,11 +165,13 @@ impl Record {
             if !grants.deletes() {
                 refuse(Command::Delete, None);
             }
-            for column in table.columns(schema)? {
-                let column = column.column_name();
-                if !grants.updates(column) {
+            let columns = || Ok::<_, Error>(table.columns(schema)?.map(ColumnLike::column_name));
+            if columns()?.any(|column| grants.updates(column)) {
+                for column in columns()?.filter(|column| !grants.updates(column)) {
                     refuse(Command::Update, Some(column));
                 }
+            } else {
+                refuse(Command::Update, None);
             }
             for companion in Companion::of(table, schema, options)? {
                 if companion.refused_to(&grants) {
@@ -497,7 +500,7 @@ fn table() -> Statement {
         nullable("database_name", non_empty_at_most("database_name", TEXT_LENGTH)),
         nullable("relation", non_empty_at_most("relation", NAME_LENGTH)),
         nullable("command", one_of("command", &Command::ALL.map(Command::keyword))),
-        nullable("column_name", non_empty_at_most("column_name", NAME_LENGTH)),
+        nullable("only_column", non_empty_at_most("only_column", NAME_LENGTH)),
         nullable("message", non_empty_at_most("message", TEXT_LENGTH)),
     ];
     table.sqlite_table_options.options = vec![SqliteTableOption::Strict];

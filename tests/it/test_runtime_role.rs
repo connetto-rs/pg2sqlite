@@ -465,7 +465,7 @@ fn roles_holding_different_grants_read_their_own_columns() {
     let refused = |role: &str, column: &str| {
         format!(
             "SELECT count(*) FROM pg2sqlite_statement_refusals WHERE role = '{role}' AND relation \
-             = 'tags' AND command = 'SELECT' AND column_name = '{column}'"
+             = 'tags' AND command = 'SELECT' AND only_column = '{column}'"
         )
     };
     assert_eq!(count(&mut connection, &refused("bob", "label")), 1);
@@ -889,7 +889,7 @@ fn a_table_no_role_reads_is_created_empty() {
     act_as(Some("alice"));
     assert_eq!(count(&mut connection, "SELECT count(hint) + count(*) FROM secrets"), 0);
     let whole = "SELECT count(*) FROM pg2sqlite_statement_refusals WHERE relation = 'secrets' \
-                 AND command = 'SELECT' AND column_name IS NULL";
+                 AND command = 'SELECT' AND only_column IS NULL";
     assert_eq!(count(&mut connection, whole), 2);
 }
 
