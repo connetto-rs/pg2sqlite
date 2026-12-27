@@ -18,6 +18,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        derived_writes::reopens,
         expr_helpers::is_null,
         query_builder::{from_relation, make_query, make_simple_select, plain_table_factor},
         translator_impls::{
@@ -472,7 +473,8 @@ fn run_condition(
 /// The statements of `bodies` in order, each body run only where its condition
 /// holds, grouped into the units one program runs whole. Key actions following
 /// one another run under one frame of the definer stack, since nothing runs
-/// between them.
+/// between them, and those running under one condition share the calls marking
+/// their writes as the server's.
 pub(crate) fn in_order(bodies: Vec<GuardedBody>) -> Result<Vec<Vec<Statement>>, Error> {
     let mut units = Vec::new();
     let mut bodies = bodies.into_iter().peekable();
@@ -481,23 +483,33 @@ pub(crate) fn in_order(bodies: Vec<GuardedBody>) -> Result<Vec<Vec<Statement>>, 
             units.push(run_guarded(body, condition.as_ref())?);
             continue;
         };
-        let mut actions = vec![run_guarded(action.to_vec(), condition.as_ref())?];
+        let mut actions = vec![(action.to_vec(), condition.clone())];
         let mut framing = condition;
         while let Some((next, next_condition)) =
             bodies.next_if(|(next, _)| key_action_statements(next).is_some())
         {
-            let action = key_action_statements(&next).unwrap_or_default().to_vec();
-            actions.push(run_guarded(action, next_condition.as_ref())?);
+            let mut action = key_action_statements(&next).unwrap_or_default();
+            if let Some((previous, previous_condition)) = actions.last_mut()
+                && *previous_condition == next_condition
+                && let (Some(closing), [opening, rest @ ..]) = (previous.last(), action)
+                && reopens(closing, opening)
+            {
+                previous.pop();
+                action = rest;
+            }
             // Actions running under different conditions share a frame pushed
             // whether or not one of them runs.
             if next_condition != framing {
                 framing = None;
             }
+            actions.push((action.to_vec(), next_condition));
         }
         let mut framed = as_key_action(Vec::new()).into_iter();
         let push = framed.next().into_iter().collect();
         units.push(run_guarded(push, framing.as_ref())?);
-        units.append(&mut actions);
+        for (action, condition) in actions {
+            units.push(run_guarded(action, condition.as_ref())?);
+        }
         units.push(run_guarded(framed.collect(), framing.as_ref())?);
     }
     Ok(units)
