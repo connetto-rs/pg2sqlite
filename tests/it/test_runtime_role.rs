@@ -2285,3 +2285,102 @@ fn a_key_action_is_checked_as_the_table_owner() {
     execute(&mut connection, "DELETE FROM p", []).expect("the action writes as own");
     assert_eq!(count(&mut connection, "SELECT count(*) FROM c WHERE p IS NULL"), 1);
 }
+
+/// `log` with the column `who`, `only_own()` as [`drawing`] has it, and the
+/// function `s()` running `body` for each row `event` writes on `log`. `s()`
+/// runs as `own` where `definer` is true.
+fn stamping(event: &str, body: &str, definer: bool) -> String {
+    let (security, handover) =
+        if definer { ("SECURITY DEFINER", "ALTER FUNCTION s() OWNER TO own;") } else { ("", "") };
+    format!(
+        "{} CREATE FUNCTION s() RETURNS trigger LANGUAGE plpgsql {security} AS $$ {body} $$;
+         {handover}
+         CREATE TRIGGER stamp BEFORE {event} ON log FOR EACH ROW EXECUTE FUNCTION s();",
+        drawing("who TEXT", LOG_THE_ID)
+    )
+}
+
+const STAMP: &str = "BEGIN NEW.who := current_user; RETURN NEW; END";
+
+/// What `log` holds after `alice` writes row 1 through the body of `own` and
+/// row 2 herself.
+fn stamped(sql: &str) -> String {
+    let mut connection = replica(sql);
+    act_as(Some("alice"));
+    for write in ["INSERT INTO t VALUES (1)", "INSERT INTO log (id) VALUES (2)"] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+    }
+    query_value(
+        &mut connection,
+        "SELECT group_concat(id || ' ' || who) FROM (SELECT id, who FROM log ORDER BY id)",
+        [],
+    )
+    .expect("the log reads")
+}
+
+#[test]
+fn a_stamp_reads_the_role_making_the_write() {
+    let captured = "BEGIN NEW.who := current_user || (random() * 0)::INT;
+        NEW.who := NEW.who || NEW.who; RETURN NEW; END";
+    let secured = "ALTER TABLE log ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY everyone ON log USING (true) WITH CHECK (true);";
+    for event in ["INSERT", "INSERT OR UPDATE"] {
+        let invoker = stamping(event, STAMP, false);
+        assert_eq!(stamped(&invoker), "1 own,2 alice", "{event}");
+        assert_eq!(stamped(&format!("{invoker}{secured}")), "1 own,2 alice", "secured {event}");
+        assert_eq!(
+            stamped(&stamping(event, captured, false)),
+            "1 own0own0,2 alice0alice0",
+            "{event}"
+        );
+        assert_eq!(stamped(&stamping(event, STAMP, true)), "1 own,2 own", "definer {event}");
+    }
+}
+
+#[test]
+fn a_stamp_on_an_update_reads_the_role_making_the_write() {
+    let sql = stamping("UPDATE", STAMP, false).replace(LOG_THE_ID, "UPDATE log SET id = id;");
+    let mut connection = replica(&sql);
+    act_as(Some("alice"));
+    let who = "SELECT who FROM log";
+    for (write, expected) in [
+        ("INSERT INTO log VALUES (1, 'none')", "none"),
+        ("INSERT INTO t VALUES (1)", "own"),
+        ("UPDATE log SET id = 2", "alice"),
+    ] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
+        assert_eq!(query_value::<String>(&mut connection, who, []).unwrap(), expected, "{write}");
+    }
+}
+
+/// `alice` sees no row of `secret`, and `own` bypasses its policies.
+#[test]
+fn a_stamp_reads_a_secured_table_as_the_role_it_runs_as() {
+    let body = "BEGIN NEW.who := (SELECT count(*) FROM secret)::TEXT; RETURN NEW; END";
+    let sql = format!(
+        "CREATE TABLE secret (id INT PRIMARY KEY);
+         ALTER TABLE secret ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY nobody ON secret FOR SELECT USING (id < 0);
+         CREATE FUNCTION hide() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS
+           $$ BEGIN INSERT INTO secret VALUES (7); RETURN NEW; END $$;
+         {}
+         GRANT SELECT, INSERT ON secret TO alice, bob, own;
+         ALTER FUNCTION hide() OWNER TO own;
+         CREATE TRIGGER a_hide BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION hide();",
+        stamping("INSERT", body, false)
+    );
+    assert_eq!(stamped(&sql), "1 1,2 0");
+}
+
+#[test]
+fn a_stamp_calls_what_the_role_it_runs_as_may() {
+    let body = "BEGIN NEW.who := only_own(); RETURN NEW; END";
+    assert_eq!(stamped(&stamping("INSERT", body, true)), "1 only,2 only");
+    let only_alice = "GRANT EXECUTE ON FUNCTION only_own() TO alice, bob;
+        REVOKE EXECUTE ON FUNCTION only_own() FROM own;";
+    let mut connection = replica(&format!("{}{only_alice}", stamping("INSERT", body, false)));
+    act_as(Some("alice"));
+    let refused = refused_write(&mut connection, "INSERT INTO t VALUES (1)");
+    assert!(refused.contains("permission denied for function only_own"), "{refused}");
+    execute(&mut connection, "INSERT INTO log (id) VALUES (2)", []).expect("alice may call it");
+}
