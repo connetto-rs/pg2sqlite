@@ -1058,7 +1058,7 @@ fn raising_denials<DB: sql_traits::traits::DatabaseLike>(
         .into_iter()
         .filter_map(|(roles, arm)| {
             match arm {
-                Arm::Denied(message) => Some((roles, raised_error(&message))),
+                Arm::Denied(sqlstate, message) => Some((roles, raised_error(sqlstate, &message))),
                 Arm::Answer(_) => None,
             }
         })

@@ -157,7 +157,10 @@ fn one_value(set: Query, value: &Ident) -> Expr {
                 op: BinaryOperator::Gt,
                 right: Box::new(number_literal("1")),
             },
-            result: raised_error("more than one row returned by a subquery used as an expression"),
+            result: raised_error(
+                sqlstate::pg::CARDINALITY_VIOLATION,
+                "more than one row returned by a subquery used as an expression",
+            ),
         }],
         else_result: Some(Box::new(simple_function_expr(
             "min",

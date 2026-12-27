@@ -1039,12 +1039,18 @@ fn object_of_pairs(pairs: Expr) -> Expr {
         holds_an_array_at(&pairs, "$[0]"),
         case_when(
             malformed_rows,
-            super::expr::raised_error("array must have two columns"),
+            super::expr::raised_error(
+                sqlstate::pg::ARRAY_SUBSCRIPT_ERROR,
+                "array must have two columns",
+            ),
             Some(object.clone()),
         ),
         Some(case_when(
             odd,
-            super::expr::raised_error("array must have even number of elements"),
+            super::expr::raised_error(
+                sqlstate::pg::ARRAY_SUBSCRIPT_ERROR,
+                "array must have even number of elements",
+            ),
             Some(case_when(is_not_null(pairs), object, None)),
         )),
     )
@@ -1072,10 +1078,16 @@ fn object_of_keys_and_values(keys: Expr, values: Expr) -> Expr {
     );
     let refused_or_built = case_when(
         nested,
-        super::expr::raised_error("wrong number of array subscripts"),
+        super::expr::raised_error(
+            sqlstate::pg::ARRAY_SUBSCRIPT_ERROR,
+            "wrong number of array subscripts",
+        ),
         Some(case_when(
             mismatched,
-            super::expr::raised_error("mismatched array dimensions"),
+            super::expr::raised_error(
+                sqlstate::pg::ARRAY_SUBSCRIPT_ERROR,
+                "mismatched array dimensions",
+            ),
             Some(object),
         )),
     );
@@ -1124,7 +1136,10 @@ fn object_of_rows(
     );
     let key = case_when(
         is_null(json_each_column(VALUE_COLUMN)),
-        super::expr::raised_error("null value not allowed for object key"),
+        super::expr::raised_error(
+            sqlstate::pg::NULL_VALUE_NOT_ALLOWED,
+            "null value not allowed for object key",
+        ),
         Some(json_each_column(VALUE_COLUMN)),
     );
     scalar_subquery(

@@ -383,9 +383,7 @@ fn acting_role_answer<DB: sql_traits::traits::DatabaseLike>(
             .acting_roles()
             .map(|role| CaseWhen { condition: string_literal(role), result: string_literal(role) })
             .collect(),
-        else_result: Some(Box::new(raised_error(&crate::impls::role_set::no_acting_role(
-            function,
-        )))),
+        else_result: Some(Box::new(crate::impls::role_set::no_acting_role(function))),
     })
 }
 
@@ -1575,7 +1573,7 @@ fn json_rows<'n, DB: sql_traits::traits::DatabaseLike>(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let raised = crate::impls::translator_impls::expr::raised_error;
+    let raised = |message| raised_error(sqlstate::pg::INVALID_PARAMETER_VALUE, message);
     let document = case_when(
         Expr::BinaryOp {
             left: Box::new(simple_function_expr("json_type", vec![array.clone()], None)),

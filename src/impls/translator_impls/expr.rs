@@ -18,6 +18,7 @@ use sqlparser::{
     tokenizer::Span,
 };
 use sqlparser_expr_eval::syntax::{boolean_by_construction, signed_number, unnest};
+use sqlstate::{SqlState, pg};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -84,6 +85,7 @@ use crate::{
         type_kind::TypeKind,
         zone_clock::fixed_zone_offset,
     },
+    sqlstate::message_prefix,
     traits::translator::TranslatorWithContext,
 };
 
@@ -1423,7 +1425,7 @@ pub(crate) fn guarded_json_write(
             negated: true,
             global: false,
         },
-        result: raised_error(scalar_error),
+        result: raised_error(pg::INVALID_PARAMETER_VALUE, scalar_error),
     }];
     let mut path = String::from("$");
     let mut parent_length = path.len();
@@ -1438,9 +1440,10 @@ pub(crate) fn guarded_json_write(
                 op: BinaryOperator::Eq,
                 right: Box::new(string_literal("array")),
             },
-            result: raised_error(&format!(
-                "path element at position {position} is not an integer: \"{key}\""
-            )),
+            result: raised_error(
+                pg::INVALID_TEXT_REPRESENTATION,
+                &format!("path element at position {position} is not an integer: \"{key}\""),
+            ),
         });
         parent_length = path.len();
         path.push_str(&sqlite_json_path_key(key));
@@ -1465,6 +1468,13 @@ pub(crate) fn guarded_json_write(
     }
 }
 
+/// An expression that aborts the statement when SQLite evaluates it, with a
+/// message [`crate::sqlstate::postgres_error`] reads `sqlstate` and `message`
+/// back from.
+pub(crate) fn raised_error(sqlstate: SqlState, message: &str) -> Expr {
+    aborting(&format!("{}{message}", message_prefix(sqlstate)))
+}
+
 /// An expression that aborts the statement with `message` when SQLite
 /// evaluates it.
 ///
@@ -1472,7 +1482,7 @@ pub(crate) fn guarded_json_write(
 /// statement on a path that does not start with `$`, quoting the path as
 /// `bad JSON path: '<message>'`. A `CASE` evaluates only the branch it takes,
 /// so the error fires only for the rows PostgreSQL refuses.
-pub(crate) fn raised_error(message: &str) -> Expr {
+pub(crate) fn aborting(message: &str) -> Expr {
     simple_function_expr("json_extract", vec![string_literal("{}"), string_literal(message)], None)
 }
 
