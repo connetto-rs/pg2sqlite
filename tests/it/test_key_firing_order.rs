@@ -227,3 +227,30 @@ fn cascades_past_hidden_rows_run_in_the_order_their_keys_were_created() {
         assert_eq!(seen(&mut connection), expected, "{tables} {added}");
     }
 }
+
+#[test]
+fn a_key_added_again_after_a_rollback_cascades() {
+    for table in ["sessions", "users"] {
+        let added = format!(
+            "ALTER TABLE {table} ADD COLUMN owner INT REFERENCES users (id) ON DELETE CASCADE;"
+        );
+        let mut connection = replica(&format!(
+            "CREATE TABLE users (id INT PRIMARY KEY);
+             CREATE TABLE sessions (id INT PRIMARY KEY, user_id INT);
+             BEGIN; {added} ROLLBACK; {added}"
+        ));
+        connection
+            .batch_execute(&format!(
+                "PRAGMA foreign_keys = ON; INSERT INTO users (id) VALUES (1);
+                 INSERT INTO sessions (id, user_id) VALUES (2, 1);
+                 INSERT INTO {table} (id, owner) VALUES (3, 1); DELETE FROM users WHERE id = 1;"
+            ))
+            .unwrap_or_else(|error| panic!("{error}\n{table}"));
+        let left: i64 = diesel::dsl::sql::<diesel::sql_types::BigInt>(&format!(
+            "SELECT count(*) FROM {table} WHERE id = 3"
+        ))
+        .get_result(&mut connection)
+        .expect("count");
+        assert_eq!(left, 0, "{table}");
+    }
+}
