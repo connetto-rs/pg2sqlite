@@ -37,6 +37,7 @@ pub(crate) use helpers::Forward;
 pub(crate) mod hidden_referenced_rows;
 mod index_column;
 pub(crate) mod insert;
+pub(crate) mod insert_stamp;
 pub(crate) mod json_value;
 mod key_derived;
 mod lateral;
