@@ -3,7 +3,7 @@
 
 use sqlparser::ast::{TableFactor, Update, UpdateTableFromKind};
 
-use super::helpers::{Forward, spell_target_alias_with_as};
+use super::helpers::Forward;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
@@ -55,7 +55,6 @@ impl crate::traits::translator::TranslatorWithContext for Update {
             check_lateral_calls(tables, schema, options)?;
         }
         let mut update = translate_update::<Forward, DB>(self, schema, options, emit)?;
-        spell_target_alias_with_as(&mut update.table.relation);
         let auxiliary = update.from.as_ref().map_or(&[][..], |from| {
             let (UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables)) =
                 from;
@@ -77,6 +76,7 @@ impl crate::traits::translator::TranslatorWithContext for Update {
         {
             super::returned_fills::answer_update(&mut update, table, schema, options)?;
         }
+        super::target_alias::settle_update(self, &mut update, schema, options)?;
         Ok(update)
     }
 }
