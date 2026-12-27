@@ -166,3 +166,13 @@ fn an_owner_lacking_the_privilege_is_refused() {
     assert_eq!(count(&mut connection, "children"), 2);
     assert_eq!(count(&mut connection, "log"), 0);
 }
+
+#[test]
+fn a_trigger_whose_drop_is_rolled_back_runs_as_the_children_owner() {
+    let mut connection = children_replica(
+        "GRANT ALL ON children TO app;
+         BEGIN; DROP TRIGGER children_log ON children; ROLLBACK;",
+    );
+    connection.batch_execute("DELETE FROM parents WHERE id = 1").expect("the cascade runs");
+    assert_eq!(count(&mut connection, "log"), 1);
+}

@@ -4,15 +4,18 @@
 use sql_traits::traits::TriggerLike;
 use sqlparser::ast::{CreateTrigger, Statement};
 
-use crate::impls::{
-    object_name::last_ident,
-    translator_impls::{
-        plpgsql::fold,
-        trigger_slots::{folded_trigger_name, folded_value},
-    },
-};
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
+use crate::{
+    history::transactions::{Checkpoints, Outline},
+    impls::{
+        object_name::last_ident,
+        translator_impls::{
+            plpgsql::fold,
+            trigger_slots::{folded_trigger_name, folded_value},
+        },
+    },
+};
 
 /// A trigger the schema holds once the translation unit has run, as the
 /// server fires it.
@@ -41,11 +44,14 @@ impl FiringTrigger {
     }
 }
 
-/// The triggers `statements` leave in place, each created one replacing an
-/// earlier one of its name on its table.
-pub(super) fn live_triggers(statements: &[Statement]) -> Vec<&CreateTrigger> {
+/// The triggers `statements` leave in place once their rollbacks have run.
+pub(super) fn live_triggers<'s>(
+    statements: &'s [Statement],
+    outline: &Outline,
+) -> Vec<&'s CreateTrigger> {
     let mut triggers: Vec<(&CreateTrigger, FiringTrigger)> = Vec::new();
-    for statement in statements {
+    let mut checkpoints = Checkpoints::new(outline);
+    for (index, statement) in statements.iter().enumerate() {
         match statement {
             Statement::CreateTrigger(trigger) => {
                 let Some(created) = FiringTrigger::of(trigger) else { continue };
@@ -62,6 +68,7 @@ pub(super) fn live_triggers(statements: &[Statement]) -> Vec<&CreateTrigger> {
             }
             _ => {}
         }
+        checkpoints.follow(index, &mut triggers);
     }
-    triggers.into_iter().map(|(trigger, _)| trigger).collect()
+    checkpoints.finish(triggers).into_iter().map(|(trigger, _)| trigger).collect()
 }

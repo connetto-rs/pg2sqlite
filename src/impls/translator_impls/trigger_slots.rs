@@ -22,6 +22,7 @@
 //! | Other plain table, `GRANT`, `REVOKE` | Keep | Keep |
 //! | Reshape or trigger rebuild of this slot | Rebuild | Cancel pending and rebuild |
 //! | Other source, even if skipped | Process | Flush first |
+//! | `ROLLBACK`, `ROLLBACK TO` | Return to the slots where it rolls back to | Discard |
 //! | End of batch | Finish | Flush first |
 //! | Translation error | Discard batch | Discard batch |
 //!
@@ -50,6 +51,7 @@ use sqlparser::ast::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
+    history::transactions::{Checkpoints, Outline},
     impls::{
         ast_builder::{self, drop_view},
         object_name::{
@@ -266,7 +268,7 @@ fn merged_name(slot: &SlotKey) -> ObjectName {
 
 /// The row triggers in force, by folded table and trigger name, so a table's
 /// triggers iterate in PostgreSQL's firing order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Roster {
     triggers: BTreeMap<(TableKey, String), CreateTrigger>,
 }
@@ -309,14 +311,15 @@ impl Roster {
 /// `NEW`, so that it frames its table's `AFTER UPDATE` triggers.
 pub(crate) fn shared_slot_triggers(
     statements: &[Statement],
+    outline: &Outline,
     kept: impl Fn(&CreateTrigger) -> bool,
     maintains: impl Fn(&CreateTrigger) -> bool,
 ) -> BTreeSet<(TableKey, String)> {
-    let mut roster = Roster::default();
-    let mut constraints = Roster::default();
-    let mut maintainers = BTreeSet::new();
+    let mut in_force = (Roster::default(), Roster::default(), BTreeSet::new());
+    let mut checkpoints = Checkpoints::new(outline);
     let mut shared = BTreeSet::new();
-    for statement in statements {
+    for (index, statement) in statements.iter().enumerate() {
+        let (roster, constraints, maintainers) = &mut in_force;
         match statement {
             Statement::CreateTrigger(trigger) => {
                 let key = trigger_key(trigger);
@@ -335,10 +338,10 @@ pub(crate) fn shared_slot_triggers(
                 if maintains(trigger) {
                     maintainers.insert(key.clone());
                 }
-                mark_framed(&roster, &constraints, &maintainers, &key.0, &mut shared);
+                mark_framed(roster, constraints, maintainers, &key.0, &mut shared);
             }
             Statement::DropTrigger(drop) => {
-                for roster in [&mut roster, &mut constraints] {
+                for roster in [roster, constraints] {
                     if let Some(key) = roster.dropped_key(drop) {
                         roster.triggers.remove(&key);
                         maintainers.remove(&key);
@@ -347,6 +350,7 @@ pub(crate) fn shared_slot_triggers(
             }
             _ => {}
         }
+        checkpoints.follow(index, &mut in_force);
     }
     shared
 }
@@ -524,7 +528,7 @@ fn pair_dependence<DB: sql_traits::traits::DatabaseLike>(
 /// The triggers keeping the referenced side of a foreign key
 /// ([`super::hidden_referenced_rows`]) join their referenced table's `AFTER`
 /// slots under the name PostgreSQL's trigger for the key sorts under.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct TriggerSlots {
     roster: Roster,
     /// The row triggers assigning `NEW` in force.
@@ -555,6 +559,7 @@ pub(crate) struct TriggerSlots {
 
 /// A key trigger as the translation emitted it, with its slot and the name
 /// it sorts under there.
+#[derive(Clone)]
 struct KeyPart {
     slot: SlotKey,
     sort: String,

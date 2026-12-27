@@ -24,7 +24,10 @@ use sqlparser::{
 use crate::no_std::prelude::*;
 use crate::{
     catalog::{Ingestion, local_ingestor},
-    history,
+    history::{
+        self,
+        transactions::{Checkpoints, Outline},
+    },
     impls::{
         batch_cache::{KeyClasses, address},
         column_access,
@@ -48,12 +51,16 @@ use crate::{
             rls::generate_rls_audit_table,
             statement::is_data_movement_statement,
             table_shape,
-            trigger_follower::{Reemission, TriggerFollower, alters_row_security_alone},
+            trigger_follower::{
+                LiveTriggers, Reemission, TriggerFollower, alters_row_security_alone,
+            },
             trigger_slots::{TriggerSlots, folded},
             truncation,
         },
     },
-    options::{Declaration, Pg2SqliteOptions, TranslationContext, names_temporary_table},
+    options::{
+        Declaration, FollowedCatalogs, Pg2SqliteOptions, TranslationContext, names_temporary_table,
+    },
     prelude::ReverseTranslator,
     reversed::ReversedStatement,
     script::{HelperFunction, Script},
@@ -271,6 +278,7 @@ fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
     statements: &[Statement],
     snapshots: &Snapshots<DB>,
     initial_schema: Option<&DB>,
+    outline: &Outline,
     context: &mut TranslationContext<'_, DB>,
 ) {
     use crate::impls::translator_impls::deferred_constraint::DeferredTrigger;
@@ -342,6 +350,7 @@ fn populate_prewalk_catalogs<DB: crate::catalog::Catalog>(
     // A trigger left to the server never fires on SQLite, so it shares no slot.
     let shared = crate::impls::translator_impls::trigger_slots::shared_slot_triggers(
         statements,
+        outline,
         |trigger| !context.leaves_out_trigger(trigger),
         maintains,
     );
@@ -993,7 +1002,7 @@ impl<DB: crate::catalog::Catalog> Clone for Position<'_, '_, DB> {
 impl<DB: crate::catalog::Catalog> Copy for Position<'_, '_, DB> {}
 
 /// What the statements translated so far leave live.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Trackers {
     trigger_slots: TriggerSlots,
     marker_tables: MarkerTables,
@@ -1010,6 +1019,16 @@ type Reshaped<'s, DB> =
 
 /// The physical shape and its written key metadata.
 type ReplicaShape<'s, DB> = (&'s DB, &'s DB);
+
+/// What [`Pg2Sqlite::translate_units`] holds where a rollback returns to.
+#[derive(Clone)]
+struct Progress<'s, DB> {
+    trackers: Trackers,
+    live_triggers: LiveTriggers,
+    applied: Option<ReplicaShape<'s, DB>>,
+    dispatchers: BTreeSet<ObjectName>,
+    catalogs: FollowedCatalogs,
+}
 
 impl Trackers {
     /// Installs each shared slot in the last unit that contributed a key.
@@ -1884,6 +1903,7 @@ impl Pg2Sqlite {
             initial_schema,
         } = prepared;
         let statements = &*sources;
+        let outline = Outline::new(statements, &dispositions);
         let starting = initial_schema.as_deref();
         // The translation reads again what registering the triggers left to
         // the server proved against the same schemas. The schemas stay alive
@@ -1907,13 +1927,13 @@ impl Pg2Sqlite {
         if let Some(schema) = starting {
             register_held_fts_indexes(schema, context)?;
         }
-        populate_prewalk_catalogs(statements, &snapshots, starting, context);
+        populate_prewalk_catalogs(statements, &snapshots, starting, &outline, context);
         register_deferred_key_checks(starting.into_iter().chain([&*snapshots.schema]), context)?;
         if let Some(schema) = starting {
             register_stored_deferred_check(schema, context);
         }
         let (mut translated, mut warnings) = Self::translate_units(
-            statements,
+            (statements, &outline),
             &snapshots,
             &dispositions,
             starting,
@@ -1927,7 +1947,7 @@ impl Pg2Sqlite {
             |at, create_table| pass_through_view(&snapshots, context, at, create_table),
         )?;
         crate::impls::translator_impls::unfired_versions::leave_out(statements, &mut translated);
-        crate::impls::translator_impls::replica_filled::fire_fills_first(&mut translated);
+        crate::impls::translator_impls::replica_filled::fire_fills_first(&mut translated, &outline);
         let schemas = [&*schema, &*snapshots.schema].into_iter();
         let prelude = generated_prelude(&translated, schemas, &options, had_rls_tables, context)?;
         let client_functions =
@@ -1961,8 +1981,8 @@ impl Pg2Sqlite {
             prelude
                 .iter()
                 .chain(&refusals_record)
-                .map(|(label, statement)| (Source::Generated(label), statement))
-                .chain(sourced(statements, &translated)),
+                .map(|(label, statement)| (Source::Generated(label), statement)),
+            (sourced(statements, &translated), &outline),
         )?;
 
         Ok(PreparedStatements {
@@ -1981,7 +2001,7 @@ impl Pg2Sqlite {
     /// `initial_schema` when given, answering its emitted statements and the
     /// warnings the translation raised.
     fn translate_units<DB: crate::catalog::Catalog>(
-        statements: &[Statement],
+        (statements, outline): (&[Statement], &Outline),
         snapshots: &Snapshots<DB>,
         dispositions: &[Disposition],
         initial_schema: Option<&DB>,
@@ -1992,9 +2012,9 @@ impl Pg2Sqlite {
         let mut follower = TriggerFollower::default();
         let initial_triggers = context.seed_table_triggers(initial_schema);
         trackers.shape_triggers.clone_from(&initial_triggers);
-        context.settle_batch_triggers(statements, &initial_triggers);
+        context.settle_batch_triggers(statements, outline, &initial_triggers);
         let stamps = crate::impls::translator_impls::insert_stamp::find(
-            statements,
+            (statements, outline),
             initial_schema,
             &*snapshots.schema,
             context,
@@ -2007,8 +2027,16 @@ impl Pg2Sqlite {
         let mut applied = None;
         let shape = &*snapshots.schema;
         populate_spatial_index_catalog(statements, &*snapshots.schema, context);
+        let mut checkpoints = Checkpoints::<Progress<'_, DB>>::new(outline);
         for (index, statement) in statements.iter().enumerate() {
-            if !continues_declarations(statement) {
+            if let Some(progress) = checkpoints.returned(index) {
+                // The rollback undoes every statement with a pending slot.
+                trackers = progress.trackers;
+                follower.return_to(progress.live_triggers);
+                applied = progress.applied;
+                emitted_dispatchers = progress.dispatchers;
+                context.return_to(progress.catalogs);
+            } else if !continues_declarations(statement) {
                 trackers.finish_declarations(
                     &mut translated,
                     &mut emitted_dispatchers,
@@ -2042,6 +2070,10 @@ impl Pg2Sqlite {
                     });
                     translated.push(Vec::new());
                 }
+                Disposition::Translate if outline.rolls_back(index) => {
+                    let at = snapshots.position(index, context);
+                    translated.push(Trackers::translate(statement, at, &mut emit)?);
+                }
                 Disposition::Translate => {
                     let at = snapshots.position(index, context);
                     let sides = event_sides(snapshots, index, at);
@@ -2062,6 +2094,15 @@ impl Pg2Sqlite {
                     translated.push(emitted);
                 }
             }
+            checkpoints.keep(index, || {
+                Progress {
+                    trackers: trackers.clone(),
+                    live_triggers: follower.live_triggers(),
+                    applied,
+                    dispatchers: emitted_dispatchers.clone(),
+                    catalogs: context.followed(),
+                }
+            });
         }
         trackers.finish_declarations(&mut translated, &mut emitted_dispatchers, |index| {
             snapshots.position(index, context)
@@ -2134,7 +2175,12 @@ impl Pg2Sqlite {
         } else {
             // The batch cache keeps answers against the schema written.
             let context = context.with_written_schema(&*schema);
-            crate::impls::derived_writes::reads_left_to_server(&*schema, &sources, &context)
+            let outline = Outline::new(&sources, &dispositions);
+            crate::impls::derived_writes::reads_left_to_server(
+                &*schema,
+                (&sources, &outline),
+                &context,
+            )
         };
         context.batch_cache().borrow_mut().forget();
         warnings.extend(left_to_server?);

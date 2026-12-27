@@ -172,6 +172,27 @@ CREATE TRIGGER invitations_frozen AFTER UPDATE ON invitations
 }
 
 #[test]
+fn a_reading_trigger_whose_drop_is_rolled_back_is_named() {
+    let pg = format!(
+        "{INVITATIONS}
+GRANT UPDATE (email) ON invitations TO app;
+CREATE FUNCTION refuse_reaccepting() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.accepted_by_id IS NOT NULL THEN
+    RAISE EXCEPTION 'invitation already accepted';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER invitations_once BEFORE UPDATE ON invitations
+  FOR EACH ROW EXECUTE FUNCTION refuse_reaccepting();
+BEGIN; DROP TRIGGER invitations_once ON invitations; ROLLBACK;"
+    );
+    let named = readers_in(stored_warnings(&pg, &options()));
+    assert!(named.iter().any(|(_, name, ..)| name == "invitations_once"), "{named:?}");
+}
+
+#[test]
 fn readers_of_rows_a_cascade_removes_are_named() {
     let pg = "
 CREATE TABLE memberships (organization_id INT NOT NULL, user_id INT NOT NULL,
