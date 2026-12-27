@@ -26,7 +26,7 @@ use super::{
     callee::substitute,
     cte_builder::CteBuilder,
     per_row::unassigned_row,
-    raise::raise_statement,
+    raise::{raise_statement, raises},
     returns::without_early_returns,
     scope::{
         Binding, BodyScope, BoundValue, RowValue, TriggerFacts, UnreadField, expand_relation, fold,
@@ -1275,7 +1275,7 @@ impl PlPgSqlTranslator {
         // Each condition is recorded where it is tested, so an assignment
         // under the `IF` leaves the merge reading the values it tested.
         let tested_from = scope.tested_count();
-        let mut assigned: Vec<Vec<Binding>> = Vec::new();
+        let mut assigned: Vec<Option<Vec<Binding>>> = Vec::new();
         let mut last = &conditional.otherwise;
         let decider = Decider { schema, options, bound: &|_| None };
 
@@ -1316,7 +1316,8 @@ impl PlPgSqlTranslator {
                 result.extend(Self::translate_node(function, node, scope, schema, options, emit)?);
             }
             scope.pop_condition();
-            assigned.push(Self::assignments_made(scope, &outer));
+            // What follows the `IF` never runs after a branch that raises.
+            assigned.push((!raises(statements)).then(|| Self::assignments_made(scope, &outer)));
             // A `NULL` condition is not true, so it leaves the later branches
             // to run, as in PostgreSQL.
             negated.push(Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(translated)))));
@@ -1337,8 +1338,8 @@ impl PlPgSqlTranslator {
         let branches: Vec<(Option<Expr>, Vec<Binding>)> = scope
             .take_tested(tested_from)
             .into_iter()
-            .map(Some)
             .zip(assigned)
+            .filter_map(|(condition, assignments)| Some((Some(condition), assignments?)))
             .chain(otherwise.map(|assignments| (None, assignments)))
             .collect();
         let written = scope.end_if();
@@ -1379,6 +1380,8 @@ impl PlPgSqlTranslator {
 
     /// Binds each variable a branch assigned to a `CASE` over the branch
     /// conditions, falling back to the value before the `IF` when none ran.
+    /// A branch assigning it nothing gives that value too, ahead of the
+    /// branches after it that assign it.
     ///
     /// The conditions and values are the PostgreSQL ones, translated where
     /// the binding is read.
@@ -1397,7 +1400,7 @@ impl PlPgSqlTranslator {
         }
 
         for name in names {
-            let mut otherwise = outer
+            let earlier = outer
                 .iter()
                 .chain(scope.persistent_binding(name))
                 .find(|binding| binding.name == name)
@@ -1406,15 +1409,23 @@ impl PlPgSqlTranslator {
                     |binding| binding.value.clone(),
                 );
             let mut arms: Vec<(Expr, BoundValue)> = Vec::new();
+            let mut arms_assigned = 0;
+            let mut otherwise = None;
             for (condition, assignments) in branches {
-                let Some(assigned) = assignments.iter().find(|binding| binding.name == name) else {
-                    continue;
-                };
+                let assigned = assignments.iter().find(|binding| binding.name == name);
+                let value = assigned.map_or(&earlier, |binding| &binding.value);
                 match condition {
-                    Some(condition) => arms.push((condition.clone(), assigned.value.clone())),
-                    None => otherwise = assigned.value.clone(),
+                    Some(condition) => arms.push((condition.clone(), value.clone())),
+                    None => otherwise = assigned.map(|binding| binding.value.clone()),
+                }
+                if assigned.is_some() {
+                    arms_assigned = arms.len();
                 }
             }
+            // The `ELSE` gives the earlier value to the branches after the
+            // last one assigning.
+            arms.truncate(arms_assigned);
+            let otherwise = otherwise.unwrap_or(earlier);
             scope.bind_merged(Binding {
                 name: name.to_string(),
                 value: Self::merged_value(arms, otherwise),
