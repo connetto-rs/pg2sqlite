@@ -32,13 +32,13 @@ const VIOLATION: Option<&str> = Some("new row violates row-level security policy
 
 /// A row a write returns.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, QueryableByName)]
-struct Returned {
+pub(super) struct Returned {
     #[diesel(sql_type = diesel::sql_types::Integer)]
-    id: i32,
+    pub(super) id: i32,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    tag: Option<String>,
+    pub(super) tag: Option<String>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    note: Option<String>,
+    pub(super) note: Option<String>,
 }
 
 /// PostgreSQL acting as `app` and a replica of one schema.

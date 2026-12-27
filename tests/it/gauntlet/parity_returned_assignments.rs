@@ -6,7 +6,9 @@ use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
 
 use super::{
-    harness::execute_ddl, parity_assigned_keys::batch, parity_filled_policies::Engines,
+    harness::execute_ddl,
+    parity_assigned_keys::batch,
+    parity_filled_policies::{Engines, Returned, items},
     parity_insert_stamps,
 };
 use crate::{helpers, helpers::catalogs::BothCatalogs};
@@ -117,6 +119,38 @@ fn a_delivered_row_returns_as_the_server_sent_it() {
                 engines.return_alike("UPDATE items SET tag = 'c' RETURNING *");
             }
         }
+    }
+}
+
+/// The view computes the value where the batch creating the trigger also holds
+/// the insert.
+#[test]
+fn an_insert_in_the_batch_of_its_trigger_returns_the_value() {
+    for fill in [STAMP, "NEW.tag := coalesce(NEW.note, 'none')"] {
+        let schema = batch("INT", COLUMNS, "INSERT OR UPDATE OF tag", &[fill], SECURED);
+        let insert = "INSERT INTO items VALUES (1, 'a', 'n'), (2, NULL, NULL) RETURNING *";
+        let translated = BothCatalogs::default()
+            .sql(&format!("CREATE ROLE app;{schema}{insert};"))
+            .expect("parse")
+            .translate(&parity_insert_stamps::options())
+            .expect("translate")
+            .into_vec();
+        let (insert, schema) = translated.split_last().expect("a statement");
+        let mut replica = helpers::establish_connection();
+        parity_insert_stamps::delivering(&mut replica, false);
+        execute_ddl(&mut replica, schema);
+        let returned: Vec<_> = diesel::sql_query(insert.to_string())
+            .load::<Returned>(&mut replica)
+            .expect("insert")
+            .into_iter()
+            .map(|row| (row.id, row.tag, row.note))
+            .collect();
+        let stored: Vec<(i32, Option<String>, Option<String>)> =
+            items::table.order(items::id).load(&mut replica).expect("read the replica");
+        let tags = if fill == STAMP { [Some("stamped"), None] } else { [Some("n"), Some("none")] };
+        let [first, second] = tags.map(|tag| tag.map(str::to_owned));
+        assert_eq!(stored, [(1, first, Some("n".to_owned())), (2, second, None)], "{insert}");
+        assert_eq!(returned, stored, "{insert}");
     }
 }
 
