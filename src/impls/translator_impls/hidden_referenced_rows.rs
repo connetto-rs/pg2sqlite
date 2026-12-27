@@ -1190,9 +1190,12 @@ pub(crate) fn declared<DB: sql_traits::traits::DatabaseLike>(
     let written = options.written_schema().unwrap_or(schema);
     let keys = Key::of_named(table, written, options)?;
     let skipped = added.map_or(0, |added| keys.len().saturating_sub(added));
+    let settled = Key::of_named(table, schema, options)?;
     let mut statements = Vec::new();
     for key in &keys[skipped..] {
-        statements.extend(referenced_side(key, written, schema, options, emit)?);
+        // A key declared again after a rollback is another key in `schema`.
+        let held = settled.iter().find(|held| held.name() == key.name()).unwrap_or(key);
+        statements.extend(referenced_side((key, written), (held, schema), options, emit)?);
         statements.extend(referencing_side(key, written, schema, options)?);
     }
     statements.extend(body_statement_keys::declared(table, added, schema, options)?);
@@ -1225,7 +1228,7 @@ fn referencing_side<DB: sql_traits::traits::DatabaseLike>(
     };
     let parts = Parts::of(key, written, written, true, options)?;
     let names = key.names();
-    let queues = key.constraint.deferral(schema) == ConstraintDeferral::InitiallyDeferred;
+    let queues = key.constraint.deferral(written) == ConstraintDeferral::InitiallyDeferred;
     let missing = parts.missing_referenced();
     let mut body = raise(&format!(
         "{}insert or update on table \"{}\" violates foreign key constraint \"{}\"",
@@ -1290,14 +1293,14 @@ fn referencing_side<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The statements keeping the referenced side of `key`, its columns read from
-/// `written` and its rows held or not as `schema` has them, every action for a
+/// `written` and its rows held or not as `schema` has them, where `held` is
+/// the key of that name, every action for a
 /// key into rows some acting role may not hold, the actions writing rows
 /// [`runs_actions`] runs as triggers and what runs in PostgreSQL's order for
 /// any other.
 fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
-    key: &Key<'_, DB>,
-    written: &DB,
-    schema: &DB,
+    (key, written): (&Key<'_, DB>, &DB),
+    (held, schema): (&Key<'_, DB>, &DB),
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
@@ -1308,8 +1311,8 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
         options,
     )?;
     let hides = unheld.is_some();
-    let (runs, past_guards) = key.action_triggers(schema, options)?;
-    let ordered = if hides { [false; 2] } else { key.ordered(schema, options)? };
+    let (runs, past_guards) = held.action_triggers(schema, options)?;
+    let ordered = if hides { [false; 2] } else { held.ordered(schema, options)? };
     if (!hides && !runs && !ordered.contains(&true)) || key.references_withheld(schema, options)? {
         return Ok(Vec::new());
     }
@@ -1317,7 +1320,7 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
     if let Some(unheld) = unheld {
         emit(unheld.warning(key.name(), &names, options));
     }
-    refuse_cycle(key, hides, past_guards, schema, options)?;
+    refuse_cycle(held, hides, past_guards, schema, options)?;
     let parent_backed = hides
         || references_table_with_backing(
             schema,
@@ -1328,7 +1331,7 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
     let derived = options.get_server_derived_write_function();
     let mut statements = Vec::new();
     let mut queued = Vec::new();
-    for ((event, action), ordered) in key.actions(schema).into_iter().zip(ordered) {
+    for ((event, action), ordered) in key.actions(written).into_iter().zip(ordered) {
         if !(hides || ordered || (runs && writes_rows(action))) {
             continue;
         }
@@ -1350,7 +1353,7 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
         };
         // A queued check tests its condition when the commit drains it.
         let (body, when) = match refused {
-            Some(condition) if key.queues(action, schema) => {
+            Some(condition) if key.queues(action, written) => {
                 (format!("{body} WHERE {condition}"), None)
             }
             refused => (body, refused),
@@ -1364,7 +1367,7 @@ fn referenced_side<DB: sql_traits::traits::DatabaseLike>(
                 firing.body = definer::as_key_action(firing.body);
             }
         }
-        if key.queues(action, schema) {
+        if key.queues(action, written) {
             queued.push(firing);
         } else {
             let QueuedEvent { table, event: fired, condition, body, .. } = firing;
