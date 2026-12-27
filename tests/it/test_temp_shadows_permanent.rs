@@ -60,6 +60,32 @@ fn dropping_a_qualified_index_preserves_the_temporary_one_shadowing_it() {
     assert_eq!(rows, vec![Some("3".to_string()), Some("2".to_string())]);
 }
 
+/// PostgreSQL 18.7 keeps the unique key of the index left standing, whichever
+/// of the two the statement drops.
+#[test]
+fn dropping_a_nulls_not_distinct_index_leaves_its_namesake_enforcing() {
+    let unique = "NULLS NOT DISTINCT";
+    for (lasting, passing, drop, kept) in [
+        (unique, unique, "DROP INDEX public.shared_name", ["2", "1"]),
+        (unique, unique, "DROP INDEX shared_name", ["1", "2"]),
+        (unique, unique, "DROP INDEX pg_temp.shared_name", ["1", "2"]),
+        (unique, "", "DROP INDEX shared_name", ["1", "2"]),
+        ("", unique, "DROP INDEX public.shared_name", ["2", "1"]),
+    ] {
+        let rows = run_translated_default(&format!(
+            "CREATE TABLE lasting (id INTEGER, tag INTEGER);
+             CREATE TEMP TABLE passing (id INTEGER, tag INTEGER);
+             CREATE UNIQUE INDEX shared_name ON lasting(id) {lasting};
+             CREATE UNIQUE INDEX shared_name ON passing(tag) {passing};
+             {drop};
+             INSERT INTO lasting VALUES (NULL,1),(NULL,2) ON CONFLICT DO NOTHING;
+             INSERT INTO passing VALUES (1,NULL),(2,NULL) ON CONFLICT DO NOTHING;
+             SELECT count(*) FROM lasting UNION ALL SELECT count(*) FROM passing;"
+        ));
+        assert_eq!(rows, kept.map(|count| Some(count.to_owned())), "{lasting} {passing} {drop}");
+    }
+}
+
 #[test]
 fn an_attached_index_keeps_its_database_beside_a_temporary_namesake() {
     let indexes = [
