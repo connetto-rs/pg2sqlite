@@ -759,13 +759,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
                 }
             }
         };
-        check_session_reads(
-            name,
-            self.enclosing(helper),
-            self.options.running_as().map(ActionOwner::name),
-            &body,
-            self.schema,
-        )?;
+        check_session_reads(self.enclosing(helper), &body, self.schema)?;
         check_groups_no_rows(name, helper, &body, self.schema)?;
         self.check_immutable(helper, &body)?;
         let runs_as = self.runs_as(name, helper, caller)?;
@@ -955,19 +949,12 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
                 ));
             }
         }
-        let running_as = self.options.running_as().map(ActionOwner::name);
         let held = outputs
             .iter()
             .zip(substitution.selected)
             .filter_map(|((value, _), selected)| value.expression().filter(|_| selected));
         for held in held {
-            check_session_reads(
-                validator_name,
-                self.enclosing(validator),
-                running_as,
-                held,
-                self.schema,
-            )?;
+            check_session_reads(self.enclosing(validator), held, self.schema)?;
             self.check_immutable(validator, held)?;
         }
         Ok(Some(body))
@@ -1081,13 +1068,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
             ));
         }
         let mut statement = Statement::Query(query);
-        check_session_reads(
-            name,
-            self.enclosing(helper),
-            self.options.running_as().map(ActionOwner::name),
-            &statement,
-            self.schema,
-        )?;
+        check_session_reads(self.enclosing(helper), &statement, self.schema)?;
         self.check_immutable(helper, &statement)?;
         self.qualify_calls(name, helper, self.runs_as(name, helper, caller)?, &mut statement)?;
         // A helper function evaluates each argument once per call, as
@@ -3074,12 +3055,9 @@ fn session_reads<N: Walk>(body: &N) -> Vec<SessionRead> {
 /// Refuses a body whose session reads answer differently in place of the
 /// call: a setting a function in `enclosing`, the function itself or one
 /// whose body it is expanded into, sets for its own duration, and the role
-/// when one of them is `SECURITY DEFINER` or sets the role, or when the call
-/// sits in a body running as `running_as`.
+/// when one of them is `SECURITY DEFINER` or sets the role.
 fn check_session_reads<'f, N: Walk, F: FunctionLike + 'f>(
-    name: &ObjectName,
     enclosing: impl Iterator<Item = &'f F>,
-    running_as: Option<&str>,
     body: &N,
     schema: &F::DB,
 ) -> Result<(), Error> {
@@ -3088,15 +3066,6 @@ fn check_session_reads<'f, N: Walk, F: FunctionLike + 'f>(
         return Ok(());
     }
     let reads_role = reads.iter().any(|read| matches!(read, SessionRead::ActingRole(_)));
-    if reads_role && let Some(owner) = running_as {
-        return Err(refusal(
-            name,
-            &format!(
-                "reads the current role and is called in a body running as {owner}, which the \
-                 role names there and in place of the call would not"
-            ),
-        ));
-    }
     for function in enclosing {
         if reads_role && function.security_mode() == FunctionSecurity::Definer {
             return Err(catalog_refusal(
