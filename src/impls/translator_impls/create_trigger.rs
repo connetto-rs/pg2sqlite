@@ -1410,6 +1410,7 @@ impl crate::traits::translator::TranslatorWithContext for CreateTrigger {
                 guard.as_ref(),
                 options,
             );
+            super::target_alias::unalias_targets(&mut function_body.statements);
             // SQLite rejects an empty BEGIN END, and dropping the trigger would
             // orphan a later DROP TRIGGER.
             let function_body = substitute_no_op_body_when_empty(function_body, emit);
