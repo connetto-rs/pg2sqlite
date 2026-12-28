@@ -268,6 +268,7 @@ fn a_converted_text_is_warned_about_and_a_built_value_is_not() {
         "SELECT jsonb_build_array(id) FROM docs;",
         "SELECT jsonb_set(body, '{a}', '2', false) FROM docs;",
         "SELECT ('[1, 2]'::jsonb)::text;",
+        "SELECT (jsonb '[1, 2]')::text;",
     ] {
         assert_eq!(downgrades(statement), [""; 0], "{statement}");
     }
@@ -286,6 +287,7 @@ fn equality_reaches_the_rows_of_every_query_form() {
         ("body IN ((SELECT raw::jsonb FROM docs WHERE id = 2))", &["2"]),
         ("body IN (VALUES ('[1, 2]'::jsonb), ('4'::jsonb))", &["2"]),
         ("(body = raw::jsonb)", &["1", "2"]),
+        ("body = (jsonb_build_array(1, 2))", &["2"]),
         ("body <> ANY (ARRAY['[1, 2]'::jsonb])", &["1"]),
         ("body = ALL (ARRAY['[1, 2]'::jsonb])", &["2"]),
         (
@@ -302,6 +304,7 @@ fn equality_reaches_the_rows_of_every_query_form() {
     for condition in [
         "body <> ANY (ARRAY['1'::jsonb, '2'::jsonb])",
         "body = ALL (ARRAY['1'::jsonb, '2'::jsonb])",
+        "body IN (SELECT * FROM (SELECT raw::jsonb AS r FROM docs) s)",
     ] {
         let message = refusal(&format!("SELECT id FROM docs WHERE {condition};"));
         assert!(message.contains("compares jsonb values as documents"), "{condition}: {message}");
@@ -348,7 +351,7 @@ fn a_registered_function_answering_jsonb_goes_through_json() {
 }
 
 /// The reversal reads a document out of a text column as `jsonb`, and leaves
-/// a `CASE` of another shape as it is.
+/// a `CASE` or a subquery of another shape as it is.
 #[test]
 fn only_the_emitted_read_reverses_to_an_extraction() {
     let schema = BothCatalogs::default().sql(TABLE).expect("parse");
@@ -365,6 +368,11 @@ fn only_the_emitted_read_reverses_to_an_extraction() {
         (
             "SELECT CASE coalesce(kind, raw) WHEN 'a' THEN 'b' END FROM docs",
             "SELECT CASE coalesce(kind, raw) WHEN 'a' THEN 'b' END FROM docs",
+        ),
+        ("SELECT (SELECT 1) FROM docs", "SELECT (SELECT 1) FROM docs"),
+        (
+            "SELECT (SELECT raw FROM (SELECT raw FROM docs) AS s) FROM docs",
+            "SELECT (SELECT raw FROM (SELECT raw FROM docs) AS s) FROM docs",
         ),
     ] {
         let reversed = schema
@@ -402,4 +410,60 @@ fn the_emitted_reads_reverse_to_postgres() {
             .join("; ");
         assert_eq!(reversed, postgres, "{}", emitted(statement));
     }
+}
+
+/// A row compares field by field, and only its `jsonb` fields as documents.
+#[test]
+fn a_row_compares_its_jsonb_fields_as_documents() {
+    let rows = r#"INSERT INTO docs (id, body, raw, kind) VALUES
+        (1, '[1, 2]', '[1,2]', '[1, 2]'), (2, '[3]', '[1,2]', 'x');"#;
+    for (condition, ids) in [
+        ("(id, body) = (1, raw::jsonb)", &["1"][..]),
+        ("(id, body) <> (1, raw::jsonb)", &["2"]),
+        ("(id, body) IS DISTINCT FROM (1, raw::jsonb)", &["2"]),
+        ("(id, body) IS NOT DISTINCT FROM (1, raw::jsonb)", &["1"]),
+        ("(kind, body) = ('[1, 2]', '[1,2]')", &["1"]),
+        ("(id, body) IN ((1, raw::jsonb), (2, '[4]'))", &["1"]),
+        ("(id, body) NOT IN ((1, raw::jsonb), (2, '[4]'))", &["2"]),
+        ("(id, body) IN (SELECT id, raw::jsonb FROM docs)", &["1"]),
+        ("(id, body) IN (VALUES (1, '[1,2]'::jsonb), (2, '[4]'::jsonb))", &["1"]),
+        ("(id, '[1,2]') IN (SELECT id, body FROM docs)", &["1"]),
+        ("(id, '[1,2]') = ANY (SELECT id, body FROM docs)", &["1"]),
+        ("(id, body) <> ALL (SELECT id, raw::jsonb FROM docs)", &["2"]),
+        ("(id, body) = (SELECT id, raw::jsonb FROM docs WHERE id = 1)", &["1"]),
+        ("(SELECT id, body FROM docs WHERE id = 1) = (id, '[1,2]')", &["1"]),
+        ("CASE (id, body) WHEN (1, raw::jsonb) THEN true ELSE false END", &["1"]),
+        ("'[1,2]' = ANY (SELECT body FROM docs)", &["1", "2"]),
+        ("id = 1 AND '[1,2]' = ANY (ARRAY[body, '[4]'::jsonb])", &["1"]),
+    ] {
+        assert_eq!(
+            answers(&format!("{rows} SELECT id FROM docs WHERE {condition} ORDER BY id;")),
+            some(ids),
+            "{condition}"
+        );
+        assert!(
+            downgrades(&format!("SELECT id FROM docs WHERE {condition};"))
+                .iter()
+                .any(|construct| construct == "jsonb comparison"),
+            "{condition}"
+        );
+    }
+    assert_eq!(
+        emitted("SELECT id FROM docs WHERE (kind, body) = ('[1, 2]', '[1, 2]');"),
+        "SELECT id FROM docs WHERE (kind, json(body)) = ('[1, 2]', '[1,2]')"
+    );
+    for condition in [
+        "(id, body) < (1, '2')",
+        "(id, '2') >= (SELECT id, body FROM docs LIMIT 1)",
+        "'2' < ANY (SELECT body FROM docs)",
+        "(id, body) BETWEEN (1, '2') AND (2, '3')",
+    ] {
+        let message = refusal(&format!("SELECT id FROM docs WHERE {condition};"));
+        assert!(message.contains("orders jsonb"), "{condition}: {message}");
+    }
+    let message = refusal(
+        "SELECT id FROM docs WHERE (id, body) IN (SELECT * FROM (SELECT id, body FROM docs) s);",
+    );
+    assert!(message.contains("compares jsonb values as documents"), "{message}");
+    assert_eq!(downgrades("SELECT id FROM docs WHERE (id, kind) = (1, 'x');"), [""; 0]);
 }

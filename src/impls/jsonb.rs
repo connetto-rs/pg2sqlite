@@ -317,58 +317,61 @@ pub(crate) fn finish<DB: DatabaseLike>(
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
-    let is_jsonb = |side: &Expr| is_jsonb_typed(side, schema, options);
-    match source {
+    let sides_fields =
+        |sides: &[&Expr]| jsonb_fields(&sides.iter().copied(), None, schema, options);
+    let fields = match source {
         Expr::BinaryOp {
             left,
             op:
-                op @ (BinaryOperator::Eq
+                BinaryOperator::Eq
                 | BinaryOperator::NotEq
                 | BinaryOperator::Lt
                 | BinaryOperator::LtEq
                 | BinaryOperator::Gt
-                | BinaryOperator::GtEq),
+                | BinaryOperator::GtEq,
             right,
-        } if is_jsonb(left) || is_jsonb(right) => {
-            if !matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) {
-                return Err(order_refusal(source));
+        }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => sides_fields(&[left, right]),
+        Expr::Between { expr, low, high, .. } => sides_fields(&[expr, low, high]),
+        Expr::In { expr, target: InTarget::List(items), .. } => {
+            jsonb_fields(&core::iter::once(&**expr).chain(items), None, schema, options)
+        }
+        Expr::In { expr, target: InTarget::Subquery(query), .. } => {
+            jsonb_fields(&core::iter::once(&**expr), Some(query), schema, options)
+        }
+        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+            let elements = match unnest(right) {
+                Expr::Array(array) => array.elem.as_slice(),
+                _ => core::slice::from_ref(&**right),
+            };
+            jsonb_fields(&core::iter::once(&**left).chain(elements), None, schema, options)
+        }
+        Expr::Case { operand: Some(operand), conditions, .. } => {
+            let arms = conditions.iter().map(|arm| &arm.condition);
+            jsonb_fields(&core::iter::once(&**operand).chain(arms), None, schema, options)
+        }
+        _ => None,
+    };
+    if let Some(fields) = fields {
+        let orders = match source {
+            Expr::Between { .. } => true,
+            Expr::BinaryOp { op, .. }
+            | Expr::AnyOp { compare_op: op, .. }
+            | Expr::AllOp { compare_op: op, .. } => {
+                !matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq)
             }
-            compared(source, translated, options, emit)
+            _ => false,
+        };
+        if orders {
+            return Err(order_refusal(source));
         }
-        Expr::Between { expr, low, high, .. } if [expr, low, high].iter().any(|e| is_jsonb(e)) => {
-            Err(order_refusal(source))
-        }
-        Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right)
-            if is_jsonb(left) || is_jsonb(right) =>
-        {
-            compared(source, translated, options, emit)
-        }
-        Expr::In { expr, target: InTarget::List(items), .. }
-            if is_jsonb(expr) || items.iter().any(is_jsonb) =>
-        {
-            compared(source, translated, options, emit)
-        }
-        Expr::In { expr, target: InTarget::Subquery(query), .. }
-            if is_jsonb(expr) || answers_jsonb(query, 0, schema, options) =>
-        {
-            compared(source, translated, options, emit)
-        }
-        Expr::AnyOp { left, compare_op, .. } | Expr::AllOp { left, compare_op, .. }
-            if is_jsonb(left) =>
-        {
-            if matches!(compare_op, BinaryOperator::Eq | BinaryOperator::NotEq) {
-                return compared(source, translated, options, emit);
-            }
-            Err(order_refusal(source))
-        }
-        Expr::Case { operand: Some(operand), conditions, .. }
-            if is_jsonb(operand) || conditions.iter().any(|arm| is_jsonb(&arm.condition)) =>
-        {
-            compared(source, translated, options, emit)
-        }
+        return compared(source, translated, &fields, options, emit);
+    }
+    match source {
         Expr::Function(call) => finished_call(source, call, translated, schema, options, emit),
         Expr::Cast { expr, data_type, .. } => {
-            let from_jsonb = is_jsonb(expr);
+            let from_jsonb = is_jsonb_typed(expr, schema, options);
             if from_jsonb && is_text_type(data_type, schema) && !is_document_literal(expr) {
                 warn_of_text(source, options, emit);
             }
@@ -380,7 +383,7 @@ pub(crate) fn finish<DB: DatabaseLike>(
                         ..
                     })
                 )
-                || !is_jsonb(source)
+                || !is_jsonb_typed(source, schema, options)
             {
                 return Ok(translated);
             }
@@ -416,7 +419,7 @@ fn finished_call<DB: DatabaseLike>(
         return Err(order_refusal(source));
     }
     if is_function_named(call, "nullif") && reads_jsonb() {
-        return compared(source, translated, options, emit);
+        return compared(source, translated, &[], options, emit);
     }
     let adds_keys = is_function_named(call, "jsonb_insert")
         || is_function_named(call, "jsonb_object")
@@ -438,6 +441,44 @@ fn finished_call<DB: DatabaseLike>(
         return Ok(document_text(translated));
     }
     Ok(translated)
+}
+
+/// The fields of the row `side` writes out, none for any other expression.
+fn row_fields(side: &Expr) -> &[Expr] {
+    match unnest(side) {
+        Expr::Tuple(fields) => fields,
+        _ => &[],
+    }
+}
+
+/// Which fields of the rows a comparison reads are `jsonb` on one of its
+/// `sides` or in the rows of `query`. Answers an empty list when it compares
+/// single values that are `jsonb`, and `None` when it reads no `jsonb`.
+fn jsonb_fields<'e, DB: DatabaseLike>(
+    sides: &(impl Iterator<Item = &'e Expr> + Clone),
+    query: Option<&Query>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<Vec<bool>> {
+    let is_jsonb = |side: &Expr| is_jsonb_typed(side, schema, options);
+    let queried =
+        |position| query.is_some_and(|query| answers_jsonb(query, position, schema, options));
+    let width = sides.clone().map(|side| row_fields(side).len()).max().unwrap_or_default();
+    if width == 0 {
+        return (sides.clone().any(is_jsonb) || queried(0)).then(Vec::new);
+    }
+    let fields: Vec<bool> = (0..width)
+        .map(|position| {
+            queried(position)
+                || sides.clone().any(|side| {
+                    match unnest(side) {
+                        Expr::Subquery(rows) => answers_jsonb(rows, position, schema, options),
+                        row => row_fields(row).get(position).is_some_and(is_jsonb),
+                    }
+                })
+        })
+        .collect();
+    fields.contains(&true).then_some(fields)
 }
 
 /// Whether the column `query` answers at `position` is `jsonb`.
@@ -529,7 +570,8 @@ fn first_projection(body: &SetExpr) -> &[SelectItem] {
 }
 
 /// `translated`, the translation of the comparison `source`, over the text
-/// `json` answers for each side.
+/// `json` answers for each side, or for the `fields` of each side that are
+/// `jsonb` when the sides are rows.
 ///
 /// # Errors
 ///
@@ -538,10 +580,11 @@ fn first_projection(body: &SetExpr) -> &[SelectItem] {
 fn compared<DB: DatabaseLike>(
     source: &Expr,
     mut translated: Expr,
+    fields: &[bool],
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
-    if !compare_documents(&mut translated)? {
+    if !compare_documents(&mut translated, fields)? {
         return Err(Error::forward_refusal(format!(
             "{source} compares jsonb values as documents, and SQLite would compare the stored \
              text, whose spacing may differ between two equal documents. List the values, as \
@@ -561,69 +604,88 @@ fn compared<DB: DatabaseLike>(
     Ok(translated)
 }
 
-/// Compares the sides of `comparison` as the text `json` answers for them.
-/// Answers `false` for a shape it cannot write that text into.
+/// Compares the sides of `comparison` as the text `json` answers for them, or
+/// for their `fields` that are `jsonb` when the sides are rows. Answers `false`
+/// for a shape it cannot write that text into.
 ///
 /// # Errors
 ///
 /// Refuses a literal side `jsonb` does not read.
-fn compare_documents(comparison: &mut Expr) -> Result<bool, Error> {
+fn compare_documents(comparison: &mut Expr, fields: &[bool]) -> Result<bool, Error> {
     match comparison {
-        Expr::Nested(inner) => return compare_documents(inner),
+        Expr::Nested(inner) => compare_documents(inner, fields),
         Expr::BinaryOp { left, op: BinaryOperator::Eq | BinaryOperator::NotEq, right }
         | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            compare_side(left)?;
-            compare_side(right)?;
-        }
+        | Expr::IsNotDistinctFrom(left, right) => compare_sides([&mut **left, right], fields),
         Expr::In { expr, target: InTarget::List(items), .. } => {
-            compare_side(expr)?;
-            items.iter_mut().try_for_each(compare_side)?;
+            compare_sides(core::iter::once(&mut **expr).chain(items), fields)
         }
         Expr::In { expr, target: InTarget::Subquery(query), .. } => {
-            compare_side(expr)?;
-            return compare_rows(&mut query.body);
+            Ok(compare_side(expr, fields)? && compare_rows(&mut query.body, fields)?)
         }
         Expr::Case { operand: Some(operand), conditions, .. } => {
-            compare_side(operand)?;
-            conditions.iter_mut().try_for_each(|arm| compare_side(&mut arm.condition))?;
+            let arms = conditions.iter_mut().map(|arm| &mut arm.condition);
+            compare_sides(core::iter::once(&mut **operand).chain(arms), fields)
         }
         Expr::Function(Function { args: FunctionArguments::List(list), .. }) => {
-            for argument in &mut list.args {
-                if let FunctionArg::Unnamed(FunctionArgExpr::Expr(side)) = argument {
-                    compare_side(side)?;
+            let arguments = list.args.iter_mut().filter_map(|argument| {
+                match argument {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(side)) => Some(side),
+                    _ => None,
                 }
-            }
+            });
+            compare_sides(arguments, fields)
         }
-        _ => return Ok(false),
+        _ => Ok(false),
+    }
+}
+
+/// [`compare_side`] of each of `sides`, `false` when one of them is `false`.
+///
+/// # Errors
+///
+/// As [`compare_side`].
+fn compare_sides<'e>(
+    sides: impl IntoIterator<Item = &'e mut Expr>,
+    fields: &[bool],
+) -> Result<bool, Error> {
+    for side in sides {
+        if !compare_side(side, fields)? {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
 
-/// [`compare_side`] of the one column `rows` answers, `false` when it is not
+/// [`compare_side`] of the columns `rows` answers, `false` when they are not
 /// written out.
 ///
 /// # Errors
 ///
 /// As [`compare_side`].
-fn compare_rows(rows: &mut SetExpr) -> Result<bool, Error> {
+fn compare_rows(rows: &mut SetExpr, fields: &[bool]) -> Result<bool, Error> {
     match rows {
         SetExpr::Select(select) => {
-            let [SelectItem::UnnamedExpr(column) | SelectItem::ExprWithAlias { expr: column, .. }] =
-                select.projection.as_mut_slice()
-            else {
-                return Ok(false);
-            };
-            compare_side(column)?;
-            Ok(true)
+            let mut columns = Vec::with_capacity(select.projection.len());
+            for item in &mut select.projection {
+                let (SelectItem::UnnamedExpr(column)
+                | SelectItem::ExprWithAlias { expr: column, .. }) = item
+                else {
+                    return Ok(false);
+                };
+                columns.push(column);
+            }
+            compare_columns(columns, fields)
         }
-        SetExpr::Query(query) => compare_rows(&mut query.body),
+        SetExpr::Query(query) => compare_rows(&mut query.body, fields),
         SetExpr::SetOperation { left, right, .. } => {
-            Ok(compare_rows(left)? && compare_rows(right)?)
+            Ok(compare_rows(left, fields)? && compare_rows(right, fields)?)
         }
         SetExpr::Values(values) => {
             for row in &mut values.rows {
-                row.iter_mut().try_for_each(compare_side)?;
+                if !compare_columns(row.iter_mut().collect(), fields)? {
+                    return Ok(false);
+                }
             }
             Ok(true)
         }
@@ -631,18 +693,55 @@ fn compare_rows(rows: &mut SetExpr) -> Result<bool, Error> {
     }
 }
 
-/// Replaces `side` with the text `json` answers for it.
+/// Replaces the one column, or the columns that are `jsonb` among `fields`,
+/// with the text `json` answers for them. Answers `false` when `columns` are
+/// not that many.
+///
+/// # Errors
+///
+/// As [`compare_side`].
+fn compare_columns(columns: Vec<&mut Expr>, fields: &[bool]) -> Result<bool, Error> {
+    let fields = if fields.is_empty() { &[true] } else { fields };
+    if columns.len() != fields.len() {
+        return Ok(false);
+    }
+    for (column, _) in columns.into_iter().zip(fields).filter(|(_, is_jsonb)| **is_jsonb) {
+        compare_value(column)?;
+    }
+    Ok(true)
+}
+
+/// Replaces `side`, or its `fields` that are `jsonb` when it is a row, with the
+/// text `json` answers for it. Answers `false` when the row is not written out.
 ///
 /// # Errors
 ///
 /// Refuses a literal `jsonb` does not read.
-fn compare_side(side: &mut Expr) -> Result<(), Error> {
-    if let Some(text) = single_quoted_literal(side) {
-        *side = string_literal(&minified(&canonical_text(text)?));
+fn compare_side(side: &mut Expr, fields: &[bool]) -> Result<bool, Error> {
+    if fields.is_empty() {
+        compare_value(side)?;
+        return Ok(true);
+    }
+    match side {
+        Expr::Nested(inner) => compare_side(inner, fields),
+        Expr::Tuple(row) => compare_columns(row.iter_mut().collect(), fields),
+        Expr::Subquery(query) => compare_rows(&mut query.body, fields),
+        _ => Ok(false),
+    }
+}
+
+/// Replaces `value` with the text `json` answers for it.
+///
+/// # Errors
+///
+/// Refuses a literal `jsonb` does not read.
+fn compare_value(value: &mut Expr) -> Result<(), Error> {
+    if let Some(text) = single_quoted_literal(value) {
+        *value = string_literal(&minified(&canonical_text(text)?));
         return Ok(());
     }
-    let written = core::mem::replace(side, Expr::Value(Value::Null.with_empty_span()));
-    *side = document_text(written);
+    let written = core::mem::replace(value, Expr::Value(Value::Null.with_empty_span()));
+    *value = document_text(written);
     Ok(())
 }
 
