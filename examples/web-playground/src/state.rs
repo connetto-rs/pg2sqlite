@@ -83,7 +83,7 @@ pub struct WebOptions {
     /// Empty means "the destination has no version 7 generator", which is the
     /// crate default and makes `uuidv7()` a refusal.
     pub uuid_v7_function_name: String,
-    /// Empty means "don't configure", which is fine for non-RLS schemas.
+    /// Empty translates row-level security without its monitors.
     pub rls_audit_table_name: String,
     pub session_variables: Vec<SessionVarEntry>,
     /// The server's `TimeZone`, which a `timestamptz` read and a temporal

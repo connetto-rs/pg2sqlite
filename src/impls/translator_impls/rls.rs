@@ -4437,12 +4437,12 @@ fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
 
 /// Generates the view standing for a table with a backing table, its write
 /// triggers as `grants` allow, and, under row-level security, its policy
-/// guards and validation monitors.
+/// guards and, where the options name an audit table, validation monitors.
 ///
 /// # Errors
 ///
 /// Returns an error if table metadata or policy expressions cannot be
-/// resolved, or a table with row-level security has no audit table.
+/// resolved.
 pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
@@ -4464,12 +4464,6 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         }
         emit(warning);
     };
-    let audit_table_name = if table.has_row_level_security(schema)? {
-        Some(options.get_rls_audit_table_name().ok_or(Error::RlsAuditTableNameRequired)?)
-    } else {
-        None
-    };
-
     let mut statements =
         vec![generate_rls_view_statement_with_context(table, schema, options, grants, emit)?];
     // Created before every other guard on the backing table, so SQLite, which
@@ -4506,7 +4500,9 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         statements.push(generate_delete_trigger_sql(table, schema, options, grants, emit)?);
     }
 
-    let Some(audit_table_name) = audit_table_name else { return Ok(statements) };
+    if !table.has_row_level_security(schema)? {
+        return Ok(statements);
+    }
     // A deny-all view makes the monitor useless rather than strict: its check
     // asks whether a backing row is visible through the view, which is
     // always no here, so it would flag every write and distinguish nothing.
@@ -4515,10 +4511,13 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         emit(crate::warnings::TranslationWarning::RlsDeniesEveryRow {
             table: table.table_name().to_owned(),
         });
-    } else {
-        let validation_stmts =
-            generate_rls_validation_statements(table, schema, options, audit_table_name)?;
-        statements.extend(validation_stmts);
+    } else if let Some(audit_table_name) = options.get_rls_audit_table_name() {
+        statements.extend(generate_rls_validation_statements(
+            table,
+            schema,
+            options,
+            audit_table_name,
+        )?);
     }
 
     Ok(statements)
