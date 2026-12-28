@@ -20,6 +20,9 @@
 //! [`TranslationWarning::LeftToServer`] names each, with
 //! [`TranslationWarning::ReadsLeftToServer`] naming every construct the
 //! replica keeps that reads what such a drop changes.
+//! [`TranslationWarning::ReorderedTriggers`] drops nothing and names the
+//! triggers SQLite, which runs none as a statement ends, may run in another
+//! order than PostgreSQL.
 //!
 //! Do not add a fourth mechanism. There are three outcomes, plus that closed
 //! list.
@@ -174,6 +177,32 @@ pub enum TranslationWarning {
         writer_name: String,
         /// The table it is declared on, as written.
         writer_table: String,
+    },
+    /// A foreign key whose action fires `AFTER` triggers that the replica may
+    /// run before those of the referenced table, where what they do depends
+    /// on which run first.
+    ///
+    /// PostgreSQL runs the triggers an action fires once those of the
+    /// referenced table ran for every row the statement changed. SQLite runs
+    /// triggers row by row, so a statement changing several referenced rows
+    /// runs the triggers fired for one row before those of the next. For a
+    /// single row the replica keeps PostgreSQL's order, unless a trigger of
+    /// the referenced table reads or writes the rows the action changes, or
+    /// the action may lead back to the referenced table.
+    ReorderedTriggers {
+        /// The foreign key's name, as PostgreSQL names it.
+        name: String,
+        /// The table the foreign key is declared on.
+        table: String,
+        /// The table the foreign key references.
+        referenced: String,
+        /// `"DELETE"` or `"UPDATE"`, the event of `referenced` the action
+        /// runs on.
+        event: String,
+        /// The triggers on `referenced` PostgreSQL runs first.
+        triggers: Vec<String>,
+        /// The triggers the action fires.
+        fired: Vec<String>,
     },
 }
 
@@ -388,6 +417,15 @@ impl core::fmt::Display for TranslationWarning {
                     f,
                     ", which {writer} {writer_name} on {writer_table} changes on the server alone, \
                      so the replica decides on them as they were before"
+                )
+            }
+            Self::ReorderedTriggers { name, table, referenced, event, triggers, fired } => {
+                write!(
+                    f,
+                    "the replica may run {}, fired by foreign key {name} on {table} at a {event} \
+                     of {referenced}, before {} on {referenced}, which PostgreSQL runs first",
+                    fired.join(", "),
+                    triggers.join(", ")
                 )
             }
         }

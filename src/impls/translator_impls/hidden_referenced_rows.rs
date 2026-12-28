@@ -563,11 +563,13 @@ pub(crate) fn key_member<DB: sql_traits::traits::DatabaseLike>(
     let index = KeyIndex::of(schema, options)?;
     let name = last_ident_value_or_display(name).to_ascii_lowercase();
     let Some(&(position, update)) = index.triggers.get(&name) else { return Ok(None) };
-    Ok(Some((
-        target_object_name(&index.key(schema, position).constraint.referenced_table_name()),
-        update,
-        firing_order::key_sort(position),
-    )))
+    let key = index.key(schema, position);
+    let event = if update { Event::Update } else { Event::Delete };
+    let sort = match firing_order::placement(&key, event, schema, options)? {
+        firing_order::Placement::Last => firing_order::last_key_sort(position),
+        _ => firing_order::key_sort(position),
+    };
+    Ok(Some((target_object_name(&key.constraint.referenced_table_name()), update, sort)))
 }
 
 /// How many foreign keys `alter_table` adds.
@@ -947,7 +949,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Key<'s, DB> {
         let mut ordered = [false; 2];
         for (slot, event) in ordered.iter_mut().zip([Event::Delete, Event::Update]) {
             *slot = firing_order::placement(self, event, schema, options)?
-                == firing_order::Placement::Ordered;
+                != firing_order::Placement::Native;
         }
         Ok(ordered)
     }
@@ -1173,7 +1175,8 @@ pub(crate) fn writes_rows(action: ReferentialAction) -> bool {
 /// reported as a [`TranslationWarning::HiddenReferencedRows`] when a policy
 /// may hide its referenced rows from an acting role, and as a
 /// [`TranslationWarning::LeftToServer`] when some roles alone cannot read a
-/// column it references.
+/// column it references. A key whose action fires triggers PostgreSQL runs
+/// later is reported as a [`TranslationWarning::ReorderedTriggers`].
 ///
 /// # Errors
 ///
@@ -1195,11 +1198,38 @@ pub(crate) fn declared<DB: sql_traits::traits::DatabaseLike>(
     for key in &keys[skipped..] {
         // A key declared again after a rollback is another key in `schema`.
         let held = settled.iter().find(|held| held.name() == key.name()).unwrap_or(key);
+        warn_reordered(held, schema, options, emit)?;
         statements.extend(referenced_side((key, written), (held, schema), options, emit)?);
         statements.extend(referencing_side(key, written, schema, options)?);
     }
     statements.extend(body_statement_keys::declared(table, added, schema, options)?);
     Ok(statements)
+}
+
+/// Reports each event of the referenced table of `key`, as `schema` holds it,
+/// whose triggers the replica may run after those the key's action fires.
+fn warn_reordered<DB: sql_traits::traits::DatabaseLike>(
+    key: &Key<'_, DB>,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Result<(), Error> {
+    for event in [Event::Delete, Event::Update] {
+        if let Some(firing_order::Reordered { triggers, fired }) =
+            firing_order::reordered(key, event, schema, options)?
+        {
+            let Names { child, parent, .. } = key.names();
+            emit(TranslationWarning::ReorderedTriggers {
+                name: key.name().to_owned(),
+                table: child,
+                referenced: parent,
+                event: event.keyword().to_owned(),
+                triggers,
+                fired,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The triggers on the referencing table refusing a row whose referenced row
