@@ -19,6 +19,7 @@ use crate::{
     errors::Error,
     impls::{
         ast_builder,
+        expr_helpers::concat,
         function_helpers::{plain_catalog_function_args, simple_function_expr, string_literal},
         object_name::{
             append_suffix, beside_index, fts_keys_table_name, fts_table_name, index_named,
@@ -33,13 +34,13 @@ use crate::{
             from_relation, make_query, make_simple_select, plain_table_factor, single_expr_query,
         },
         session_variable::reject_runtime_role,
-        shared_helpers::{ColumnReferences, extract_columns_from_expr},
+        shared_helpers::{ColumnReferences, extract_columns_from_expr, referenced_column_name},
         translator_impls::{
             data_type::is_string_type,
             nulls_not_distinct::{companion_index, index_column},
             postgis,
             rls::{generated_key_column, generated_table_column, resolve_trigger_table_name},
-            text_search::{Configuration, literal_configuration},
+            text_search::{COLUMN_END, Configuration, literal_configuration, marks_column_ends},
             unbound_rows::Marker,
         },
         type_kind::TypeKind,
@@ -102,6 +103,43 @@ fn is_reproducible_fts_document<DB: sql_traits::traits::DatabaseLike>(
         }
         _ => false,
     }
+}
+
+/// The columns the document of `vector` joins, in order, a repeated one each
+/// time. `None` unless FTS5 can reproduce the document and a blank stands
+/// between each two.
+pub(crate) fn columns_joined_by_blanks<DB: sql_traits::traits::DatabaseLike>(
+    vector: &Function,
+    schema: &DB,
+) -> Option<Vec<String>> {
+    #[cfg_attr(feature = "std", recursive::recursive)]
+    fn join(document: &Expr, columns: &mut Vec<String>, apart: &mut bool) -> bool {
+        match document {
+            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => join(inner, columns, apart),
+            Expr::BinaryOp { left, right, .. } => {
+                join(left, columns, apart) && join(right, columns, apart)
+            }
+            Expr::Function(function) => {
+                lower_argument(function).is_some_and(|argument| join(argument, columns, apart))
+            }
+            Expr::Value(value) => {
+                *apart |=
+                    !matches!(&value.value, Value::SingleQuotedString(text) if text.is_empty());
+                true
+            }
+            _ => {
+                let joined = columns.is_empty() || *apart;
+                *apart = false;
+                columns.extend(referenced_column_name(document).map(ToOwned::to_owned));
+                joined
+            }
+        }
+    }
+
+    let document = tsvector_document(vector)
+        .filter(|document| is_reproducible_fts_document(document, schema))?;
+    let mut columns = Vec::new();
+    join(document, &mut columns, &mut false).then_some(columns)
 }
 
 /// Returns a `to_tsvector` call FTS5 can reproduce, with the columns in its
@@ -479,6 +517,17 @@ fn qualified(row: &Ident, column: &str) -> Expr {
     Expr::CompoundIdentifier(vec![row.clone(), quoted_ident(column)])
 }
 
+/// What an FTS5 table over `columns` indexes of each, as `read` names it.
+fn indexed_texts(columns: &[String], read: impl Fn(&str) -> Expr) -> impl Iterator<Item = Expr> {
+    let end = marks_column_ends(columns).then(|| format!(" {COLUMN_END}"));
+    columns.iter().map(move |column| {
+        match &end {
+            Some(end) => concat(read(column), string_literal(end)),
+            None => read(column),
+        }
+    })
+}
+
 /// Generate the FTS5 virtual table statement.
 ///
 /// A rowid key reads the indexed text from the table in external content mode
@@ -536,7 +585,7 @@ fn create_fts5_triggers(
     };
     let insert_new = || {
         let values = core::iter::once(key.rowid_of(&new))
-            .chain(columns.iter().map(|column| qualified(&new, column)))
+            .chain(indexed_texts(columns, |column| qualified(&new, column)))
             .collect();
         let insert = ast_builder::insert(
             fts_table.clone(),
@@ -555,7 +604,7 @@ fn create_fts5_triggers(
     let delete_old = || {
         let values = [string_literal("delete"), key.rowid_of(&old)]
             .into_iter()
-            .chain(columns.iter().map(|column| qualified(&old, column)))
+            .chain(indexed_texts(columns, |column| qualified(&old, column)))
             .collect();
         let delete = ast_builder::insert(
             fts_table.clone(),
@@ -661,7 +710,7 @@ fn create_fts5_statements<DB: sql_traits::traits::DatabaseLike>(
         FtsKey::Mapped { .. } => key.rowid_of(&quoted_ident(&trigger_table_name)),
     };
     let projection = core::iter::once(rowid)
-        .chain(columns.iter().map(|column| Expr::Identifier(quoted_ident(column))))
+        .chain(indexed_texts(columns, |column| Expr::Identifier(quoted_ident(column))))
         .collect();
     let target_columns = core::iter::once(plain_name("rowid"))
         .chain(columns.iter().map(|column| plain_name(column)))

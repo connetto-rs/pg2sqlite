@@ -72,13 +72,13 @@ use crate::{
                 translate_quantified_over_array,
             },
             case_fold, collation,
-            create_index::{FtsKey, fts_database, in_database},
+            create_index::{FtsKey, columns_joined_by_blanks, fts_database, in_database},
             cte,
             data_type::{MAX_NUMERIC_PRECISION, scaled_numeric},
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
-            text_search::Configuration,
+            text_search::{Configuration, marks_column_ends},
             tsquery,
             uuid::uuid_as_text,
             vector::{UnstoredVector, is_vector_data_type},
@@ -92,11 +92,13 @@ use crate::{
 };
 
 /// The rows `tsquery_func` finds in `columns`, some of those `index` holds.
+/// `joined` lists them in the order the document joins them with blanks,
+/// where it does.
 fn search_over(
     columns: &[String],
+    joined: Option<&[String]>,
     index: &FtsIndex,
-    reader: tsquery::Reader,
-    tsquery_func: &Function,
+    (tsquery_func, reader): (&Function, tsquery::Reader),
 ) -> Result<tsquery::Search, crate::errors::Error> {
     // The text follows the configuration, when the call names one.
     let text = function_argument_exprs(&tsquery_func.args)
@@ -111,11 +113,16 @@ fn search_over(
                     .to_string(),
             )
         })?;
-    let mut search = tsquery::read(reader, index.configuration(), text).map_err(|error| {
-        crate::errors::Error::forward_refusal(format!(
-            "The full-text search {tsquery_func} cannot be translated. {error}."
-        ))
-    })?;
+    let document = tsquery::Document {
+        columns: joined.unwrap_or(columns),
+        ends_marked: joined.is_some() && marks_column_ends(index.columns()),
+    };
+    let mut search =
+        tsquery::read(reader, index.configuration(), text, document).map_err(|error| {
+            crate::errors::Error::forward_refusal(format!(
+                "The full-text search {tsquery_func} cannot be translated. {error}."
+            ))
+        })?;
     let searches_whole_index = index
         .columns()
         .iter()
@@ -134,7 +141,6 @@ fn search_over(
 /// Reports where FTS5 finds other rows than PostgreSQL for `search`.
 fn warn_of_other_matches<DB: sql_traits::traits::DatabaseLike>(
     (configuration, search): (Configuration, &tsquery::Search),
-    columns: &[String],
     tsvector_func: &Function,
     tsquery_func: &Function,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -182,15 +188,15 @@ fn warn_of_other_matches<DB: sql_traits::traits::DatabaseLike>(
                 .to_string(),
         });
     }
-    let one_column = columns.iter().all(|column| column.eq_ignore_ascii_case(columns[0].as_str()));
-    if search.has_phrase && !one_column {
+    if search.misses_crossings {
         emit(crate::warnings::TranslationWarning::LossyDowngrade {
             construct: "full-text search phrase".to_string(),
             from: tsvector_func.to_string(),
             to: "each column on its own".to_string(),
             location: location(),
-            reason: "FTS5 finds no phrase running from one column into the next, which \
-                     PostgreSQL finds in the concatenated text."
+            reason: "PostgreSQL also finds a phrase running from one column into the next. The \
+                     search finds one only in a short phrase over an index of several columns, \
+                     and only when the document puts a blank between them."
                 .to_string(),
         });
     }
@@ -330,10 +336,10 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     let database = fts_database(table, index.name(), written);
     let key = FtsKey::of(table, schema, index.name())?.within(database);
 
-    let search = search_over(&columns, index, reader, tsquery_func)?;
+    let joined = columns_joined_by_blanks(tsvector_func, schema);
+    let search = search_over(&columns, joined.as_deref(), index, (tsquery_func, reader))?;
     warn_of_other_matches(
         (index.configuration(), &search),
-        &columns,
         tsvector_func,
         tsquery_func,
         options,

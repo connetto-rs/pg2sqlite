@@ -12,6 +12,16 @@ use crate::no_std::prelude::*;
 /// The setting naming the configuration of a call that names none.
 const DEFAULT_SETTING: &str = "default_text_search_config";
 
+/// The word behind the text of every column in an FTS5 table of several, which
+/// lets a search find the last words of one. `unicode61` reads a private use
+/// character as a word, and [`super::tsquery`] reads none in a search.
+pub(crate) const COLUMN_END: char = '\u{E000}';
+
+/// Whether an FTS5 table over `columns` holds [`COLUMN_END`].
+pub(crate) const fn marks_column_ends(columns: &[String]) -> bool {
+    columns.len() > 1
+}
+
 /// The words, sorted, PostgreSQL's `english` configuration leaves out.
 const ENGLISH_STOP_WORDS: [&str; 127] = [
     "a",

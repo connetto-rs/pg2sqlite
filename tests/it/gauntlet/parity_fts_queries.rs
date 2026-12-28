@@ -263,8 +263,5 @@ fn a_search_matching_other_rows_than_postgresql_warns() {
         downgraded("to_tsquery('simple', 'slow | quick-fox')"),
         expected("full-text search word", "quick-fox")
     );
-    assert_eq!(
-        downgraded("phraseto_tsquery('simple', 'brown fox')"),
-        expected("full-text search phrase", "to_tsvector('simple', a || ' ' || b)")
-    );
+    assert_eq!(downgraded("phraseto_tsquery('simple', 'brown fox')"), []);
 }
