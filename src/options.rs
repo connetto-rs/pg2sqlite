@@ -388,6 +388,8 @@ pub(crate) struct TableTrigger {
     pub(crate) events: Vec<sqlparser::ast::TriggerEvent>,
     pub(crate) period: Option<sqlparser::ast::TriggerPeriod>,
     pub(crate) row_level: bool,
+    /// Whether PostgreSQL runs the trigger at commit.
+    pub(crate) deferred: bool,
     /// The trigger's `WHEN` condition as written.
     pub(crate) condition: Option<sqlparser::ast::Expr>,
     /// The function the trigger runs.
@@ -2253,6 +2255,7 @@ fn table_trigger(trigger: &impl TriggerLike, function: Option<ObjectName>) -> Ta
         events: trigger.events().to_vec(),
         period: trigger.timing(),
         row_level: crate::impls::translator_impls::transition_rows::runs_per_row(trigger),
+        deferred: crate::impls::translator_impls::deferred_constraint::is_deferred(trigger),
         condition: trigger.condition().map(|condition| Expr::Nested(Box::new(condition.clone()))),
         function,
     }

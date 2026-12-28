@@ -5,7 +5,7 @@
 //! measured on PostgreSQL 18.
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::Pg2SqliteOptions;
+use pg2sqlite::prelude::{Pg2SqliteOptions, TranslationWarning};
 
 use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, deployment::deployment};
 
@@ -253,4 +253,196 @@ fn a_key_added_again_after_a_rollback_cascades() {
         .expect("count");
         assert_eq!(left, 0, "{table}");
     }
+}
+
+/// `items` and `children` referencing them under `key`, each logging its
+/// changed rows into `log` through `item`, 1, and `child`, 2.
+fn with_both_logged(key: &str, item: &str) -> String {
+    format!(
+        "CREATE TABLE log (seen INT);
+         CREATE TABLE items (id INT PRIMARY KEY);
+         CREATE TABLE children (id INT PRIMARY KEY, item INT REFERENCES items (id) {key});
+         CREATE FUNCTION log_item() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (1); RETURN NULL; END $$;
+         CREATE FUNCTION log_child() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (2); RETURN NULL; END $$;
+         CREATE TRIGGER {item} AFTER DELETE OR UPDATE ON items
+           FOR EACH ROW EXECUTE FUNCTION log_item();
+         CREATE TRIGGER t_child AFTER DELETE OR UPDATE ON children
+           FOR EACH ROW EXECUTE FUNCTION log_child();"
+    )
+}
+
+#[test]
+fn a_key_action_fires_triggers_after_those_of_the_referenced_table() {
+    for item in ["t_item", "\"Audit\""] {
+        for (key, change) in [
+            ("ON DELETE CASCADE", "DELETE FROM items"),
+            ("ON DELETE SET NULL", "DELETE FROM items"),
+            ("ON UPDATE CASCADE", "UPDATE items SET id = 2"),
+            ("ON UPDATE SET NULL", "UPDATE items SET id = 2"),
+        ] {
+            let mut connection = replica(&with_both_logged(key, item));
+            connection
+                .batch_execute(&format!(
+                    "PRAGMA foreign_keys = ON; INSERT INTO items VALUES (1);
+                     INSERT INTO children VALUES (1, 1); {change};"
+                ))
+                .unwrap_or_else(|error| panic!("{error}\n{key}"));
+            assert_eq!(seen(&mut connection), [1, 2], "{item} {key}");
+        }
+    }
+}
+
+/// Every warning on triggers running in another order for `pg`, as its key,
+/// event, the referenced table's triggers and those the key's action fires.
+fn reorderings(pg: &str) -> Vec<(String, String, Vec<String>, Vec<String>)> {
+    BothCatalogs::default()
+        .sql(pg)
+        .expect("parse")
+        .translate_with_report(&Pg2SqliteOptions::default())
+        .expect("translate")
+        .warnings
+        .into_iter()
+        .filter_map(|warning| {
+            match warning {
+                TranslationWarning::ReorderedTriggers { name, event, triggers, fired, .. } => {
+                    Some((name, event, triggers, fired))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_key_firing_triggers_that_meet_the_referenced_tables_is_reported() {
+    let on = |event: &str| {
+        (
+            "children_item_fkey".to_owned(),
+            event.to_owned(),
+            vec!["t_item".to_owned()],
+            vec!["t_child".to_owned()],
+        )
+    };
+    assert_eq!(reorderings(&with_both_logged("ON DELETE CASCADE", "t_item")), [on("DELETE")]);
+    assert_eq!(
+        reorderings(&with_both_logged("ON DELETE SET NULL ON UPDATE CASCADE", "t_item")),
+        [on("DELETE"), on("UPDATE")]
+    );
+    assert_eq!(reorderings(&with_both_logged("", "t_item")), []);
+    let apart = with_both_logged("ON DELETE CASCADE", "t_item")
+        .replace("INSERT INTO log VALUES (2)", "INSERT INTO other VALUES (2)");
+    assert_eq!(reorderings(&format!("CREATE TABLE other (seen INT); {apart}")), []);
+}
+
+#[test]
+fn a_trigger_reading_the_referencing_rows_sees_them_changed() {
+    let pg = with_both_logged("ON DELETE CASCADE", "t_item")
+        .replace("INSERT INTO log VALUES (1)", "INSERT INTO log SELECT count(*) FROM children");
+    assert_eq!(reorderings(&pg).len(), 1);
+    let mut connection = replica(&pg);
+    connection
+        .batch_execute(
+            "PRAGMA foreign_keys = ON; INSERT INTO items VALUES (1);
+             INSERT INTO children VALUES (1, 1); DELETE FROM items;",
+        )
+        .expect("delete");
+    let mut logged = seen(&mut connection);
+    logged.sort_unstable();
+    assert_eq!(logged, [0, 2]);
+}
+
+#[test]
+fn a_trigger_reading_the_referencing_rows_through_a_view_sees_them_changed() {
+    let logged = with_both_logged("ON DELETE CASCADE", "t_item")
+        .replace("INSERT INTO log VALUES (1)", "INSERT INTO log SELECT count(*) FROM shown");
+    let pg = logged.replace(
+        "CREATE FUNCTION log_item",
+        "CREATE VIEW shown AS SELECT id FROM children; CREATE FUNCTION log_item",
+    );
+    let mut connection = replica(&pg);
+    connection
+        .batch_execute(
+            "PRAGMA foreign_keys = ON; INSERT INTO items VALUES (1);
+             INSERT INTO children VALUES (1, 1); DELETE FROM items;",
+        )
+        .expect("delete");
+    let mut logged = seen(&mut connection);
+    logged.sort_unstable();
+    assert_eq!(logged, [0, 2]);
+}
+
+#[test]
+fn an_action_leading_back_to_the_referenced_table_keeps_its_place() {
+    let pg = with_both_logged("ON DELETE CASCADE", "t_item").replace(
+        "INSERT INTO log VALUES (2)",
+        "INSERT INTO log VALUES (2); DELETE FROM items WHERE id = 2",
+    );
+    assert_eq!(reorderings(&pg).len(), 1);
+    let mut connection = replica(&pg);
+    connection
+        .batch_execute(
+            "PRAGMA foreign_keys = ON; INSERT INTO items VALUES (1), (2);
+             INSERT INTO children VALUES (1, 1); DELETE FROM items WHERE id = 1;",
+        )
+        .expect("delete");
+    let mut logged = seen(&mut connection);
+    logged.sort_unstable();
+    assert_eq!(logged, [1, 1, 2]);
+}
+
+#[test]
+fn two_key_actions_fire_triggers_in_creation_order_after_those_of_the_referenced_table() {
+    let mut connection = replica(
+        "CREATE TABLE log (seen INT);
+         CREATE TABLE users (id INT PRIMARY KEY);
+         CREATE TABLE zebra (id INT REFERENCES users ON DELETE CASCADE);
+         CREATE TABLE apple (id INT REFERENCES users ON DELETE CASCADE);
+         CREATE FUNCTION log_user() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (1); RETURN NULL; END $$;
+         CREATE FUNCTION log_zebra() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (2); RETURN NULL; END $$;
+         CREATE FUNCTION log_apple() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (3); RETURN NULL; END $$;
+         CREATE TRIGGER t_user AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION log_user();
+         CREATE TRIGGER t_zebra AFTER DELETE ON zebra FOR EACH ROW EXECUTE FUNCTION log_zebra();
+         CREATE TRIGGER t_apple AFTER DELETE ON apple FOR EACH ROW EXECUTE FUNCTION log_apple();",
+    );
+    connection
+        .batch_execute(
+            "PRAGMA foreign_keys = ON; INSERT INTO users VALUES (1); INSERT INTO zebra VALUES (1);
+             INSERT INTO apple VALUES (1); DELETE FROM users;",
+        )
+        .expect("delete");
+    assert_eq!(seen(&mut connection), [1, 2, 3]);
+}
+
+#[test]
+fn a_trigger_reading_the_referencing_rows_through_a_policy_sees_them_changed() {
+    let pg = with_both_logged("ON DELETE CASCADE", "t_item").replace(
+        "CREATE FUNCTION log_item",
+        "CREATE TABLE notes (id INT PRIMARY KEY);
+         CREATE ROLE app; ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY held ON notes TO app USING (EXISTS (SELECT 1 FROM children));
+         GRANT ALL ON log, items, children, notes TO app;
+         CREATE FUNCTION log_item",
+    );
+    let pg = pg.replace("INSERT INTO log VALUES (1)", "INSERT INTO log SELECT count(*) FROM notes");
+    let options = delivering()
+        .with_deployment(deployment(["app"], []))
+        .with_rls_audit_table_name("rls_audit")
+        .with_rls_exemption_function("delivery_exempt")
+        .acting_as("app");
+    let mut connection = replica_with(&pg, &options);
+    deliver(&mut connection, "INSERT INTO notes_rls (id) VALUES (1)");
+    connection
+        .batch_execute(
+            "PRAGMA foreign_keys = ON; INSERT INTO items VALUES (1);
+             INSERT INTO children VALUES (1, 1); DELETE FROM items;",
+        )
+        .expect("delete");
+    let mut logged = seen(&mut connection);
+    logged.sort_unstable();
+    assert_eq!(logged, [0, 2]);
 }
