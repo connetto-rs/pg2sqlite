@@ -7,6 +7,5 @@ pub mod reverse_translator;
 pub use reverse_translator::ReverseTranslator;
 pub mod translation_options;
 pub use translation_options::{
-    ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, SessionVariableMapping,
-    UuidRepresentation, UuidVersion,
+    ArrayRepresentation, JsonbFunctions, SessionVariableMapping, UuidRepresentation, UuidVersion,
 };

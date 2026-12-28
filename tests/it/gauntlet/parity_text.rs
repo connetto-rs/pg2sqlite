@@ -126,9 +126,7 @@ fn translate_select(pg_select: &str) -> String {
         .expect("parse DDL context")
         .sql(pg_select)
         .expect("parse PG SELECT")
-        .translate(
-            &helpers::case_fold_functions::with_functions(helpers::deployment::utc_request()),
-        )
+        .translate(&helpers::deployment::utc_request())
         .expect("translate SELECT")
         .into_vec();
     stmts.last().expect("non-empty translation output").to_string()
@@ -259,10 +257,8 @@ fn boolean_cast_to_text_translates_correctly() {
 /// same value each time, so a lowering may write them twice.
 #[test]
 fn a_repeated_operand_may_call_configured_functions_and_walk_arrays() {
-    let options = helpers::case_fold_functions::with_functions(
-        helpers::jsonb_functions::with_functions(helpers::deployment::utc_request()),
-    )
-    .with_array_representation(ArrayRepresentation::Json);
+    let options = helpers::jsonb_functions::with_functions(helpers::deployment::utc_request())
+        .with_array_representation(ArrayRepresentation::Json);
     let translate = |expression: &str| {
         BothCatalogs::default()
             .sql(&utc_script(&format!(
@@ -309,7 +305,7 @@ fn a_repeated_operand_may_call_configured_functions_and_walk_arrays() {
 /// calls, so its text form needs no request zone.
 #[test]
 fn keyword_calls_cast_to_text_without_a_request_zone() {
-    let options = helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let mut pg = pg_conn();
     let mut sqlite = sqlite_conn();
     let mismatches: Vec<String> = [

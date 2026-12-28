@@ -973,7 +973,7 @@ fn deployment() -> Deployment {
 }
 
 fn options() -> Pg2SqliteOptions {
-    crate::helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
         .with_session_variable(SessionVariableMapping::new(
@@ -1033,7 +1033,6 @@ fn sqlite(
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
     let translated = translated.into_vec();
-    crate::helpers::case_fold_functions::register(&mut connection);
     let read = |pick: fn(&Request) -> Option<&'static str>| {
         let request = Arc::clone(request);
         move || pick(&request.lock().expect("the request lock")).map(str::to_owned)

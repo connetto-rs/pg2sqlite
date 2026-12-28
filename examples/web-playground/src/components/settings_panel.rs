@@ -201,8 +201,7 @@ fn ArrayRepresentationSetting() -> Element {
     }
 }
 
-/// Whether the replica registers the `jsonb` and case folding
-/// functions the translation calls.
+/// Whether the replica registers the `jsonb` functions the translation calls.
 #[component]
 fn ReplicaFunctionsSetting() -> Element {
     let state: AppState = use_context();
@@ -227,7 +226,7 @@ fn ReplicaFunctionsSetting() -> Element {
                 }
             }
             p { class: "field-help",
-                "Registered names pg_jsonb, pg_lower and pg_upper, which the in-page database registers from pg2sqlite-runtime. None refuses jsonb and non-ASCII case folding."
+                "Registered names pg_jsonb and pg_jsonb_text, which the in-page database registers from pg2sqlite-runtime. None refuses jsonb."
             }
         }
     }

@@ -8,16 +8,8 @@
 
 use pg2sqlite::prelude::Pg2SqliteOptions;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
-
-/// Default options for a server whose `LC_CTYPE` is `C`, since these tests
-/// fold ASCII text.
-fn ascii() -> Pg2SqliteOptions {
-    helpers::case_fold_functions::with_ascii_builtins(Pg2SqliteOptions::default())
-}
-
+use crate::helpers::catalogs::BothCatalogs;
 // ESCAPE and the lower() fold (R91)
-
 use crate::helpers::run_translated as run_translated_helper;
 
 /// The other direction of the same fold: `'a%bc' ILIKE 'aX%b_' ESCAPE 'X'` is
@@ -29,7 +21,7 @@ fn an_escaped_wildcard_survives_the_lowering() {
         "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
          INSERT INTO t (id, s) VALUES (1, 'a%bc');
          SELECT count(*) FROM t WHERE s ILIKE 'aX%b_' ESCAPE 'X';",
-        &ascii(),
+        &Pg2SqliteOptions::default(),
     );
     assert_eq!(rows, vec![Some("1".to_string())], "the escaped percent must stay a literal");
 }
@@ -56,7 +48,7 @@ fn a_parenthesized_empty_ilike_escape_drops_the_clause() {
         "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
          INSERT INTO t (id, s) VALUES (1, 'a\\b');
          SELECT count(*) FROM t WHERE s ILIKE 'A\\B' ESCAPE ('');",
-        &ascii(),
+        &Pg2SqliteOptions::default(),
     );
     assert_eq!(
         rows,

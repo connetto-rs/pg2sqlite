@@ -58,9 +58,8 @@ pub mod prelude {
         script::{FreshFiles, HelperFunction, Script},
         sqlstate::{PostgresError, SqlState, postgres_error},
         traits::{
-            ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, ReverseTranslator,
-            SessionVariableMapping, Translator, TranslatorWithContext, UuidRepresentation,
-            UuidVersion,
+            ArrayRepresentation, JsonbFunctions, ReverseTranslator, SessionVariableMapping,
+            Translator, TranslatorWithContext, UuidRepresentation, UuidVersion,
         },
         warnings::{TranslationReport, TranslationWarning, WarningSink},
     };

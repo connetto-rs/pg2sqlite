@@ -284,7 +284,7 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER chain_maint BEFORE UPDATE ON chain
 FOR EACH ROW EXECUTE FUNCTION chain_maintain();
 ";
-    let options = helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let mut conn = helpers::apply_translated_ddl(sql, &options);
     diesel::insert_into(chain::table)
         .values(&NewChain { id: 1, a: Some("abc".into()), b: Some("zzz".into()) })

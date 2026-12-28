@@ -22,13 +22,7 @@ const SUBJECTS: &str = "CREATE TABLE t (id INT PRIMARY KEY, s TEXT);
 
 fn count(pg_predicate: &str) -> Option<String> {
     let script = format!("{SUBJECTS} SELECT count(*) FROM t WHERE {pg_predicate};");
-    run_translated_with(&script, &ascii()).remove(0)
-}
-
-/// Default options for a server whose `LC_CTYPE` is `C`, since the subjects
-/// are ASCII.
-fn ascii() -> Pg2SqliteOptions {
-    crate::helpers::case_fold_functions::with_ascii_builtins(Pg2SqliteOptions::default())
+    run_translated_with(&script, &Pg2SqliteOptions::default()).remove(0)
 }
 
 // ---------------------------------------------------------------------------

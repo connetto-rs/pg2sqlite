@@ -201,7 +201,7 @@ fn uuid(text: &str) -> Uuid {
 }
 
 fn options() -> Pg2SqliteOptions {
-    crate::helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_uuid_representation(UuidRepresentation::Text)
         .with_array_representation(ArrayRepresentation::Json)
@@ -259,7 +259,6 @@ fn sqlite(predicate: &str, request: &Arc<Mutex<Request>>) -> SqliteConnection {
     let mut connection = SqliteConnection::establish(":memory:").expect("open SQLite");
     translated.register_functions(&mut connection).expect("register helper functions");
     let translated = translated.into_vec();
-    crate::helpers::case_fold_functions::register(&mut connection);
     let read = |pick: fn(&Request) -> Option<&'static str>| {
         let request = Arc::clone(request);
         move || pick(&request.lock().expect("the request lock")).map(str::to_owned)

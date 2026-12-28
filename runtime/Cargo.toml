@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "The SQLite functions and collation a pg2sqlite replica registers so jsonb, case folds and SQL helpers answer as PostgreSQL does."
+description = "The SQLite functions and collation a pg2sqlite replica registers so jsonb and SQL helpers answer as PostgreSQL does."
 homepage = "https://pg2sqlite.luca.phd"
 repository = "https://github.com/connetto-rs/pg2sqlite"
 documentation = "https://docs.rs/pg2sqlite-runtime"
@@ -15,7 +15,7 @@ categories = ["database", "no-std"]
 [dependencies]
 # Reads, prints and compares jsonb the way PostgreSQL 18 does.
 sql-values = { version = "0.9", default-features = false }
-# Derives `Arbitrary` on both function sets for pg2sqlite's fuzz harnesses.
+# Derives `Arbitrary` on `JsonbFunctions` for pg2sqlite's fuzz harnesses.
 arbitrary = { version = "1", features = ["derive"], optional = true }
 
 # Registers the functions and collation on a native or WebAssembly diesel connection.
@@ -42,9 +42,9 @@ pg2sqlite-runtime = { path = ".", features = ["diesel"] }
 sqlite-wasm-rs = "0.7"
 
 [features]
-# Derives `Arbitrary` on `JsonbFunctions` and `CaseFoldFunctions`.
+# Derives `Arbitrary` on `JsonbFunctions`.
 arbitrary = ["dep:arbitrary"]
-# The `register` of `JsonbFunctions`, `CaseFoldFunctions` and `HelperFunction` on a diesel `SqliteConnection`.
+# The `register` of `JsonbFunctions` and `HelperFunction` on a diesel `SqliteConnection`.
 diesel = ["dep:diesel", "dep:diesel-dynamic-schema"]
 
 [lints]

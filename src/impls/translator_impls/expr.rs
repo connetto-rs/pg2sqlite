@@ -5576,6 +5576,7 @@ impl TranslateUnfinished for Expr {
                         &[expr.as_ref(), pattern.as_ref()],
                         schema,
                         options,
+                        emit,
                     )?;
                     let subject = simple_function_expr(fold, vec![translated_expr], None);
                     if *any {
