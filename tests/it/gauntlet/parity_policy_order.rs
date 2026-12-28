@@ -69,3 +69,105 @@ fn each_role_meets_its_policies_in_name_order() {
         }
     }
 }
+
+/// PostgreSQL holds the rows a statement reads to the restrictive policies
+/// first, and the rows it writes to the permissive ones first.
+#[test]
+fn restrictive_policies_run_before_permissive_ones_on_rows_read() {
+    for refusing in ["id < 2", "abs(id) < 2"] {
+        parity_policy_operand_order::agree(
+            &[
+                policy("PERMISSIVE", "p", "public", MAY_FAIL),
+                policy("RESTRICTIVE", "r", "public", refusing),
+            ]
+            .concat(),
+            "(1)",
+        );
+        parity_policy_operand_order::agree(
+            &[
+                policy("PERMISSIVE", "p", "public", MAY_FAIL),
+                policy("PERMISSIVE", "q", "public", "id < 0"),
+                policy("RESTRICTIVE", "r", "public", refusing),
+            ]
+            .concat(),
+            "(1)",
+        );
+    }
+}
+
+/// PostgreSQL moves a leakproof condition, as a comparison of integers is, to
+/// the front.
+#[test]
+fn a_condition_that_cannot_fail_runs_first_on_rows_read() {
+    let last = format!("{MAY_FAIL} AND id < 2");
+    let first = format!("id < 2 AND {MAY_FAIL}");
+    for (permissive, restrictive) in [
+        ("id < 2", MAY_FAIL),
+        (&*first, MAY_FAIL),
+        (&*last, MAY_FAIL),
+        (&*last, "id > -1"),
+        ("id > -1", &*last),
+    ] {
+        parity_policy_operand_order::agree(
+            &[
+                policy("PERMISSIVE", "p", "public", permissive),
+                policy("RESTRICTIVE", "r", "public", restrictive),
+            ]
+            .concat(),
+            "(1)",
+        );
+    }
+    agree("RESTRICTIVE", &[("a", MAY_FAIL), ("b", "id < 2")]);
+    agree("PERMISSIVE", &[("p", &last)]);
+}
+
+#[test]
+fn each_role_meets_restrictive_and_permissive_policies_in_order() {
+    let guarded = format!("id < 2 AND {MAY_FAIL}");
+    for listed in [
+        // `alice` may fail in her permissive policy, `bob` in his
+        // restrictive one.
+        vec![
+            ("PERMISSIVE", "alice", MAY_FAIL),
+            ("RESTRICTIVE", "alice", "id < 2"),
+            ("PERMISSIVE", "bob", "id < 2"),
+            ("RESTRICTIVE", "bob", MAY_FAIL),
+        ],
+        // The policy they share stands alone for `bob`.
+        vec![
+            ("PERMISSIVE", "alice, bob", &*guarded),
+            ("PERMISSIVE", "alice", "id = 2"),
+            ("RESTRICTIVE", "bob", MAY_FAIL),
+        ],
+    ] {
+        let policies: String = listed
+            .iter()
+            .enumerate()
+            .map(|(place, (kind, roles, condition))| {
+                policy(kind, &format!("p{place}"), roles, condition)
+            })
+            .collect();
+        parity_role_conditions::agree(&policies);
+    }
+}
+
+/// PostgreSQL holds the rows a locking read answers to the `UPDATE` policies
+/// first, and to the `SELECT` ones after them.
+#[test]
+fn update_policies_run_before_select_ones_on_a_locking_read() {
+    let failing_first = format!("{MAY_FAIL} AND id < 2");
+    for (shown, changed) in [
+        (MAY_FAIL, "id < 2"),
+        (MAY_FAIL, "abs(id) < 2"),
+        ("id < 2", MAY_FAIL),
+        ("abs(id) < 2", MAY_FAIL),
+        (&*failing_first, MAY_FAIL),
+    ] {
+        for roles in ["alice", "alice, bob"] {
+            parity_role_conditions::agree_on_reads(&format!(
+                "CREATE POLICY shown ON tags FOR SELECT TO {roles} USING ({shown});
+                 CREATE POLICY changed ON tags FOR UPDATE TO {roles} USING ({changed});"
+            ));
+        }
+    }
+}

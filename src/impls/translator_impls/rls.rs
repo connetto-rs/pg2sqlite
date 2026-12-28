@@ -67,8 +67,8 @@ use crate::{
         role_arms::{self, Arm, Arms, raising_denials},
         role_merge::gathered,
         role_set::{
-            RoleSet, by_roles, for_known_role, for_roles, keep_operand_order, role_test,
-            unless_roles,
+            RoleSet, by_roles, for_known_role, for_roles, keep_operand_order, neutral_operand,
+            role_test, tested_roles, unless_roles,
         },
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
@@ -706,16 +706,26 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
     }
     // PostgreSQL drops the terms of a gate one of them decides, so a term that
     // may fail is evaluated for the roles left alone.
+    let mut fails = false;
     for (bound, term) in &mut permissive {
         if super::plpgsql::may_raise(&*term, options) {
             *bound = bound.without(&open).without(&closed);
+            fails = true;
         }
     }
     for (bound, term) in &mut restrictive {
         if super::plpgsql::may_raise(&*term, options) {
             *bound = bound.without(&closed);
+            fails = true;
         }
     }
+    // PostgreSQL holds the row a statement writes to the permissive terms
+    // first.
+    let ReadOrder { early, restrictive, late } = if fails && gate.row() == RowVersion::Existing {
+        read_order(open, &permissive, restrictive, options)
+    } else {
+        ReadOrder { early: Some((open, permissive)), restrictive, late: None }
+    };
     let restrictive: Vec<Expr> = gathered(restrictive, options)
         .into_iter()
         .flat_map(|(bound, terms)| {
@@ -729,35 +739,17 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         })
         .chain((!closed.is_none()).then(|| role_test(&closed.complement(), options)).flatten())
         .collect();
-    let permissive: Vec<Expr> = (!open.is_none())
-        .then(|| role_test(&open, options))
-        .flatten()
-        .into_iter()
-        .chain(gathered(permissive, options).into_iter().flat_map(|(bound, terms)| {
-            if bound.is_every() {
-                return terms;
-            }
-            for_roles(&bound, joined(terms, &BinaryOperator::Or), options).into_iter().collect()
-        }))
-        .collect();
+    let [early, late] =
+        [early, late].map(|part| part.and_then(|(open, terms)| admits(&open, terms, options)));
 
     // Each condition is already parenthesised, so a grouping paren is only
     // needed when several permissive conditions are ORed together AND a
     // restrictive conjunct follows. Adding it unconditionally would churn every
     // snapshot with semantically identical output.
-    let mut conjuncts = Vec::new();
-    // When a permissive condition is constantly true for every role, the OR of
-    // all permissive conditions is true, so no permissive conjunct is needed.
-    if !open.is_every()
-        && let Some(admits) = joined(permissive, &BinaryOperator::Or)
-    {
-        conjuncts.push(if restrictive.is_empty() {
-            admits
-        } else {
-            Expr::Nested(Box::new(admits))
-        });
-    }
-    conjuncts.extend(restrictive);
+    let alone = restrictive.is_empty() && (early.is_none() || late.is_none());
+    let grouped = |admits| if alone { admits } else { Expr::Nested(Box::new(admits)) };
+    let conjuncts: Vec<Expr> =
+        early.map(grouped).into_iter().chain(restrictive).chain(late.map(grouped)).collect();
 
     let predicate = joined(conjuncts, &BinaryOperator::And).map_or(
         PolicyPredicate::AllowAll,
@@ -767,6 +759,140 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         },
     );
     Ok((predicate, (!denied.is_none()).then_some(denied)))
+}
+
+/// The condition holding where a term of `terms` admits the row for a role it
+/// binds, the ones in `open` admitted to every row. `None` where every role is.
+fn admits<DB: sql_traits::traits::DatabaseLike>(
+    open: &RoleSet,
+    terms: RoleTerms,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Option<Expr> {
+    if open.is_every() {
+        return None;
+    }
+    let terms = gathered(terms, options).into_iter().flat_map(|(bound, terms)| {
+        if bound.is_every() {
+            return terms;
+        }
+        for_roles(&bound, joined(terms, &BinaryOperator::Or), options).into_iter().collect()
+    });
+    let open = (!open.is_none()).then(|| role_test(open, options)).flatten();
+    joined(open.into_iter().chain(terms).collect(), &BinaryOperator::Or)
+}
+
+/// Conditions each binding a set of roles.
+type RoleTerms = Vec<(RoleSet, Expr)>;
+
+/// The terms of a gate in the order a row meets them, the permissive ones
+/// beside the roles admitted to every row.
+struct ReadOrder {
+    early: Option<(RoleSet, RoleTerms)>,
+    restrictive: RoleTerms,
+    late: Option<(RoleSet, RoleTerms)>,
+}
+
+/// Orders the terms of a gate on the rows a statement reads, so that none
+/// fails on a row PostgreSQL spares it.
+///
+/// PostgreSQL evaluates the restrictive policies before the permissive ones.
+/// It splits the `AND` of a restrictive policy, and of the permissive one where
+/// a role has no other, and evaluates the leakproof conditions among all of
+/// them first. The ones that cannot fail stand for those here, and join the
+/// restrictive terms.
+fn read_order(
+    open: RoleSet,
+    permissive: &[(RoleSet, Expr)],
+    restrictive: RoleTerms,
+    options: &Pg2SqliteOptions,
+) -> ReadOrder {
+    let (mut first, mut failing) = (Vec::new(), Vec::new());
+    // The roles bound by a restrictive term that may fail, and by a permissive
+    // one.
+    let (mut refused, mut risking) = (open.none_of(), open.none_of());
+    for (bound, term) in restrictive {
+        if !super::plpgsql::may_raise(&term, options) {
+            first.push((bound, term));
+            continue;
+        }
+        let follows = refused.meets(&bound);
+        refused = refused.union(&bound);
+        let term = match split_failing(&term, follows, options) {
+            Some((spared, rest)) => {
+                first.extend(spared.into_iter().map(|part| (bound.clone(), part)));
+                rest
+            }
+            None => term,
+        };
+        failing.push((bound, term));
+    }
+    let mut admitting = Vec::with_capacity(permissive.len());
+    for (place, (bound, term)) in permissive.iter().enumerate() {
+        if !super::plpgsql::may_raise(term, options) {
+            admitting.push((bound.clone(), term.clone()));
+            continue;
+        }
+        risking = risking.union(bound);
+        let alone = permissive
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != place)
+            .fold(bound.clone(), |alone, (_, (others, _))| alone.without(others));
+        let split = (!alone.is_none())
+            .then(|| split_failing(term, refused.meets(&alone), options))
+            .flatten();
+        let Some((spared, rest)) = split else {
+            admitting.push((bound.clone(), term.clone()));
+            continue;
+        };
+        first.extend(spared.into_iter().map(|part| (alone.clone(), part)));
+        let beside_others = bound.without(&alone);
+        admitting.push((alone, rest));
+        if !beside_others.is_none() {
+            admitting.push((beside_others, term.clone()));
+        }
+    }
+    first.append(&mut failing);
+    let others = risking.complement();
+    let (early, late) = if risking.is_none() {
+        (Some((open, admitting)), None)
+    } else if refused.meets(&others) {
+        // The terms of the roles outside `passed`, every row passing for it.
+        let without = |passed: &RoleSet| {
+            let terms = admitting.iter().map(|(bound, term)| (bound.without(passed), term.clone()));
+            Some((open.union(passed), terms.collect()))
+        };
+        (without(&risking), without(&others))
+    } else {
+        (None, Some((open, admitting)))
+    };
+    ReadOrder { early, restrictive: first, late }
+}
+
+/// The operands of the `AND` in `term` that cannot fail, and the `AND` of the
+/// others. `None` where the term has only one of the two, or has them in this
+/// order already and no term that may fail comes before it, which `follows`
+/// tells.
+fn split_failing(
+    term: &Expr,
+    follows: bool,
+    options: &Pg2SqliteOptions,
+) -> Option<(Vec<Expr>, Expr)> {
+    let grouped = |part: &Expr| Expr::Nested(Box::new(part.clone()));
+    let (mut spared, mut rest) = (Vec::new(), Vec::new());
+    let mut ordered = true;
+    for part in super::insert::conjuncts(term) {
+        if super::plpgsql::may_raise(part, options) {
+            rest.push(grouped(part));
+        } else {
+            ordered &= rest.is_empty();
+            spared.push(grouped(part));
+        }
+    }
+    if spared.is_empty() || (ordered && !follows) {
+        return None;
+    }
+    Some((spared, grouped(&joined(rest, &BinaryOperator::And)?)))
 }
 
 /// `term` as SQLite reads it for the role `options` settle for, over the
@@ -3167,6 +3293,37 @@ pub(crate) fn owner_lock_narrows<DB: sql_traits::traits::DatabaseLike>(
     Ok(!matches!(update, PolicyPredicate::AllowAll))
 }
 
+/// The condition a locking read holds a row to, `select` and `update` being
+/// what the policies of each command do.
+///
+/// PostgreSQL evaluates the `UPDATE` policies first and the leakproof
+/// conditions of both before them, for which the ones that cannot fail stand.
+fn locked_rows(select: Box<Expr>, update: Box<Expr>, options: &Pg2SqliteOptions) -> Expr {
+    let fails = |part: &Expr| {
+        super::plpgsql::may_raise_beside(part, options, |expr| {
+            tested_roles(expr, options).is_some()
+        })
+    };
+    if !fails(&select) && !fails(&update) {
+        return Expr::BinaryOp {
+            left: Box::new(Expr::Nested(select)),
+            op: BinaryOperator::And,
+            right: Box::new(Expr::Nested(update)),
+        };
+    }
+    let neutral = neutral_operand(&BinaryOperator::And);
+    let (failing, first): (Vec<_>, Vec<_>) = [&update, &select]
+        .into_iter()
+        .flat_map(|condition| super::insert::conjuncts(condition))
+        .filter(|part| **part != neutral)
+        .partition(|part| fails(part));
+    let parts =
+        first.into_iter().chain(failing).map(|part| Expr::Nested(Box::new(part.clone()))).collect();
+    let mut both = joined(parts, &BinaryOperator::And).expect("a condition has a part");
+    keep_operand_order(&mut both, options);
+    both
+}
+
 /// The rows of `table` a locking read of the acting role reads, as the body
 /// of a derived table standing for the table, or `None` where the `UPDATE`
 /// policies hide no row the view shows.
@@ -3212,13 +3369,7 @@ pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
         (PolicyPredicate::DenyAll, _) | (_, None) => PolicyPredicate::DenyAll,
         (PolicyPredicate::AllowAll, Some(update)) => PolicyPredicate::Expr(update),
         (PolicyPredicate::Expr(select), Some(update)) => {
-            let mut both = Expr::BinaryOp {
-                left: Box::new(Expr::Nested(select)),
-                op: BinaryOperator::And,
-                right: Box::new(Expr::Nested(update)),
-            };
-            keep_operand_order(&mut both, options);
-            PolicyPredicate::Expr(Box::new(both))
+            PolicyPredicate::Expr(Box::new(locked_rows(select, update, options)))
         }
     };
     let grants = RoleTable::acting(table, schema, options)?;

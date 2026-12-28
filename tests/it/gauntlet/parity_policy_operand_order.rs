@@ -35,16 +35,52 @@ diesel::table! {
 
 type Tags = Vec<(i32, Option<String>)>;
 
+/// A tag a locking read answers.
+#[derive(QueryableByName)]
+#[diesel(table_name = tags)]
+struct Tag {
+    id: i32,
+    label: Option<String>,
+}
+
+const LOCKING: &str = "SELECT * FROM tags FOR UPDATE";
+
+/// `LOCKING` as the replica of `schema` runs it.
+pub(crate) fn locking_read(schema: &str, options: &Pg2SqliteOptions) -> String {
+    let script = batch(&format!("{schema} {LOCKING};")).translate(options).expect("translate");
+    script.iter().last().expect("the read is translated").to_string()
+}
+
+/// The tags `query` locks on the replica and [`LOCKING`] locks on PostgreSQL.
+pub(crate) fn locked(
+    sqlite: &mut SqliteConnection,
+    query: &str,
+    postgres: &mut PgConnection,
+) -> (QueryResult<Tags>, QueryResult<Tags>) {
+    let sorted = |tags: Vec<Tag>| {
+        let mut tags: Tags = tags.into_iter().map(|tag| (tag.id, tag.label)).collect();
+        tags.sort_unstable();
+        tags
+    };
+    (
+        diesel::sql_query(query).load(sqlite).map(sorted),
+        diesel::sql_query(LOCKING).load(postgres).map(sorted),
+    )
+}
+
 const MAY_FAIL: &str = "label::json -> 'k' IS NOT NULL";
 const LISTED: &str = "id IN (SELECT id FROM marks)";
 const MARKED: &str = "EXISTS (SELECT 1 FROM marks WHERE marks.id = tags.id)";
 
 const SEED: &str = "(1, '{\"k\": 1}'), (2, 'x')";
 
-const WRITES: [&str; 6] = [
+const WRITES: [&str; 9] = [
     "UPDATE tags SET label = '{\"k\": 2}'",
     "UPDATE tags SET label = 'z' WHERE id = 1",
     "UPDATE tags SET id = 5 WHERE id = 1",
+    "UPDATE tags SET label = '{\"k\": 2}' WHERE abs(id) > 0",
+    "DELETE FROM tags",
+    "DELETE FROM tags WHERE abs(id) > 0",
     "UPDATE tags SET id = 5, label = 'z' WHERE id = 1",
     "INSERT INTO tags VALUES (3, 'y')",
     "INSERT INTO tags VALUES (0, '{\"k\": 3}')",
@@ -77,7 +113,7 @@ pub(crate) fn agree(policies: &str, marked: &str) {
          CREATE TABLE marks (id INT PRIMARY KEY);
          ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
          {policies}
-         GRANT SELECT, INSERT, UPDATE ON tags TO alice;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON tags TO alice;
          GRANT SELECT ON marks TO alice;"
     );
     let mut database = fresh_database();
@@ -94,6 +130,7 @@ pub(crate) fn agree(policies: &str, marked: &str) {
     let unexempted = Pg2SqliteOptions::default()
         .with_deployment(Deployment::new("gateway", ["alice"], []).expect("a valid deployment"))
         .with_rls_audit_table_name("rls_audit");
+    let exempting = unexempted.clone().with_rls_exemption_function("write_is_exempt");
     let replica = |options: &Pg2SqliteOptions| {
         hosting(&batch(&schema).translate(options).expect("translate"))
     };
@@ -112,7 +149,7 @@ pub(crate) fn agree(policies: &str, marked: &str) {
         bare.batch_execute(&format!("DROP TRIGGER \"{trigger}\"")).expect("drop the trigger");
     }
     seed(&mut bare);
-    let mut sqlite = replica(&unexempted.with_rls_exemption_function("write_is_exempt"));
+    let mut sqlite = replica(&exempting);
     seed(&mut sqlite);
 
     let mut differing = Vec::new();
@@ -122,6 +159,12 @@ pub(crate) fn agree(policies: &str, marked: &str) {
         if read != server {
             differing.push(format!("SELECT, {kind}: ({read:?}, {server:?})"));
         }
+    }
+    let query = locking_read(&schema, &exempting);
+    let (replica, server) = locked(&mut sqlite, &query, postgres);
+    let (replica, server) = (answer(replica), answer(server));
+    if replica != server {
+        differing.push(format!("{LOCKING}: ({replica:?}, {server:?})"));
     }
     for write in WRITES {
         sqlite.batch_execute("BEGIN").expect("begin on the replica");

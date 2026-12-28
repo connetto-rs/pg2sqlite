@@ -731,7 +731,7 @@ fn resolve_arbiter_predicate<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The `AND` terms of `expr`, with parentheses removed.
-fn conjuncts(expr: &sqlparser::ast::Expr) -> Vec<&sqlparser::ast::Expr> {
+pub(super) fn conjuncts(expr: &sqlparser::ast::Expr) -> Vec<&sqlparser::ast::Expr> {
     match expr {
         sqlparser::ast::Expr::Nested(inner) => conjuncts(inner),
         sqlparser::ast::Expr::BinaryOp { left, op: sqlparser::ast::BinaryOperator::And, right } => {
