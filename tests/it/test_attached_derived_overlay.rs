@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use pg2sqlite::{
-    prelude::{Error, FreshFiles, Pg2SqliteOptions, Placement, Script},
+    prelude::{Error, FreshFiles, Pg2Sqlite, Pg2SqliteOptions, Placement, Script},
     warnings::TranslationWarning,
 };
 
@@ -665,4 +665,23 @@ fn a_policy_on_a_column_a_trigger_fills_is_refused_on_an_overlaid_table() {
         .expect_err("the overlay fires its triggers oldest first")
         .to_string();
     assert!(refusal.contains("policy on notes") && refusal.contains("TEMP"), "{refusal}");
+}
+
+/// The merged view stands under the table's name, and SQLite resolves no
+/// alias of a view a write targets.
+#[test]
+fn an_aliased_application_write_reaches_the_overlaid_table() {
+    let script = translate(NOTES, &options()).expect("translate");
+    let (_files, mut alice, _bob) = two_identities("aliased", &script);
+    let schema = Pg2Sqlite::default().sql(NOTES).expect("parse").build_schema().expect("schema");
+    let writes = Pg2Sqlite::default()
+        .sql(
+            "UPDATE notes AS n SET body = n.body || '!' WHERE n.id = 1;
+             DELETE FROM notes AS n WHERE n.id = 2;",
+        )
+        .expect("parse the writes")
+        .translate_to_sql_with_schema(&schema, &options())
+        .expect("translate the writes");
+    run(&mut alice, writes.into_vec());
+    assert_eq!(visible(&mut alice), [note(1, "server!", Some("stamped"))]);
 }

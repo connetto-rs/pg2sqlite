@@ -226,6 +226,9 @@ mod parity_assigned_keys;
 #[path = "gauntlet/parity_returned_assignments.rs"]
 mod parity_returned_assignments;
 
+#[path = "gauntlet/parity_aliased_targets.rs"]
+mod parity_aliased_targets;
+
 #[path = "gauntlet/parity_owner_run_calls.rs"]
 mod parity_owner_run_calls;
 

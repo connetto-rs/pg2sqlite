@@ -1,6 +1,6 @@
 use sqlparser::ast::{Delete, Expr, Statement};
 
-use super::helpers::{Forward, spell_target_alias_with_as, translate_table_with_joins};
+use super::helpers::{Forward, translate_table_with_joins};
 use crate::impls::{
     function_helpers::integer_literal,
     query_builder::single_expr_query,
@@ -52,11 +52,6 @@ impl crate::traits::translator::TranslatorWithContext for Delete {
             translate_delete_core::<Forward, DB>(self, schema, options, emit)?;
 
         let mut delete = Delete { selection, from, returning, order_by, limit, ..self.clone() };
-        let (sqlparser::ast::FromTable::WithFromKeyword(targets)
-        | sqlparser::ast::FromTable::WithoutKeyword(targets)) = &mut delete.from;
-        for target in targets {
-            spell_target_alias_with_as(&mut target.relation);
-        }
 
         // Translated up front because the RETURNING scope check needs the
         // relations these introduce, whether or not the fold below runs.
@@ -105,9 +100,8 @@ impl crate::traits::translator::TranslatorWithContext for Delete {
         // indexed columns through the rtree shadow via an IN-subquery. The
         // helper rejects multi-source shapes naturally, so DELETE ... USING
         // (which by this point has its WHERE wrapped in EXISTS) falls through.
-        if let Some(rewritten) = postgis::try_rewrite_spatial_delete(&delete, options) {
-            return Ok(Statement::Delete(rewritten));
-        }
+        let mut delete = postgis::try_rewrite_spatial_delete(&delete, options).unwrap_or(delete);
+        super::target_alias::settle_delete(self, &mut delete, schema, options)?;
 
         Ok(Statement::Delete(delete))
     }

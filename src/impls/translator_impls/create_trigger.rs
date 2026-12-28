@@ -350,18 +350,30 @@ fn substitute_no_op_body_when_empty(
     body
 }
 
+/// Whether an exemption function sends a trigger body's write naming `name`
+/// to its backing table.
+fn routes_to_backing<DB: sql_traits::traits::DatabaseLike>(
+    name: &ObjectName,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<bool, crate::errors::Error> {
+    if options.get_rls_exemption_function().is_none() {
+        return Ok(false);
+    }
+    let Some(ObjectNamePart::Identifier(last)) = name.0.last() else {
+        return Ok(false);
+    };
+    super::rls::table_has_backing(&last.value, schema, options)
+}
+
 fn route_trigger_write_name<DB: sql_traits::traits::DatabaseLike>(
     name: &mut ObjectName,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
-    if options.get_rls_exemption_function().is_none() {
-        return Ok(());
-    }
-    let Some(ObjectNamePart::Identifier(last)) = name.0.last_mut() else {
-        return Ok(());
-    };
-    if super::rls::table_has_backing(&last.value, schema, options)? {
+    if routes_to_backing(name, schema, options)?
+        && let Some(ObjectNamePart::Identifier(last)) = name.0.last_mut()
+    {
         last.value.push_str(options.get_rls_table_suffix());
     }
     Ok(())
@@ -438,9 +450,15 @@ fn route_trigger_statement_writes<DB: sql_traits::traits::DatabaseLike>(
             }
         }
         Statement::Update(update) => {
+            super::target_alias::hold_names(update, |name| {
+                routes_to_backing(name, schema, options)
+            })?;
             route_trigger_table_factor(&mut update.table.relation, schema, options)?;
         }
         Statement::Delete(delete) => {
+            super::target_alias::hold_names(delete, |name| {
+                routes_to_backing(name, schema, options)
+            })?;
             let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
                 &mut delete.from;
             if let Some(target) = tables.first_mut() {
