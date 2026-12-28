@@ -71,6 +71,14 @@ struct JudgedCheck<'w> {
     refused: RoleSet,
 }
 
+/// A refusal of a guarding trigger.
+struct Refusal<'w> {
+    /// The roles its role test names.
+    roles: Cow<'w, RoleSet>,
+    message: String,
+    violation: Expr,
+}
+
 /// `condition`, the translation of the check `source`, binding every role
 /// but the readers of the table that cannot read a column it reads, whose
 /// delivered rows hold `NULL` there.
@@ -418,8 +426,9 @@ impl Withheld {
     /// The triggers on the backing table `backing` of `table` holding the
     /// rows the replica writes itself to what [`Self::release`] takes out of
     /// it, none when it takes nothing out. A `NOT NULL` binds the roles
-    /// reading its column on every write, a delivered one included, tested
-    /// once in the trigger's `WHEN` where every column has the same readers.
+    /// reading its column on every write, a delivered one included. A trigger
+    /// tests the role once, in its `WHEN`, where its refusals name the same
+    /// roles.
     ///
     /// # Errors
     ///
@@ -439,10 +448,6 @@ impl Withheld {
         let relation = table.stored_table_name();
         let columns: Vec<Ident> = table.columns(schema)?.map(declared_column_ident).collect();
         let column_refs: Vec<&Ident> = columns.iter().collect();
-        // `violation` where the connection acts as one of `refused`.
-        let for_refused = |refused: &RoleSet, violation: Expr| {
-            all_of(role_case(refused, true, boolean(false), options), violation)
-        };
         let mut inserted = Vec::new();
         let mut held_not_null = Vec::new();
         for column in table.columns(schema)? {
@@ -458,52 +463,41 @@ impl Withheld {
             let message = crate::write_guard::not_null_violation(column.column_name(), &relation);
             let missing = is_null(new_column(ident));
             if column.generation_expression().is_none() {
-                let violation = for_refused(&withheld.refused, missing.clone());
-                inserted.push(ast_builder::raise_statement(
-                    "ABORT",
-                    Some(&message),
-                    Some(violation),
-                ));
+                inserted.push(Refusal {
+                    roles: Cow::Borrowed(&withheld.refused),
+                    message: message.clone(),
+                    violation: missing.clone(),
+                });
             }
-            held_not_null.push((&withheld.refused, message, missing));
+            held_not_null.push(Refusal {
+                roles: Cow::Borrowed(&withheld.refused),
+                message,
+                violation: missing,
+            });
         }
-        let readers = |refused| role_case(refused, false, boolean(true), options);
-        let shared = held_not_null
-            .first()
-            .map(|(refused, ..)| *refused)
-            .filter(|shared| held_not_null.iter().all(|(refused, ..)| refused == shared));
-        let held_not_null: Vec<Statement> = held_not_null
-            .into_iter()
-            .map(|(refused, message, missing)| {
-                let violation =
-                    if shared.is_some() { missing } else { all_of(readers(refused), missing) };
-                ast_builder::raise_statement("ABORT", Some(&message), Some(violation))
-            })
-            .collect();
-        let bound = shared.map(readers);
-
         let mut updated = Vec::new();
         for JudgedCheck { name, mut condition, held, refused } in
             self.checks(table, schema, options, emit)?
         {
             read_through_new(&mut condition, &column_refs);
             let message = crate::write_guard::check_violation(&relation, &name);
-            let violation = for_refused(&refused, negate(condition));
-            inserted.push(ast_builder::raise_statement(
-                "ABORT",
-                Some(&message),
-                Some(violation.clone()),
-            ));
+            let violation = negate(condition);
+            inserted.push(Refusal {
+                roles: Cow::Owned(refused.clone()),
+                message: message.clone(),
+                violation: violation.clone(),
+            });
             // A delivered row holds NULL in the withheld columns, so only a
             // row holding each one the check reads is judged on update.
-            let judged = held.into_iter().rev().fold(violation, |judged, column| {
-                Expr::BinaryOp {
-                    left: Box::new(is_not_null(new_column(column.clone()))),
-                    op: BinaryOperator::And,
-                    right: Box::new(judged),
-                }
-            });
-            updated.push(ast_builder::raise_statement("ABORT", Some(&message), Some(judged)));
+            let judged =
+                held.into_iter().rev().fold(Expr::Nested(Box::new(violation)), |judged, column| {
+                    Expr::BinaryOp {
+                        left: Box::new(is_not_null(new_column(column.clone()))),
+                        op: BinaryOperator::And,
+                        right: Box::new(judged),
+                    }
+                });
+            updated.push(Refusal { roles: Cow::Owned(refused), message, violation: judged });
         }
 
         let trigger =
@@ -520,11 +514,16 @@ impl Withheld {
                     )
                 })
             };
-        let undelivered = || delivery_condition_expr(None, options);
+        let missing_a_column = |roles: &RoleSet| role_case(roles, true, boolean(false), options);
+        let readers = |roles: &RoleSet| role_case(roles, false, boolean(true), options);
+        let (insert_roles, inserted) = raised(inserted, missing_a_column);
+        let (update_roles, updated) = raised(updated, missing_a_column);
+        let (bound, held_not_null) = raised(held_not_null, readers);
+        let undelivered = |roles| delivery_condition_expr(roles, options);
         let update = || TriggerEvent::Update(Vec::new());
         Ok([
-            trigger("insert", TriggerEvent::Insert, undelivered(), inserted),
-            trigger("update", update(), undelivered(), updated),
+            trigger("insert", TriggerEvent::Insert, undelivered(insert_roles), inserted),
+            trigger("update", update(), undelivered(update_roles), updated),
             trigger("not_null_insert", TriggerEvent::Insert, bound.clone(), held_not_null.clone()),
             trigger("not_null_update", update(), bound, held_not_null),
         ]
@@ -532,6 +531,27 @@ impl Withheld {
         .flatten()
         .collect())
     }
+}
+
+/// The statements raising `refusals`, each under `role_test` of its roles, or
+/// that test apart where they all name the same roles.
+fn raised(
+    refusals: Vec<Refusal<'_>>,
+    role_test: impl Fn(&RoleSet) -> Expr,
+) -> (Option<Expr>, Vec<Statement>) {
+    let shared = refusals
+        .first()
+        .filter(|first| refusals.iter().all(|refusal| refusal.roles == first.roles))
+        .map(|first| role_test(&first.roles));
+    let statements = refusals
+        .into_iter()
+        .map(|Refusal { roles, message, violation }| {
+            let violation =
+                if shared.is_some() { violation } else { all_of(role_test(&roles), violation) };
+            ast_builder::raise_statement("ABORT", Some(&message), Some(violation))
+        })
+        .collect();
+    (shared, statements)
 }
 
 fn boolean(value: bool) -> Expr {
