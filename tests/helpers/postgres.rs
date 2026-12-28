@@ -5,7 +5,8 @@
 //! engine available so that a test can say what PostgreSQL does rather than
 //! assume it, on PostgreSQL 18 clusters leased from `pg_diesel`'s pool.
 
-use std::{num::NonZeroUsize, path::PathBuf, sync::LazyLock};
+use core::{cell::Cell, marker::PhantomData, num::NonZeroUsize};
+use std::{path::PathBuf, sync::LazyLock};
 
 use diesel::{
     connection::SimpleConnection,
@@ -30,7 +31,7 @@ use pg_diesel::{
 /// Panics when `PG_DIESEL_TESTDB_CLUSTERS` is no integer or names fewer
 /// clusters than two per test thread.
 pub static POOL: LazyLock<Pool> = LazyLock::new(|| {
-    let needed = test_threads().saturating_mul(NonZeroUsize::new(2).expect("two is positive"));
+    let needed = test_threads().saturating_mul(CLUSTERS_PER_TEST);
     let size = match std::env::var(CLUSTERS_VARIABLE) {
         Ok(value) => {
             let size: NonZeroUsize = value
@@ -106,6 +107,43 @@ pub const CORPUS_PRELUDE: &str = "
 CREATE FUNCTION uuid_generate_v4() RETURNS uuid LANGUAGE sql VOLATILE AS $$ SELECT gen_random_uuid() $$;
 ";
 
+/// The most clusters one test holds at once, which [`POOL`] is sized by.
+const CLUSTERS_PER_TEST: NonZeroUsize = NonZeroUsize::new(2).expect("two is positive");
+
+thread_local! {
+    /// How many clusters the test on this thread holds.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One of the clusters the test on this thread holds, given back on the
+/// thread that took it.
+struct Held(PhantomData<*const ()>);
+
+impl Held {
+    /// Counts one more cluster.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the test already holds [`CLUSTERS_PER_TEST`], since tests
+    /// holding more can leave every one of them waiting for another.
+    fn one_more() -> Self {
+        let held = HELD.get();
+        assert!(
+            held < CLUSTERS_PER_TEST.get(),
+            "a test holding {held} clusters asks for another, and the pool has \
+             {CLUSTERS_PER_TEST} for each"
+        );
+        HELD.set(held + 1);
+        Self(PhantomData)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.set(HELD.get().saturating_sub(1));
+    }
+}
+
 /// A connection to a database on a cluster leased for as long as the
 /// connection lives. Dropping it resets the cluster, its databases and roles
 /// included, and releases it.
@@ -117,6 +155,8 @@ pub struct ServerDatabase {
     name: String,
     /// The cluster holding the database.
     lease: Lease,
+    /// The cluster's place among those its test holds.
+    _held: Held,
 }
 
 impl ServerDatabase {
@@ -124,16 +164,17 @@ impl ServerDatabase {
     ///
     /// # Panics
     ///
-    /// Panics when no cluster comes free, or the database cannot be made or
-    /// reached.
+    /// Panics when the test already holds [`CLUSTERS_PER_TEST`], when no
+    /// cluster comes free, or when the database cannot be made or reached.
     #[must_use]
     pub fn empty() -> Self {
+        let held = Held::one_more();
         let lease = POOL.lease().expect("a cluster comes free");
         let (connection, name) = {
             let database = lease.create_database().expect("the database is created");
             (database.connect().expect("the database accepts"), database.name().to_owned())
         };
-        Self { connection, name, lease }
+        Self { connection, name, lease, _held: held }
     }
 
     /// The connection to the database.

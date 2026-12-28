@@ -31,14 +31,17 @@ fn engines(columns: &str, events: &str, fills: &[&str], rest: &str) -> Engines {
 
 /// The same table plain, behind the view of its policies, and with inserts
 /// that return sent to the table behind that view.
-fn each_storage(events: &str, fills: &[&str]) -> [Engines; 3] {
+fn each_storage(events: &str, fills: &[&str]) -> impl Iterator<Item = Engines> {
     let audited = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
     let secured = batch("INT", COLUMNS, events, fills, SECURED);
+    // Built one at a time, since each holds a test cluster.
     [
-        engines(COLUMNS, events, fills, ""),
-        Engines::new(&secured, audited.clone()),
-        Engines::new(&secured, audited.with_strict_rls_validation()),
+        (batch("INT", COLUMNS, events, fills, ""), Pg2SqliteOptions::default()),
+        (secured.clone(), audited.clone()),
+        (secured, audited.with_strict_rls_validation()),
     ]
+    .into_iter()
+    .map(|(batch, options)| Engines::new(&batch, options))
 }
 
 #[test]
@@ -240,6 +243,7 @@ fn a_value_reading_a_default_the_view_leaves_out_is_refused() {
     view.return_alike(
         "INSERT INTO items (id, note) VALUES (1, 'm') RETURNING id, tag, 'm' AS note",
     );
+    drop(view);
     let mut table = Engines::new(&schema, audited.with_strict_rls_validation());
     table.return_alike("INSERT INTO items (id) VALUES (1) RETURNING *");
 }
