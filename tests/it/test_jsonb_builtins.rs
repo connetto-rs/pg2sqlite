@@ -145,6 +145,23 @@ fn text_extraction_reads_the_text_of_every_kind() {
     assert_eq!(downgrades("SELECT body ->> 'k' FROM docs;"), ["jsonb text"]);
 }
 
+/// `condition` holds for the documents `ids` among `rows`, with the warning of
+/// a `jsonb` comparison.
+#[track_caller]
+fn assert_compares_documents(rows: &str, condition: &str, ids: &[&str]) {
+    assert_eq!(
+        answers(&format!("{rows} SELECT id FROM docs WHERE {condition} ORDER BY id;")),
+        some(ids),
+        "{condition}"
+    );
+    assert!(
+        downgrades(&format!("SELECT id FROM docs WHERE {condition};"))
+            .iter()
+            .any(|construct| construct == "jsonb comparison"),
+        "{condition}"
+    );
+}
+
 /// The stored spelling is PostgreSQL's for a literal and SQLite's for a
 /// computed value, and both compare equal.
 #[test]
@@ -167,17 +184,7 @@ fn equality_compares_documents_whatever_their_spacing() {
         (r#"NULLIF(body, '{"a": [1, 2]}') IS NULL"#, &["1", "2"]),
         (r#"body = jsonb_build_object('a', jsonb_build_array(1, 2))"#, &["1", "2"]),
     ] {
-        assert_eq!(
-            answers(&format!("{rows} SELECT id FROM docs WHERE {condition} ORDER BY id;")),
-            some(ids),
-            "{condition}"
-        );
-        assert!(
-            downgrades(&format!("SELECT id FROM docs WHERE {condition};"))
-                .iter()
-                .any(|construct| construct == "jsonb comparison"),
-            "{condition}"
-        );
+        assert_compares_documents(rows, condition, ids);
     }
     assert_eq!(
         emitted(r#"SELECT id FROM docs WHERE body = '{"a b": 1}';"#),
@@ -420,6 +427,7 @@ fn a_row_compares_its_jsonb_fields_as_documents() {
     for (condition, ids) in [
         ("(id, body) = (1, raw::jsonb)", &["1"][..]),
         ("(id, body) <> (1, raw::jsonb)", &["2"]),
+        ("((id, body)) = ((1, raw::jsonb))", &["1"]),
         ("(id, body) IS DISTINCT FROM (1, raw::jsonb)", &["2"]),
         ("(id, body) IS NOT DISTINCT FROM (1, raw::jsonb)", &["1"]),
         ("(kind, body) = ('[1, 2]', '[1,2]')", &["1"]),
@@ -436,17 +444,7 @@ fn a_row_compares_its_jsonb_fields_as_documents() {
         ("'[1,2]' = ANY (SELECT body FROM docs)", &["1", "2"]),
         ("id = 1 AND '[1,2]' = ANY (ARRAY[body, '[4]'::jsonb])", &["1"]),
     ] {
-        assert_eq!(
-            answers(&format!("{rows} SELECT id FROM docs WHERE {condition} ORDER BY id;")),
-            some(ids),
-            "{condition}"
-        );
-        assert!(
-            downgrades(&format!("SELECT id FROM docs WHERE {condition};"))
-                .iter()
-                .any(|construct| construct == "jsonb comparison"),
-            "{condition}"
-        );
+        assert_compares_documents(rows, condition, ids);
     }
     assert_eq!(
         emitted("SELECT id FROM docs WHERE (kind, body) = ('[1, 2]', '[1, 2]');"),
@@ -461,9 +459,14 @@ fn a_row_compares_its_jsonb_fields_as_documents() {
         let message = refusal(&format!("SELECT id FROM docs WHERE {condition};"));
         assert!(message.contains("orders jsonb"), "{condition}: {message}");
     }
-    let message = refusal(
-        "SELECT id FROM docs WHERE (id, body) IN (SELECT * FROM (SELECT id, body FROM docs) s);",
-    );
-    assert!(message.contains("compares jsonb values as documents"), "{message}");
+    for condition in [
+        "(id, body) IN (SELECT * FROM (SELECT id, body FROM docs) s)",
+        "(id, body) IN (VALUES (1, '2', 3))",
+        "(id, body) = (1, '2', 3)",
+        "(id, body) = docs",
+    ] {
+        let message = refusal(&format!("SELECT id FROM docs WHERE {condition};"));
+        assert!(message.contains("compares jsonb values as documents"), "{condition}: {message}");
+    }
     assert_eq!(downgrades("SELECT id FROM docs WHERE (id, kind) = (1, 'x');"), [""; 0]);
 }
