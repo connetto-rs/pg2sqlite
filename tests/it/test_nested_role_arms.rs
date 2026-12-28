@@ -165,6 +165,59 @@ fn an_arm_of_a_role_that_cannot_reach_it_costs_nothing() {
     }
 }
 
+/// `person` answers `bob`, the one role reaching the notes in place, `NULL`.
+fn compared(condition: &str) -> String {
+    format!(
+        "CREATE FUNCTION person(kind TEXT) RETURNS INT LANGUAGE sql STABLE AS
+         $$ SELECT CASE WHEN kind IN ('alice', 'carol') THEN 1 END $$;
+         {}
+         CREATE POLICY every ON notes USING ({condition});",
+        schema(&each("items", ["id > 2", NOTED, "id < 4"]), ["", "", ""])
+    )
+}
+
+const MINE: &str = "item = (SELECT person(current_user))";
+
+fn explained(condition: &str) -> usize {
+    let mut connection = replica(&compared(condition), &ROLES);
+    query(&mut connection, "EXPLAIN SELECT id FROM items", []).expect("explain").len()
+}
+
+/// A comparison with `NULL` admits no row, so an `OR` does without it.
+#[test]
+fn a_term_comparing_with_null_for_the_reaching_role_costs_nothing() {
+    let plain = explained("id < 3");
+    for condition in [
+        format!("{MINE} OR id < 3"),
+        format!("id < 3 OR {MINE}"),
+        format!("({MINE} AND id > 0) OR id < 3"),
+        format!("CASE WHEN {MINE} THEN true ELSE false END OR id < 3"),
+    ] {
+        assert_eq!(explained(&condition), plain, "{condition}");
+    }
+}
+
+/// A `NULL` whose place tells it from false, and one beside a condition that
+/// may fail, answer as on a replica serving the role alone.
+#[test]
+fn a_comparison_with_null_answers_as_on_a_replica_serving_the_role_alone() {
+    for condition in [
+        format!("{MINE} OR id < 3"),
+        format!("NOT ({MINE} OR id > 9)"),
+        format!("({MINE} OR id > 9) IS NULL"),
+        format!("CASE WHEN {MINE} OR id < 3 THEN true ELSE id > 3 END"),
+        format!("({NOTE_MAY_FAIL} AND {MINE}) OR id < 3"),
+        format!("{MINE} OR (id <> 2 AND {NOTE_MAY_FAIL})"),
+    ] {
+        let sql = compared(&condition);
+        let mut together = replica(&sql, &ROLES);
+        for role in ROLES {
+            let alone = answers(&mut replica(&sql, &[role]), Some(role));
+            assert_eq!(answers(&mut together, Some(role)), alone, "{role}: {condition}");
+        }
+    }
+}
+
 /// Each role reads and writes what a replica serving it alone answers.
 #[test]
 fn each_role_keeps_the_answers_of_a_replica_serving_it_alone() {
