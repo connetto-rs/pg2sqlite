@@ -498,6 +498,110 @@ fn a_table_guarded_by_its_own_undone_block_leaves_nothing() {
 }
 
 #[test]
+fn a_column_withheld_in_an_undone_block_stays_readable() {
+    for tables in ["items", "items, extra"] {
+        let mut engines = guarded(&format!(
+            "BEGIN; {EXTRA}
+             REVOKE SELECT ON {tables} FROM app;
+             GRANT SELECT (id) ON items TO app;
+             ALTER TABLE items ADD COLUMN size INT;
+             INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+             INSERT INTO extra VALUES (1, 1);
+             ROLLBACK;"
+        ));
+        engines.agree(ROWS, None);
+    }
+}
+
+#[test]
+fn a_column_granted_in_an_undone_block_stays_withheld() {
+    for tables in ["partial", "partial, extra", "ALL TABLES IN SCHEMA public"] {
+        let mut engines = guarded(&format!(
+            "CREATE TABLE partial (id INT PRIMARY KEY, secret TEXT);
+             GRANT SELECT (id), INSERT ON partial TO app;
+             BEGIN; {EXTRA}
+             GRANT SELECT ON {tables} TO app;
+             ALTER TABLE partial ADD COLUMN size INT;
+             INSERT INTO partial (id, secret) VALUES (1, 'a');
+             {REFERENCE} ROLLBACK;"
+        ));
+        engines.agree(ROWS, None);
+    }
+}
+
+#[test]
+fn a_policy_altered_or_dropped_in_an_undone_block_still_guards() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN; {EXTRA}
+         ALTER POLICY items_shown ON items USING (tag = 'other');
+         DROP POLICY items_shown ON items;
+         {REFERENCE} ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_membership_revoked_in_an_undone_block_still_holds() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN; {EXTRA}
+         REVOKE app FROM web;
+         {REFERENCE} ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_column_added_beside_an_undone_guard_is_written_in_the_block() {
+    let mut engines = guarded(
+        "BEGIN;
+         ALTER TABLE items ADD COLUMN size INT, ENABLE ROW LEVEL SECURITY;
+         INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+         ROLLBACK;",
+    );
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_table_declared_after_a_nested_rollback_leaves_nothing() {
+    let fired = agreed(
+        "CREATE SCHEMA \"Side\";
+         SET search_path = public, \"Side\";
+         BEGIN;
+         CREATE TABLE outside (id INT PRIMARY KEY);
+         SAVEPOINT s;
+         CREATE TABLE inside (id INT PRIMARY KEY, outside INT REFERENCES outside (id));
+         INSERT INTO inside VALUES (1, NULL);
+         ROLLBACK TO s;
+         CREATE TABLE later (id INT PRIMARY KEY, outside INT REFERENCES outside (id));
+         INSERT INTO outside VALUES (1);
+         INSERT INTO later VALUES (1, 1);
+         ROLLBACK;
+         CREATE TABLE last (id INT PRIMARY KEY);
+         INSERT INTO last VALUES (1);
+         INSERT INTO fired (entry) VALUES ('after');",
+    );
+    assert_eq!(fired, ["after"]);
+}
+
+#[test]
+fn an_empty_search_path_is_restored_after_an_undone_block() {
+    let fired = agreed(
+        "SET search_path = '';
+         BEGIN;
+         CREATE TABLE public.extra (id INT PRIMARY KEY, amount INT);
+         INSERT INTO public.extra (id, amount) VALUES (1, 2);
+         ROLLBACK;
+         CREATE TABLE public.extra (id INT PRIMARY KEY, note TEXT);
+         INSERT INTO public.extra (id, note) VALUES (1, 'second');
+         SET search_path = public;
+         INSERT INTO fired (entry) SELECT note FROM extra;",
+    );
+    assert_eq!(fired, ["second"]);
+}
+
+#[test]
 fn a_deferred_key_declared_in_an_undone_block_leaves_nothing() {
     let mut engines = guarded(&format!(
         "{GUARD}
