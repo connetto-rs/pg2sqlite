@@ -8,31 +8,48 @@ use alloc::rc::Rc;
 use core::ops::ControlFlow;
 
 use sql_traits::utils::walk::{Walk, WalkMut, walk_mut};
-use sqlparser::ast::{BinaryOperator, CaseWhen, Expr, Value, VisitorMut};
+use sqlparser::ast::{BinaryOperator, CaseWhen, Expr, Query, Select, Value, VisitorMut};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
     impls::{
+        function_helpers::query_projection,
         role_set::{RoleSet, holds_query, tested_roles, truth},
-        translator_impls::plpgsql::may_raise_beside,
+        translator_impls::plpgsql::{may_raise, may_raise_beside},
     },
     options::Pg2SqliteOptions,
 };
 
+/// What reads the rows of other tables in place.
+pub(crate) trait ReadsRows: WalkMut {
+    /// The condition this is, `None` for a query.
+    fn condition(&mut self) -> Option<&mut Expr>;
+}
+
+impl ReadsRows for Expr {
+    fn condition(&mut self) -> Option<&mut Expr> {
+        Some(self)
+    }
+}
+
+impl ReadsRows for Query {
+    fn condition(&mut self) -> Option<&mut Expr> {
+        None
+    }
+}
+
 /// Writes each role test of `node` an enclosing one decides as its answer,
 /// and what combines it as what is left. A test under no other one stays, so
-/// a connection acting as no served role fails there.
-pub(crate) fn decide_nested_tests<N: WalkMut>(node: &mut N, options: &Pg2SqliteOptions) {
-    let _: ControlFlow<()> = walk_mut(
-        node,
-        &mut NestedTests {
-            options,
-            entering: Vec::new(),
-            entered: Vec::new(),
-            operands: Vec::new(),
-        },
-    );
+/// a connection acting as no served role fails there. A condition loses the
+/// operands of an `OR` that are never true.
+pub(crate) fn decide_nested_tests<N: ReadsRows>(node: &mut N, options: &Pg2SqliteOptions) {
+    let mut tests =
+        NestedTests { options, entering: Vec::new(), entered: Vec::new(), operands: Vec::new() };
+    let _: ControlFlow<()> = walk_mut(node, &mut tests);
+    if let Some(condition) = node.condition() {
+        tests.drop_never_true(condition);
+    }
 }
 
 /// The roles an expression is reached by.
@@ -126,6 +143,45 @@ impl NestedTests<'_> {
         may_raise_beside(node, self.options, |expr| tested_roles(expr, self.options).is_some())
     }
 
+    /// Leaves out of `condition`, of which only a true answer counts, each
+    /// operand of an `OR` that is never true and cannot fail.
+    fn drop_never_true(&self, condition: &mut Expr) {
+        match condition {
+            Expr::Nested(inner) => self.drop_never_true(inner),
+            Expr::BinaryOp { left, op: op @ (BinaryOperator::And | BinaryOperator::Or), right } => {
+                self.drop_never_true(left);
+                self.drop_never_true(right);
+                if *op == BinaryOperator::And {
+                    return;
+                }
+                let never = Decided { answer: false, for_all: true };
+                for left_dropped in [true, false] {
+                    let (dropped, other) = if left_dropped {
+                        (&**left, &mut **right)
+                    } else {
+                        (&**right, &mut **left)
+                    };
+                    if never_true(dropped)
+                        && !may_raise(dropped, self.options)
+                        && self.may_drop(dropped, &never, &core::iter::once(&*other))
+                    {
+                        *condition = taken(other);
+                        return;
+                    }
+                }
+            }
+            Expr::Case { operand: None, conditions, else_result, .. } => {
+                for arm in conditions {
+                    self.drop_never_true(&mut arm.result);
+                }
+                if let Some(last) = else_result {
+                    self.drop_never_true(last);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// What is left of `left` and `right` joined by an `AND`, or by an `OR`
     /// when not `both`.
     fn joined(&self, left: &mut Expr, right: &mut Expr, both: bool) -> Option<Expr> {
@@ -188,6 +244,13 @@ impl NestedTests<'_> {
 impl VisitorMut for NestedTests<'_> {
     type Break = ();
 
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        if let Some(condition) = &mut select.selection {
+            self.drop_never_true(condition);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         let at = place(expr);
         if let Some(position) = self.entering.iter().rposition(|(entering, _)| *entering == at) {
@@ -237,6 +300,9 @@ impl VisitorMut for NestedTests<'_> {
                 self.joined(left, right, *op == BinaryOperator::And)
             }
             Expr::Case { operand: None, conditions, else_result, .. } => {
+                for arm in &mut *conditions {
+                    self.drop_never_true(&mut arm.condition);
+                }
                 self.cased(conditions, else_result)
             }
             Expr::Subquery(_) => {
@@ -258,6 +324,41 @@ impl VisitorMut for NestedTests<'_> {
             *expr = left;
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Whether `expr` is written to answer false or `NULL` on every row.
+fn never_true(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => never_true(inner),
+        Expr::BinaryOp { left, op, right } => {
+            match op {
+                BinaryOperator::And => never_true(left) || never_true(right),
+                BinaryOperator::Or => never_true(left) && never_true(right),
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq => is_null(left) || is_null(right),
+                _ => false,
+            }
+        }
+        Expr::Case { operand: None, conditions, else_result, .. } => {
+            conditions.iter().all(|arm| never_true(&arm.condition) || never_true(&arm.result))
+                && else_result.as_deref().is_none_or(never_true)
+        }
+        _ => truth(expr) == Some(false) || is_null(expr),
+    }
+}
+
+/// Whether `expr` is written as `NULL`, cast or selected alone included.
+fn is_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => value.value == Value::Null,
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => is_null(inner),
+        Expr::Subquery(query) => query_projection(query).is_some_and(is_null),
+        _ => false,
     }
 }
 

@@ -15,7 +15,7 @@ use pg2sqlite_runtime::write_guard::permission_denied;
 use sql_traits::{
     structs::{GatedCommand, RowStatement, RowVersion},
     traits::{DatabaseLike, RoleLike, TableLike, ViewLike},
-    utils::walk::{Walk, WalkMut},
+    utils::walk::Walk,
 };
 use sqlparser::ast::ObjectName;
 
@@ -33,7 +33,7 @@ use crate::{
         batch_cache::address,
         object_name::resolve_translation_table,
         privileges::{Checked, RoleTable, has_backing_table, unheld_by_policy, unheld_table},
-        role_reach::decide_nested_tests,
+        role_reach::{ReadsRows, decide_nested_tests},
         row_answers::served_rows,
         scoped_relations::relation_occurrences,
         session_variable::served_roles,
@@ -185,7 +185,7 @@ fn refused_view_read<DB: DatabaseLike>(
 /// # Errors
 ///
 /// Fails as translating the policies of the relations read does.
-pub(super) fn read_in_place<N: Walk + WalkMut, DB: DatabaseLike>(
+pub(super) fn read_in_place<N: Walk + ReadsRows, DB: DatabaseLike>(
     node: &mut N,
     table: &DB::Table,
     schema: &DB,
