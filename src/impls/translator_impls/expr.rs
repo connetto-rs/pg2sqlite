@@ -35,7 +35,7 @@ use crate::{
         function_helpers::{
             array_constructor_subquery, integer_literal, integer_literal_value, number_literal,
             plain_catalog_function_args, simple_function_expr, single_quoted_literal,
-            string_literal, trim_postgres_blanks,
+            string_literal, string_literal_text, trim_postgres_blanks,
         },
         idioms::{delimited_membership, single_character},
         interval::{ClockShift, IntervalShift, interval_shift, interval_shift_scaled},
@@ -78,6 +78,7 @@ use crate::{
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
+            regex_glob,
             text_search::{Configuration, marks_column_ends},
             tsquery,
             uuid::uuid_as_text,
@@ -4384,13 +4385,10 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     }
 
     match op {
-        BinaryOperator::PGRegexMatch | BinaryOperator::PGRegexNotMatch => {
-            let functions = options.get_regex_functions().ok_or_else(|| {
-                crate::errors::Error::forward_refusal(
-                    "~ / !~ (POSIX regex) requires with_regex_functions(RegexFunctions::new(\"pg_regex_match\"))"
-                        .to_string(),
-                )
-            })?;
+        BinaryOperator::PGRegexMatch
+        | BinaryOperator::PGRegexNotMatch
+        | BinaryOperator::PGRegexIMatch
+        | BinaryOperator::PGRegexNotIMatch => {
             let mut literal = right;
             loop {
                 match literal {
@@ -4409,41 +4407,23 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                     _ => break,
                 }
             }
-            let pattern = match literal {
-                Expr::Value(ValueWithSpan {
-                    value:
-                        Value::SingleQuotedString(pattern)
-                        | Value::EscapedStringLiteral(pattern)
-                        | Value::UnicodeStringLiteral(pattern)
-                        | Value::NationalStringLiteral(pattern),
-                    ..
-                }) => pattern.as_str(),
-                Expr::Value(ValueWithSpan {
-                    value: Value::DollarQuotedString(pattern), ..
-                }) => pattern.value.as_str(),
-                _ => {
-                    return Err(crate::errors::Error::forward_refusal(
-                        "~ / !~ requires a constant string literal pattern".to_string(),
-                    ));
-                }
+            let Expr::Value(ValueWithSpan { value, .. }) = literal else {
+                return Err(regex_glob::dynamic_pattern(op));
             };
-            sql_values::postgres::PgRegex::new(pattern)
-                .map_err(|error| crate::errors::Error::forward_refusal(error.to_string()))?;
-            let matched = simple_function_expr(
-                &functions.matches,
-                vec![left.translate_with_warnings(schema, options, emit)?, string_literal(pattern)],
-                None,
-            );
-            return Ok(if *op == BinaryOperator::PGRegexNotMatch {
-                Expr::UnaryOp { op: UnaryOperator::Not, expr: Box::new(matched) }
-            } else {
-                matched
-            });
-        }
-        BinaryOperator::PGRegexIMatch | BinaryOperator::PGRegexNotIMatch => {
-            return Err(crate::errors::Error::forward_refusal("~* / !~* (case-insensitive POSIX regex) are not supported in SQLite without a \
-                     REGEXP extension, which cannot honor case-insensitive matching even when registered."
-                .to_string()));
+            let pattern =
+                string_literal_text(value).ok_or_else(|| regex_glob::dynamic_pattern(op))?;
+            let matching = regex_glob::Matching {
+                negated: matches!(
+                    op,
+                    BinaryOperator::PGRegexNotMatch | BinaryOperator::PGRegexNotIMatch
+                ),
+                ignores_case: matches!(
+                    op,
+                    BinaryOperator::PGRegexIMatch | BinaryOperator::PGRegexNotIMatch
+                ),
+            };
+            let subject = left.translate_with_warnings(schema, options, emit)?;
+            return regex_glob::regex_match(left, subject, pattern, matching, schema, options);
         }
         // Array containment (@> / <@). When both operands resolve to arrays
         // under the JSON representation, rewrite over json_each. For jsonb

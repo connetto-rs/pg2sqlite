@@ -3,9 +3,7 @@
 
 use std::borrow::Cow;
 
-use pg2sqlite::prelude::{
-    CaseFoldFunctions, JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions, RegexFunctions,
-};
+use pg2sqlite::prelude::{CaseFoldFunctions, JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::{
     errors::DeploymentError,
     structs::{Deployment, SessionSetting},
@@ -66,15 +64,7 @@ pub fn case_fold_functions() -> CaseFoldFunctions {
     CaseFoldFunctions::new("pg_lower", "pg_upper")
 }
 
-/// The regular expression function the playground's replica registers.
-pub fn regex_functions() -> RegexFunctions {
-    RegexFunctions::new("pg_regex_match")
-}
-
 /// `options` naming every function the playground's replica registers.
 pub fn with_replica_functions(options: Pg2SqliteOptions) -> Pg2SqliteOptions {
-    options
-        .with_jsonb_functions(jsonb_functions())
-        .with_case_fold_functions(case_fold_functions())
-        .with_regex_functions(regex_functions())
+    options.with_jsonb_functions(jsonb_functions()).with_case_fold_functions(case_fold_functions())
 }

@@ -98,15 +98,13 @@ fn jsonpath_exists_operator_is_refused() {
 
 /// The unwrap re-dispatches through the normal operator translation, so a
 /// wrapped operator keeps its specific handling: `^` becomes pow and `~`
-/// keeps the POSIX regex refusal.
+/// becomes GLOB.
 #[test]
 fn operator_syntax_redispatches_through_operator_rules() {
     let sql = tr("SELECT 2 OPERATOR(pg_catalog.^) 3");
     assert_eq!(sql, "SELECT pow(2, 3)", "wrapped ^ must become pow: {sql}");
 
-    let err = tr_err("SELECT 'a' OPERATOR(pg_catalog.~) 'b'");
-    let msg = err.to_string();
-    assert!(msg.contains("POSIX regex"), "wrapped ~ keeps the regex refusal: {msg}");
+    assert_eq!(tr("SELECT 'a' OPERATOR(pg_catalog.~) 'b'"), "SELECT 'a' GLOB '*b*'");
 }
 
 // ============================================================

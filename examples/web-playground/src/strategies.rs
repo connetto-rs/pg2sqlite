@@ -490,18 +490,14 @@ SELECT id FROM users WHERE lower(name) = 'zoë';
         group: Group::Functions,
         glyph: Glyph::Asterisk,
         title: "Regular expressions",
-        reason: "SQLite has no regular expressions of its own, so `~` with a constant pattern calls a function the replica registers, which matches as PostgreSQL does.",
+        reason: "SQLite has no regular expressions of its own, so `~` with a constant pattern becomes `GLOB` conditions that match the same texts.",
         difference: Some(
-            "A pattern outside the subset the function compiles, or one that is no constant, is refused.",
+            "A pattern `GLOB` cannot answer, such as a group repeated without a bound, or one that is no constant, is refused.",
         ),
-        registration: Some(
-            "let regex = RegexFunctions::new(\"pg_regex_match\");
-regex.register(&mut connection)?;
-let options = Pg2SqliteOptions::default().with_regex_functions(regex);",
-        ),
+        registration: None,
         sql: "CREATE TABLE users (
     id INTEGER PRIMARY KEY,
-    email TEXT NOT NULL CHECK (email ~ '^[^@]+@[^@]+$')
+    handle TEXT NOT NULL CHECK (handle ~ '^[a-z][a-z0-9_]{0,62}$')
 );
 ",
         preset: Preset::Default,

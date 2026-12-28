@@ -52,6 +52,7 @@ pub mod postgis;
 pub(crate) mod query;
 pub(crate) mod reentry;
 mod referential_action;
+mod regex_glob;
 pub(crate) mod replica_filled;
 mod returned_fills;
 pub mod rls;

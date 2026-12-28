@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 
 use diesel::{prelude::*, sqlite::SqliteConnection};
-use pg2sqlite::prelude::{Pg2SqliteOptions, RegexFunctions, SessionVariableMapping};
+use pg2sqlite::prelude::{Pg2SqliteOptions, SessionVariableMapping};
 use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, SettingValue};
 use sqlparser::ast::DataType;
 
@@ -379,7 +379,6 @@ fn postgres(predicate: &str, acting: &str) -> postgres_harness::ServerDatabase {
 
 fn options(acting: &str) -> Pg2SqliteOptions {
     jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_regex_functions(RegexFunctions::new("pg_regex_match"))
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment())
         .acting_as(acting)
@@ -408,9 +407,6 @@ fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
         .expect("register app_team_ids");
     jwt_claims_utils::register_impl(&mut connection, current_value).expect("register jwt_claims");
     jsonb_functions::register(&mut connection);
-    RegexFunctions::new("pg_regex_match")
-        .register(&mut connection)
-        .expect("register the regex functions");
     apply_with_seed(&mut connection, &translated.into_vec(), |connection| {
         seed!(connection, docs_rls);
     });
@@ -540,9 +536,7 @@ fn a_delimited_set_read_as_its_joined_text_shows_the_same_rows() {
     let setting = "current_setting('app.owners', true)";
     assert_setting_parity(
         "alice",
-        &format!(
-            "{setting} ~ '^[a-z]+(~~[a-z]+)*$' AND owner = ANY (string_to_array({setting}, '~~'))"
-        ),
+        &format!("{setting} ~ '^[a-z~]*[a-z]$' AND owner = ANY (string_to_array({setting}, '~~'))"),
         "app.owners",
         &[None, Some("alice"), Some("alice~~bob"), Some("alice~~"), Some("")],
         &[&[], &["d1"], &["d1", "d2"], &[], &[]],
