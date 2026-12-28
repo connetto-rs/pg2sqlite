@@ -378,7 +378,12 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     // A search reads the index past the refusal of it, so it names every
     // searched column for the role to be held to them.
     let tested = if matches!(refused, RefusedToSearch::Nothing) {
-        nullable_columns(&columns, table, schema)?
+        let mut nullable = nullable_columns(&columns, table, schema)?;
+        // Every column of a padded row is NULL, so one of them tells it.
+        if nullable.is_empty() && options.reads_padded_row(&references[0]) {
+            nullable.extend(columns.into_iter().next());
+        }
+        nullable
     } else {
         columns
     };

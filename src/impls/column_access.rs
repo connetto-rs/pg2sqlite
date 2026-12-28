@@ -1073,7 +1073,7 @@ impl Visitor for Relations {
 }
 
 /// The name `factor` exposes, its alias or its own name.
-fn exposed_name(factor: &TableFactor) -> Option<&Ident> {
+pub(crate) fn exposed_name(factor: &TableFactor) -> Option<&Ident> {
     let alias = match factor {
         TableFactor::Table { alias, .. }
         | TableFactor::Derived { alias, .. }
