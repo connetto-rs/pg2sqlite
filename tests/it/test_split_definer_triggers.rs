@@ -586,14 +586,15 @@ fn stale_readers(batch: &BothCatalogs) -> Vec<String> {
         .into_iter()
         .filter_map(|warning| {
             match warning {
-                TranslationWarning::ReadsLeftToServer { name, writer_name, .. }
+                TranslationWarning::ReadsLeftToServer { constructs, writer_name, .. }
                     if writer_name == "seats_guard" =>
                 {
-                    Some(name)
+                    Some(constructs.into_iter().map(|reader| reader.name))
                 }
                 _ => None,
             }
         })
+        .flatten()
         .collect()
 }
 
