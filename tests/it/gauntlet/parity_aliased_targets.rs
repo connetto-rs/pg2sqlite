@@ -1,7 +1,8 @@
 //! Parity for an `UPDATE` or `DELETE` that aliases its target, which SQLite
 //! resolves on a table and not on the view standing for one.
 
-use pg2sqlite::prelude::Pg2SqliteOptions;
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use sqlparser::ast::{FromTable, Statement, TableFactor};
 
 use super::{parity_assigned_keys::batch, parity_filled_policies::Engines};
 
@@ -135,6 +136,27 @@ fn audited() -> Pg2SqliteOptions {
     Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit")
 }
 
+/// `items` under `policies` with an `AFTER INSERT` trigger on `calls` running
+/// `body` from a function holding `attributes`, followed by `rest`.
+fn calling(policies: &str, attributes: &str, rest: &str, body: &str) -> String {
+    batch(
+        "INT",
+        "tag TEXT, note TEXT",
+        "",
+        &[],
+        &format!(
+            "{policies}{BESIDE}
+                 CREATE TABLE calls (id INT, tag TEXT);
+                 CREATE FUNCTION called() RETURNS trigger LANGUAGE plpgsql {attributes} AS $$
+                 BEGIN {body} RETURN NEW; END $$;
+                 CREATE TRIGGER called AFTER INSERT ON calls
+                     FOR EACH ROW EXECUTE FUNCTION called();
+                 GRANT ALL ON calls TO app;
+                 {rest}"
+        ),
+    )
+}
+
 /// Runs `body` on both engines from an `AFTER INSERT` trigger on `calls`
 /// whose function holds `attributes`, for each of a few rows.
 fn agree_in_trigger(attributes: &str, rest: &str, body: &str) {
@@ -144,22 +166,7 @@ fn agree_in_trigger(attributes: &str, rest: &str, body: &str) {
 /// [`agree_in_trigger`] translating with `options`.
 fn agree_in_trigger_with(options: &Pg2SqliteOptions, attributes: &str, rest: &str, body: &str) {
     for policies in ["", SECURED] {
-        let schema = batch(
-            "INT",
-            "tag TEXT, note TEXT",
-            "",
-            &[],
-            &format!(
-                "{policies}{BESIDE}
-                 CREATE TABLE calls (id INT, tag TEXT);
-                 CREATE FUNCTION called() RETURNS trigger LANGUAGE plpgsql {attributes} AS $$
-                 BEGIN {body} RETURN NEW; END $$;
-                 CREATE TRIGGER called AFTER INSERT ON calls
-                     FOR EACH ROW EXECUTE FUNCTION called();
-                 GRANT ALL ON calls TO app;
-                 {rest}"
-            ),
-        );
+        let schema = calling(policies, attributes, rest, body);
         let mut engines = Engines::new(&schema, options.clone());
         engines.agree(ROWS, None);
         for call in ["(1, '!')", "(3, '-')", "(4, '?')"] {
@@ -238,5 +245,47 @@ fn an_exempted_body_writes_a_target_by_its_name_or_alias() {
     for body in [BODY, by_name] {
         let options = audited().with_rls_exemption_function("sqlite_version");
         agree_in_trigger_with(&options, "", "", body);
+    }
+}
+
+/// SQLite takes the alias from 3.53 on, past the oldest version the
+/// translation supports.
+#[test]
+fn a_trigger_body_gives_no_target_an_alias() {
+    let by_name = "UPDATE items SET note = items.tag WHERE items.id = NEW.id;
+        DELETE FROM items WHERE items.id = NEW.id + 1;";
+    for policies in ["", SECURED] {
+        for (attributes, rest) in [("", ""), ("SECURITY DEFINER", KEPT)] {
+            for body in [BODY, by_name] {
+                let schema = calling(policies, attributes, rest, body);
+                let translated = Pg2Sqlite::default()
+                    .sql(&format!("CREATE ROLE app;{schema}"))
+                    .expect("parse")
+                    .translate(&audited())
+                    .expect("translate")
+                    .into_vec();
+                let mut written = 0;
+                for statement in &translated {
+                    let Statement::CreateTrigger(trigger) = statement else { continue };
+                    for inner in trigger.statements.iter().flat_map(|body| body.statements()) {
+                        let target = match inner {
+                            Statement::Update(update) => &update.table.relation,
+                            Statement::Delete(delete) => {
+                                let (FromTable::WithFromKeyword(targets)
+                                | FromTable::WithoutKeyword(targets)) = &delete.from;
+                                &targets[0].relation
+                            }
+                            _ => continue,
+                        };
+                        written += 1;
+                        assert!(
+                            matches!(target, TableFactor::Table { alias: None, .. }),
+                            "{inner} in {statement}"
+                        );
+                    }
+                }
+                assert!(written > 0, "no trigger writes a row");
+            }
+        }
     }
 }
