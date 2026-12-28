@@ -66,7 +66,9 @@ use crate::{
         replay::{is_replayable, reject_duplicated_operand},
         role_arms::{self, Arm, Arms, raising_denials},
         role_merge::merged,
-        role_set::{RoleSet, by_roles, for_known_role, for_roles, role_test, unless_roles},
+        role_set::{
+            RoleSet, by_roles, for_known_role, for_roles, joined_in_order, role_test, unless_roles,
+        },
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
         session_variable::SessionRead,
@@ -719,7 +721,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
             if bound.is_every() {
                 return terms;
             }
-            joined(terms, &BinaryOperator::And)
+            joined_in_order(terms, &BinaryOperator::And, options)
                 .map(|held| unless_roles(&bound, held, options))
                 .into_iter()
                 .collect()
@@ -734,7 +736,9 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
             if bound.is_every() {
                 return terms;
             }
-            for_roles(&bound, joined(terms, &BinaryOperator::Or), options).into_iter().collect()
+            for_roles(&bound, joined_in_order(terms, &BinaryOperator::Or, options), options)
+                .into_iter()
+                .collect()
         }))
         .collect();
 
@@ -746,7 +750,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
     // When a permissive condition is constantly true for every role, the OR of
     // all permissive conditions is true, so no permissive conjunct is needed.
     if !open.is_every()
-        && let Some(admits) = joined(permissive, &BinaryOperator::Or)
+        && let Some(admits) = joined_in_order(permissive, &BinaryOperator::Or, options)
     {
         conjuncts.push(if restrictive.is_empty() {
             admits
@@ -756,7 +760,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
     }
     conjuncts.extend(restrictive);
 
-    let predicate = joined(conjuncts, &BinaryOperator::And)
+    let predicate = joined_in_order(conjuncts, &BinaryOperator::And, options)
         .map_or(PolicyPredicate::AllowAll, |predicate| PolicyPredicate::Expr(Box::new(predicate)));
     Ok((predicate, (!denied.is_none()).then_some(denied)))
 }
@@ -886,7 +890,7 @@ fn translate_term<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// `conditions` joined by `op`, `None` where there is none.
-pub(crate) fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
+fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
     conditions.into_iter().reduce(|left, right| {
         Expr::BinaryOp { left: Box::new(left), op: op.clone(), right: Box::new(right) }
     })

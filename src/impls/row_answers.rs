@@ -302,15 +302,17 @@ struct MergedGate {
     restrictive: Vec<Binding>,
 }
 
-/// Binds the role at `role`, of `served`, to each of `terms` in `bindings`.
+/// Binds the role at `role`, of `served`, to each of `terms` in `bindings`,
+/// which keep the order of the table's policies.
 fn bind(bindings: &mut Vec<Binding>, terms: &[(usize, PolicyClause)], role: usize, served: usize) {
     for &(position, clause) in terms {
         let at = bindings
             .iter()
             .position(|(listed, read, _)| *listed == position && *read == clause)
             .unwrap_or_else(|| {
-                bindings.push((position, clause, RoleSet::empty(served)));
-                bindings.len() - 1
+                let at = bindings.partition_point(|(listed, ..)| *listed <= position);
+                bindings.insert(at, (position, clause, RoleSet::empty(served)));
+                at
             });
         bindings[at].2.insert(role);
     }
