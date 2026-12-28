@@ -65,7 +65,7 @@ use crate::{
         },
         replay::{is_replayable, reject_duplicated_operand},
         role_arms::{self, Arm, Arms, raising_denials},
-        role_merge::merged,
+        role_merge::gathered,
         role_set::{
             RoleSet, by_roles, for_known_role, for_roles, keep_operand_order, role_test,
             unless_roles,
@@ -716,7 +716,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
             *bound = bound.without(&closed);
         }
     }
-    let restrictive: Vec<Expr> = by_roles(merged(restrictive, options))
+    let restrictive: Vec<Expr> = gathered(restrictive, options)
         .into_iter()
         .flat_map(|(bound, terms)| {
             if bound.is_every() {
@@ -733,7 +733,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         .then(|| role_test(&open, options))
         .flatten()
         .into_iter()
-        .chain(by_roles(merged(permissive, options)).into_iter().flat_map(|(bound, terms)| {
+        .chain(gathered(permissive, options).into_iter().flat_map(|(bound, terms)| {
             if bound.is_every() {
                 return terms;
             }

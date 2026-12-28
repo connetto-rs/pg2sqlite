@@ -252,3 +252,6 @@ mod parity_role_conditions;
 
 #[path = "gauntlet/parity_policy_operand_order.rs"]
 mod parity_policy_operand_order;
+
+#[path = "gauntlet/parity_policy_order.rs"]
+mod parity_policy_order;
