@@ -300,3 +300,17 @@ fn a_role_bound_by_several_policies_passes_either() {
         each(&FIVE[..3], |_| format!("({GRANTED}) AND id < 9")),
     ));
 }
+
+/// A policy that may fail is evaluated after the one `bob` alone holds, as it
+/// is on a replica serving `bob` alone.
+#[test]
+fn a_shared_policy_that_may_fail_follows_the_one_a_role_holds_alone() {
+    const FAILING: &str = "label::json -> 'k' IS NOT NULL";
+    answer_as_alone(
+        &["bob"],
+        &format!(
+            "CREATE POLICY also ON items TO bob USING (id > 2) WITH CHECK (id > 2);
+             CREATE POLICY shared ON items USING ({FAILING}) WITH CHECK ({FAILING});"
+        ),
+    );
+}

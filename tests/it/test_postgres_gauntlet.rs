@@ -234,3 +234,6 @@ mod parity_runtime_refusals;
 
 #[path = "gauntlet/parity_nested_view_columns.rs"]
 mod parity_nested_view_columns;
+
+#[path = "gauntlet/parity_role_conditions.rs"]
+mod parity_role_conditions;

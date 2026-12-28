@@ -14,8 +14,8 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         role_arms::{self, Arm},
-        role_set::{RoleSet, for_roles, unless_roles},
-        translator_impls::{definer_helper::SharedSets, rls::joined},
+        role_set::{RoleSet, for_roles, joined_in_order, unless_roles},
+        translator_impls::definer_helper::SharedSets,
     },
     options::TranslationContext,
     script::HelperFunction,
@@ -401,6 +401,8 @@ impl Node {
                 }
             })
             .collect();
-        Expr::Nested(Box::new(joined(operands, &operator).expect("a list holds operands")))
+        Expr::Nested(Box::new(
+            joined_in_order(operands, &operator, sources.options).expect("a list holds operands"),
+        ))
     }
 }

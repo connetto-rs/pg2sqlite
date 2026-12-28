@@ -1,8 +1,12 @@
 //! Which of the roles one translation serves something holds for, and the
 //! condition telling them apart on a connection.
 
+use core::ops::ControlFlow;
+
+use sql_traits::utils::walk::walk;
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, Expr, LimitClause, Value, helpers::attached_token::AttachedToken,
+    BinaryOperator, CaseWhen, Expr, LimitClause, Query, Value, Visitor,
+    helpers::attached_token::AttachedToken,
 };
 use sqlstate::pg;
 
@@ -220,31 +224,32 @@ fn both(test: Expr, condition: Expr) -> Expr {
     }
 }
 
-/// `condition` on a connection acting as a role of `roles`, `otherwise` on
-/// any other, where evaluating `condition` may fail. SQLite evaluates the
-/// operands of `AND` and `OR` in the order it finds cheaper, and a `CASE`
-/// evaluates the arm it takes alone.
-fn evaluated_for(test: Expr, condition: Expr, otherwise: bool) -> Expr {
+/// `otherwise` where `spared` holds, and whether `condition` does elsewhere,
+/// where evaluating `condition` may fail. SQLite evaluates both operands of an
+/// `AND` or an `OR` answering a value, and only what it needs of one that is
+/// the condition of a `CASE`, whose conditions it meets in order.
+fn evaluated_unless(spared: Expr, condition: Expr, otherwise: bool) -> Expr {
+    let truth = |value: bool| Expr::Value(Value::Boolean(value).into());
     Expr::Nested(Box::new(Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
         operand: None,
-        conditions: vec![CaseWhen { condition: test, result: condition }],
-        else_result: Some(Box::new(Expr::Value(Value::Boolean(otherwise).into()))),
+        conditions: vec![
+            CaseWhen { condition: spared, result: truth(otherwise) },
+            CaseWhen { condition, result: truth(true) },
+        ],
+        else_result: Some(Box::new(truth(false))),
     }))
 }
 
 /// `condition` for the roles in `roles`, and true for every other one.
 /// `condition` alone without a runtime role function.
 pub(crate) fn unless_roles(roles: &RoleSet, condition: Expr, options: &Pg2SqliteOptions) -> Expr {
-    let raises = may_raise(&condition, options);
-    let test =
-        if raises { role_test(roles, options) } else { role_test(&roles.complement(), options) };
-    match test {
-        Some(test) if raises => evaluated_for(test, condition, true),
-        Some(test) => {
+    match role_test(&roles.complement(), options) {
+        Some(spared) if may_raise(&condition, options) => evaluated_unless(spared, condition, true),
+        Some(spared) => {
             Expr::Nested(Box::new(Expr::BinaryOp {
-                left: Box::new(test),
+                left: Box::new(spared),
                 op: BinaryOperator::Or,
                 right: Box::new(condition),
             }))
@@ -263,13 +268,63 @@ pub(crate) fn for_roles(
     if roles.is_every() {
         return condition;
     }
-    match (role_test(roles, options), condition) {
-        (Some(test), Some(condition)) if may_raise(&condition, options) => {
-            Some(evaluated_for(test, condition, false))
-        }
-        (Some(test), Some(condition)) => Some(both(test, condition)),
-        (test, condition) => test.or(condition),
+    let Some(condition) = condition else { return role_test(roles, options) };
+    if may_raise(&condition, options) {
+        return Some(match role_test(&roles.complement(), options) {
+            Some(spared) => evaluated_unless(spared, condition, false),
+            None => condition,
+        });
     }
+    Some(match role_test(roles, options) {
+        Some(test) => both(test, condition),
+        None => condition,
+    })
+}
+
+/// `conditions` joined by `operator`, an `AND` or an `OR`, `None` where there
+/// is none. With a runtime role function, one that may fail is evaluated only
+/// where the ones before it leave the answer open.
+///
+/// SQLite evaluates an operand holding a subquery, as a role test is, after
+/// one holding none, so such an operand is given one that changes no answer.
+pub(crate) fn joined_in_order(
+    conditions: Vec<Expr>,
+    operator: &BinaryOperator,
+    options: &Pg2SqliteOptions,
+) -> Option<Expr> {
+    let by_role = options.get_runtime_role_function().is_some();
+    let join = |left: Expr, right: Expr| {
+        Expr::BinaryOp { left: Box::new(left), op: operator.clone(), right: Box::new(right) }
+    };
+    let mut conditions = conditions.into_iter();
+    let first = conditions.next()?;
+    let mut queried = by_role && holds_query(&first);
+    Some(conditions.fold(first, |joined, condition| {
+        let holds = by_role && holds_query(&condition);
+        let overtakes = queried && !holds && may_raise(&condition, options);
+        queried |= holds;
+        if !overtakes {
+            return join(joined, condition);
+        }
+        let neutral = Expr::Value(Value::Boolean(*operator == BinaryOperator::And).into());
+        let neutral = Expr::Subquery(Box::new(single_expr_query(neutral, Vec::new(), None)));
+        join(joined, Expr::Nested(Box::new(join(condition, neutral))))
+    }))
+}
+
+/// Whether `expr` holds a query.
+fn holds_query(expr: &Expr) -> bool {
+    struct QuerySearch;
+
+    impl Visitor for QuerySearch {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+
+    walk(expr, &mut QuerySearch).is_break()
 }
 
 /// What a statement refuses roles for before it reads a row, the message each
