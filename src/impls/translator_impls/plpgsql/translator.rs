@@ -3667,20 +3667,46 @@ impl Visitor for VolatileCounter<'_> {
 /// and a table-valued function in a `FROM` clause. The one call that cannot
 /// is a generator given no input: `random()` and the UUID functions.
 pub(crate) fn may_raise<N: Walk>(node: &N, options: &crate::options::Pg2SqliteOptions) -> bool {
+    may_raise_beside(node, options, |_| false)
+}
+
+/// [`may_raise`] for what `node` holds beside the expressions `spares` picks.
+pub(crate) fn may_raise_beside<N: Walk>(
+    node: &N,
+    options: &crate::options::Pg2SqliteOptions,
+    spares: impl Fn(&Expr) -> bool,
+) -> bool {
     let generators =
         [Some("random"), options.get_uuid_function_name(), options.get_uuid_v7_function_name()];
-    walk(node, &mut RaisingSearch { generators }).is_break()
+    walk(node, &mut RaisingSearch { generators, spares, spared: None }).is_break()
 }
 
-struct RaisingSearch<'a> {
+struct RaisingSearch<'a, S> {
     /// The functions that answer a fresh value from no input.
     generators: [Option<&'a str>; 3],
+    spares: S,
+    /// The address of the spared expression being visited.
+    spared: Option<usize>,
 }
 
-impl Visitor for RaisingSearch<'_> {
+impl<S: Fn(&Expr) -> bool> Visitor for RaisingSearch<'_, S> {
     type Break = ();
 
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.spared == Some(core::ptr::from_ref(expr).addr()) {
+            self.spared = None;
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.spared.is_some() {
+            return ControlFlow::Continue(());
+        }
+        if (self.spares)(expr) {
+            self.spared = Some(core::ptr::from_ref(expr).addr());
+            return ControlFlow::Continue(());
+        }
         let quiet = match expr {
             Expr::Function(function) => {
                 let no_input =
