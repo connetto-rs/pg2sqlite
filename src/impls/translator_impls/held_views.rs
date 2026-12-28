@@ -15,6 +15,10 @@
 //! that names the table reads and writes it through a pass-through view, as
 //! PostgreSQL's table owner does before a policy binds it. The pass-through
 //! view holds the columns of the table as each column change leaves them.
+//!
+//! A change a rollback undoes while the view stays moves no view. The
+//! pass-through view stands in from that change to the rollback, which brings
+//! the view back.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +31,7 @@ use sqlparser::ast::{
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
+    history::transactions::{Checkpoints, Outline},
     impls::{
         ast_builder, object_name::last_ident_value_or_display, scoped_relations::relation_names,
     },
@@ -53,7 +58,7 @@ use crate::{
 ///
 /// Propagates a lookup failure and the failure of `pass_through`.
 pub(crate) fn hold_forward_views(
-    sources: &[Statement],
+    (sources, outline): (&[Statement], &Outline),
     translated: &mut [Vec<Statement>],
     backing_suffix: &str,
     mut pass_through: impl FnMut(usize, &CreateTable) -> Result<Vec<Statement>, Error>,
@@ -64,23 +69,31 @@ pub(crate) fn hold_forward_views(
     let declarations = declarations(sources);
     let own_lengths: Vec<usize> = translated.iter().map(Vec::len).collect();
     let mut live = Live::default();
+    let mut checkpoints = Checkpoints::new(outline);
     let mut naming = None;
     // Holding a view writes into later units, so each unit is reached by index.
     for index in 0..sources.len() {
+        if let Some(returned) = checkpoints.returned(index) {
+            live = returned;
+        }
         for statement in &translated[index] {
             live.follow(statement);
         }
+        checkpoints.keep(index, || live.clone());
+        let lasts = |unit: usize| outline.lasts(unit, index);
         let windows = generated_views(&translated[index][..own_lengths[index]], &live, &suffix);
         // Later windows first, so the positions of the earlier ones hold.
         for (view, start, end) in windows.into_iter().rev() {
             let view_key = key(&view);
             let backing_key = format!("{view_key}{suffix}");
-            let created_later = |names: &[String]| created_after(names, &live, &creations, index);
+            let created_later =
+                |names: &[String]| created_after(names, &live, &creations, index, lasts);
             let window = &translated[index][start..end];
             let relations: Vec<Vec<String>> = window.iter().map(relation_names).collect();
             let created = live.columns.get(&backing_key).cloned().unwrap_or_default();
-            let later =
-                |name: &str, now: &_| column_changes(translated, &altering, index, name, now);
+            let later = |name: &str, now: &_| {
+                column_changes(translated, &altering, index, name, now, lasts)
+            };
             let changes = later(&backing_key, &created);
             let foreign = foreign_changes(later, window, &relations, &live, &view_key, &suffix);
             let forward = relations.iter().filter_map(|names| created_later(names)).max();
@@ -97,7 +110,7 @@ pub(crate) fn hold_forward_views(
             let tail = emitted.split_off(end);
             let window = emitted.split_off(start);
             let stale = superseded_triggers(&window, &tail, |trigger| {
-                naming.names_trigger_between(trigger, index, ready)
+                naming.names_trigger_between(trigger, index, ready, lasts)
             });
             let (mut held, mut kept) = (Vec::new(), Vec::new());
             let mut view_position = None;
@@ -146,6 +159,84 @@ pub(crate) fn hold_forward_views(
             naming.join(ready, &held);
             translated[ready].extend(held);
         }
+    }
+    if outline.undone().next().is_some() {
+        stand_in_undone_changes(translated, outline, &suffix, |unit, view| {
+            declaration(&declarations, unit, view)
+                .map(|declared| pass_through(unit, declared))
+                .transpose()
+        })?;
+    }
+    Ok(())
+}
+
+/// A generated view the script holds.
+#[derive(Clone)]
+struct Standing {
+    name: ObjectName,
+    /// The unit creating it.
+    unit: usize,
+    /// Whether it stands in for the view a rollback brings back.
+    stand_in: bool,
+}
+
+/// Replaces each generated view, from a unit changing the columns of its
+/// backing table that a rollback undoes while the view stays, with the view
+/// `pass_through` builds from the columns the table then holds.
+///
+/// # Errors
+///
+/// Propagates the failure of `pass_through`.
+fn stand_in_undone_changes(
+    translated: &mut [Vec<Statement>],
+    outline: &Outline,
+    suffix: &str,
+    mut pass_through: impl FnMut(usize, &str) -> Result<Option<Vec<Statement>>, Error>,
+) -> Result<(), Error> {
+    let mut state = (Live::default(), BTreeMap::<String, Standing>::new());
+    let mut checkpoints = Checkpoints::new(outline);
+    for (unit, statements) in translated.iter_mut().enumerate() {
+        if let Some(returned) = checkpoints.returned(unit) {
+            state = returned;
+        }
+        let (live, standing) = &mut state;
+        let alters =
+            statements.iter().any(|statement| matches!(statement, Statement::AlterTable(_)));
+        let before = (alters && outline.undone_by(unit).is_some()).then(|| live.columns.clone());
+        for statement in &*statements {
+            live.follow(statement);
+            match statement {
+                Statement::CreateView(view) => {
+                    let name = key(&view.name);
+                    if live.relations.contains(&format!("{name}{suffix}")) {
+                        let created = Standing { name: view.name.clone(), unit, stand_in: false };
+                        standing.insert(name, created);
+                    }
+                }
+                Statement::Drop { object_type: ObjectType::View, names, .. } => {
+                    for name in names {
+                        standing.remove(&key(name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(before) = before {
+            for (view_key, view) in standing.iter_mut() {
+                let backing = format!("{view_key}{suffix}");
+                if view.unit == unit
+                    || (!view.stand_in && outline.lasts(unit, view.unit))
+                    || before.get(&backing) == live.columns.get(&backing)
+                {
+                    continue;
+                }
+                let Some(rebuilt) = pass_through(unit, view_key)? else { continue };
+                statements.insert(0, ast_builder::drop_view(view.name.clone(), false));
+                statements.extend(rebuilt);
+                (view.unit, view.stand_in) = (unit, true);
+            }
+        }
+        checkpoints.keep(unit, || state.clone());
     }
     Ok(())
 }
@@ -200,24 +291,23 @@ impl NamingUnits {
 
     /// Whether a unit after `after` and up to `through` names `relation`.
     fn names_between(&self, relation: &str, after: usize, through: usize) -> bool {
-        Self::between(&self.relations, relation, after, through)
+        self.relations
+            .get(relation)
+            .is_some_and(|units| units.range(after + 1..=through).next().is_some())
     }
 
-    /// Whether a unit after `after` and up to `through` creates or drops the
-    /// trigger SQLite files under `trigger`.
-    fn names_trigger_between(&self, trigger: &TriggerKey, after: usize, through: usize) -> bool {
-        Self::between(&self.triggers, trigger, after, through)
-    }
-
-    /// Whether `units` records a unit after `after` and up to `through` under
-    /// `name`.
-    fn between<Name: Ord + core::borrow::Borrow<Query>, Query: Ord + ?Sized>(
-        units: &BTreeMap<Name, BTreeSet<usize>>,
-        name: &Query,
+    /// Whether a unit after `after` and up to `through` that `lasts` creates
+    /// or drops the trigger SQLite files under `trigger`.
+    fn names_trigger_between(
+        &self,
+        trigger: &TriggerKey,
         after: usize,
         through: usize,
+        lasts: impl Fn(usize) -> bool,
     ) -> bool {
-        units.get(name).is_some_and(|units| units.range(after + 1..=through).next().is_some())
+        self.triggers
+            .get(trigger)
+            .is_some_and(|units| units.range(after + 1..=through).any(|unit| lasts(*unit)))
     }
 
     /// Records that `statements` join unit `unit`.
@@ -286,18 +376,21 @@ fn declaration<'a>(
 }
 
 /// The latest, over the `names` that `live` lacks, of the first unit after
-/// `index` creating each, as `creations` records the units creating each
-/// relation.
+/// `index` that `lasts` creating each, as `creations` records the units
+/// creating each relation.
 fn created_after(
     names: &[String],
     live: &Live,
     creations: &BTreeMap<String, Vec<usize>>,
     index: usize,
+    lasts: impl Fn(usize) -> bool,
 ) -> Option<usize> {
     names
         .iter()
         .filter(|name| !live.relations.contains(*name))
-        .filter_map(|name| creations.get(name)?.iter().copied().find(|unit| *unit > index))
+        .filter_map(|name| {
+            creations.get(name)?.iter().copied().find(|unit| *unit > index && lasts(*unit))
+        })
         .max()
 }
 
@@ -352,19 +445,21 @@ struct ColumnChanges {
 /// leaves it with the columns of the new table. A unit changing them leaves
 /// the backing table or finds it with columns other than those the view
 /// holds, so the view disagrees with it there. `altering` names the units
-/// that can change a table, as [`altering_units`] finds them.
+/// that can change a table, as [`altering_units`] finds them, of which those
+/// that `lasts` count.
 fn column_changes(
     translated: &[Vec<Statement>],
     altering: &BTreeMap<String, Vec<usize>>,
     index: usize,
     backing_key: &str,
     created: &BTreeSet<String>,
+    lasts: impl Fn(usize) -> bool,
 ) -> ColumnChanges {
     let mut columns = created.clone();
     let mut units = Vec::new();
     let candidates = altering.get(backing_key).map_or(&[][..], Vec::as_slice);
     let first = candidates.partition_point(|unit| *unit <= index);
-    for &unit in candidates[first..].iter().take_while(|unit| **unit < translated.len()) {
+    for &unit in candidates[first..].iter().filter(|unit| lasts(**unit)) {
         let mut table = Live {
             relations: BTreeSet::new(),
             columns: BTreeMap::from([(backing_key.to_owned(), columns.clone())]),
@@ -478,7 +573,7 @@ fn creations(translated: &[Vec<Statement>]) -> BTreeMap<String, Vec<usize>> {
 
 /// The relations the script holds at a point, with the columns of each
 /// table, keyed as SQLite folds names.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Live {
     relations: BTreeSet<String>,
     columns: BTreeMap<String, BTreeSet<String>>,
