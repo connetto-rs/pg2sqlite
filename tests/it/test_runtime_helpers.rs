@@ -319,7 +319,7 @@ fn an_untranslatable_branch_one_role_reaches_is_refused() {
         "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
          CREATE POLICY own ON tags USING (
-             CASE WHEN current_user = 'bob' THEN label ~ 'a' ELSE id = 1 END);
+             CASE WHEN current_user = 'bob' THEN label ~ '(ab)+' ELSE id = 1 END);
          GRANT SELECT ON tags TO alice, bob;",
     )
     .translate(&options())

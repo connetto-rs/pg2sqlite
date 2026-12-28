@@ -1,9 +1,9 @@
-//! A replica registers the case fold and regex functions its owner options
-//! name, so a schema reading `lower`, `upper` or `~` loads.
+//! A replica registers the case fold functions its owner options name, so a
+//! schema reading `lower` or `upper` loads.
 
 use pg2sqlite::{
     parity::{Probe, case_options},
-    prelude::{CaseFoldFunctions, Pg2SqliteOptions, RegexFunctions},
+    prelude::{CaseFoldFunctions, Pg2SqliteOptions},
 };
 use sql_traits::parity::{Answer, Case};
 
@@ -46,22 +46,9 @@ fn seeded_row_answer(case: &Case, owner: &Pg2SqliteOptions) -> Answer {
 
 #[test]
 fn parity_replay_installs_runtime_functions_for_schema_checks() {
-    for (check, configure) in [
-        (
-            "email = lower(email) AND upper(email) = 'A@B.C'",
-            (|options: Pg2SqliteOptions| {
-                options.with_case_fold_functions(CaseFoldFunctions::new("pg_lower", "pg_upper"))
-            }) as fn(Pg2SqliteOptions) -> Pg2SqliteOptions,
-        ),
-        (
-            "email ~ '^[a-z]+@'",
-            (|options: Pg2SqliteOptions| {
-                options.with_regex_functions(RegexFunctions::new("pg_regex_match"))
-            }) as fn(Pg2SqliteOptions) -> Pg2SqliteOptions,
-        ),
-    ] {
-        let case = checked_case(check);
-        let owner = configure(case_options(&case).expect("the case declares a caller"));
-        assert_eq!(seeded_row_answer(&case, &owner), Answer::Visible, "{check}");
-    }
+    let case = checked_case("email = lower(email) AND upper(email) = 'A@B.C'");
+    let owner = case_options(&case)
+        .expect("the case declares a caller")
+        .with_case_fold_functions(CaseFoldFunctions::new("pg_lower", "pg_upper"));
+    assert_eq!(seeded_row_answer(&case, &owner), Answer::Visible);
 }

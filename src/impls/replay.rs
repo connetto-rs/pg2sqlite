@@ -174,7 +174,7 @@ impl<DB: sql_traits::traits::DatabaseLike> ReplayCheck<'_, '_, DB> {
 }
 
 /// Whether `name` is a function the options name whose answer depends on its
-/// arguments alone, the case folds, the regex match and the `jsonb` readings.
+/// arguments alone, the case folds and the `jsonb` readings.
 fn is_configured_pure_function(name: &str, options: &Pg2SqliteOptions) -> bool {
     let folds = options
         .get_case_fold_functions()
@@ -182,12 +182,10 @@ fn is_configured_pure_function(name: &str, options: &Pg2SqliteOptions) -> bool {
     let documents = options
         .get_jsonb_functions()
         .map(|functions| [functions.canonical.as_str(), functions.text.as_str()]);
-    let matches = options.get_regex_functions().map(|functions| functions.matches.as_str());
     folds
         .into_iter()
         .chain(documents)
         .flatten()
-        .chain(matches)
         .any(|configured| configured.eq_ignore_ascii_case(name))
 }
 

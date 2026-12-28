@@ -29,8 +29,8 @@ use crate::{
         },
     },
     traits::{
-        ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, RegexFunctions,
-        SessionVariableMapping, UuidRepresentation,
+        ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, SessionVariableMapping,
+        UuidRepresentation,
     },
     warnings::DeclaredObject,
 };
@@ -108,9 +108,6 @@ pub struct Pg2SqliteOptions {
     /// does. `None` refuses a fold SQLite's own `lower` and `upper` cannot
     /// answer. Set via `with_case_fold_functions`.
     case_fold_functions: Option<CaseFoldFunctions>,
-    /// The SQLite function answering `~` and `!~` with a constant pattern.
-    /// `None` refuses both. Set via `with_regex_functions`.
-    regex_functions: Option<RegexFunctions>,
     /// Names of host-registered functions the destination SQLite provides,
     /// stored lower-cased because SQLite resolves function names without
     /// regard to case. A name here passes through instead of being refused as
@@ -190,7 +187,6 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             uuid_text_to_blob_function_name: Option::<String>::arbitrary(u)?,
             jsonb_functions: Option::<JsonbFunctions>::arbitrary(u)?,
             case_fold_functions: Option::<CaseFoldFunctions>::arbitrary(u)?,
-            regex_functions: Option::<RegexFunctions>::arbitrary(u)?,
             array_representation: Option::<ArrayRepresentation>::arbitrary(u)?,
             rls_table_suffix: String::arbitrary(u)?,
             readonly_deny_trigger_suffix: String::arbitrary(u)?,
@@ -228,7 +224,6 @@ impl Default for Pg2SqliteOptions {
             uuid_text_to_blob_function_name: None,
             jsonb_functions: None,
             case_fold_functions: None,
-            regex_functions: None,
             array_representation: None,
             rls_table_suffix: "_rls".to_string(),
             readonly_deny_trigger_suffix: "__readonly".to_string(),
@@ -2368,25 +2363,6 @@ impl Pg2SqliteOptions {
     /// Returns the configured case fold functions.
     pub fn get_case_fold_functions(&self) -> Option<&CaseFoldFunctions> {
         self.case_fold_functions.as_ref()
-    }
-
-    /// Names the SQLite function the replica registers to match a regular
-    /// expression as the server does.
-    ///
-    /// `text ~ '<pattern>'` and `text !~ '<pattern>'` with a constant pattern
-    /// call it, and are refused without it. A pattern outside the subset
-    /// [`RegexFunctions`] matches, and a pattern that is no constant, are
-    /// refused either way.
-    #[must_use]
-    pub fn with_regex_functions(mut self, functions: RegexFunctions) -> Self {
-        self.regex_functions = Some(functions);
-        self
-    }
-
-    /// Returns the configured regex function.
-    #[must_use]
-    pub fn get_regex_functions(&self) -> Option<&RegexFunctions> {
-        self.regex_functions.as_ref()
     }
 
     #[must_use]

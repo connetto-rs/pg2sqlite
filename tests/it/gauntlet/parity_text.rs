@@ -6,7 +6,7 @@
 
 use diesel::{pg::PgConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions, RegexFunctions};
+use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions};
 use postgres_harness::Outcome;
 
 use crate::{
@@ -259,11 +259,9 @@ fn boolean_cast_to_text_translates_correctly() {
 /// same value each time, so a lowering may write them twice.
 #[test]
 fn a_repeated_operand_may_call_configured_functions_and_walk_arrays() {
-    let regex = RegexFunctions::new("pg_regex_match");
     let options = helpers::case_fold_functions::with_functions(
         helpers::jsonb_functions::with_functions(helpers::deployment::utc_request()),
     )
-    .with_regex_functions(regex.clone())
     .with_array_representation(ArrayRepresentation::Json);
     let translate = |expression: &str| {
         BothCatalogs::default()
@@ -277,7 +275,6 @@ fn a_repeated_operand_may_call_configured_functions_and_walk_arrays() {
     };
     let mut pg = pg_conn();
     let mut sqlite = sqlite_conn();
-    regex.register(&mut sqlite).expect("register the regex function");
 
     for expression in [
         "left(lower(s), 2)",
@@ -352,13 +349,10 @@ fn keyword_calls_cast_to_text_without_a_request_zone() {
 /// Every operator answering a boolean prints the words PostgreSQL prints.
 #[test]
 fn boolean_operators_cast_to_text_as_words() {
-    let regex = RegexFunctions::new("pg_regex_match");
     let options = helpers::jsonb_functions::with_functions(helpers::deployment::utc_request())
-        .with_regex_functions(regex.clone())
         .with_array_representation(ArrayRepresentation::Json);
     let mut pg = pg_conn();
     let mut sqlite = sqlite_conn();
-    regex.register(&mut sqlite).expect("register the regex function");
     let mismatches: Vec<String> = [
         "(s ~ 'l')::text",
         "(n !~ 'l')::text",

@@ -93,7 +93,7 @@ pub struct WebOptions {
     /// grants decide what it reads and writes. Empty translates without
     /// grants.
     pub role_function: String,
-    /// Whether the replica registers the `jsonb`, case folding and regex
+    /// Whether the replica registers the `jsonb` and case folding
     /// functions, which the translation then calls.
     pub replica_functions: bool,
 }

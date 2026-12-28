@@ -201,7 +201,7 @@ fn ArrayRepresentationSetting() -> Element {
     }
 }
 
-/// Whether the replica registers the `jsonb`, case folding and regex
+/// Whether the replica registers the `jsonb` and case folding
 /// functions the translation calls.
 #[component]
 fn ReplicaFunctionsSetting() -> Element {
@@ -227,7 +227,7 @@ fn ReplicaFunctionsSetting() -> Element {
                 }
             }
             p { class: "field-help",
-                "Registered names pg_jsonb, pg_lower, pg_upper and pg_regex_match, which the in-page database registers from pg2sqlite-runtime. None refuses jsonb, non-ASCII case folding and regular expressions."
+                "Registered names pg_jsonb, pg_lower and pg_upper, which the in-page database registers from pg2sqlite-runtime. None refuses jsonb and non-ASCII case folding."
             }
         }
     }
