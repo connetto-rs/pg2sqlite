@@ -2594,7 +2594,9 @@ impl Pg2SqliteOptions {
     }
 
     #[must_use]
-    /// Sets the table that records RLS validation results.
+    /// Names the table recording each written row its table's view hides, and
+    /// emits the monitor triggers filling it and a `_violations` view per
+    /// table with row-level security. Without a name none of them is emitted.
     pub fn with_rls_audit_table_name(mut self, name: impl Into<String>) -> Self {
         self.rls_audit_table_name = Some(name.into());
         self

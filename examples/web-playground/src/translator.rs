@@ -98,7 +98,6 @@ fn classify_error(err: PgError) -> TranslationError {
         | PgError::UnsupportedRlsExpressionVariant { .. }
         | PgError::UnsupportedSchemaQualification { .. } => ErrorCategory::Unsupported,
         PgError::SessionVariableMappingNotFound { .. }
-        | PgError::RlsAuditTableNameRequired
         | PgError::MissingPrimaryKeyInUpsert { .. } => ErrorCategory::ConfigRequired,
         _ => ErrorCategory::Other,
     };

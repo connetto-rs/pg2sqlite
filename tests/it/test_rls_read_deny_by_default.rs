@@ -152,3 +152,31 @@ fn deny_all_table_warns_once_at_translation_time() -> Result<(), Box<dyn std::er
 
     Ok(())
 }
+
+/// The deny-all configuration is reported without an audit table too.
+#[test]
+fn deny_all_table_warns_without_an_audit_table() {
+    let report = BothCatalogs::default()
+        .sql(
+            "
+        CREATE TABLE docs (id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL);
+        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    ",
+        )
+        .expect("the schema parses")
+        .translate_with_report(&Pg2SqliteOptions::default())
+        .expect("the schema translates without an audit table");
+
+    let denials = report
+        .warnings
+        .iter()
+        .filter(|warning| {
+            matches!(
+                warning,
+                TranslationWarning::RlsDeniesEveryRow { table } if table == "docs"
+            )
+        })
+        .count();
+
+    assert_eq!(denials, 1, "exactly one warning per table, got {:?}", report.warnings);
+}

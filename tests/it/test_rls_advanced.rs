@@ -320,35 +320,6 @@ fn audit_table_generated() {
 }
 
 #[test]
-fn missing_audit_table_name_error() {
-    let sql = r#"
-        CREATE ROLE authenticated;
-        CREATE TABLE no_audit (
-            id INT PRIMARY KEY,
-            owner_id INT NOT NULL
-        );
-        ALTER TABLE no_audit ENABLE ROW LEVEL SECURITY;
-        GRANT SELECT ON no_audit TO authenticated;
-        CREATE POLICY no_aud_select ON no_audit
-            FOR SELECT TO authenticated
-            USING (owner_id = CAST(current_setting('app.user_id') AS INT));
-    "#;
-    let options = Pg2SqliteOptions::default()
-        .with_deployment(deployment(["authenticated"], [caller("app.user_id", "integer")]))
-        .acting_as("authenticated")
-        .with_session_variable(SessionVariableMapping::new("app.user_id", "current_app_user"));
-    // No audit table name configured
-    let result = BothCatalogs::default()
-        .sql(sql)
-        .unwrap()
-        .translate(&options)
-        .map(pg2sqlite::script::Script::into_vec);
-    assert!(result.is_err(), "Expected error for missing audit table name");
-    let err = result.unwrap_err().to_string();
-    assert!(err.contains("audit table name"), "Expected audit table name error: {err}");
-}
-
-#[test]
 #[ignore = "the server catalog stores output aliases ParserDB lacks until sqlparser-expr-eval's EE-STOREDALIASES lands, which waits on apache/datafusion-sqlparser-rs#2854"]
 fn update_check_with_subquery() {
     let sql = r#"

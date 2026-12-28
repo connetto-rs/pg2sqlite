@@ -66,25 +66,21 @@ fn rls_options(audit: Option<&str>) -> Pg2SqliteOptions {
     options
 }
 
-/// Test 1: RLS requires audit table name to be configured.
-/// This test ensures that if RLS is present but no audit table name is set,
-/// the translation fails with a clear error.
+/// Without an audit table the script is the audited one less the audit table,
+/// the monitor triggers and the validation view.
 #[test]
-fn test_rls_requires_audit_table_name() {
-    // Note: NO .with_rls_audit_table_name() called
-    let options = rls_options(None);
+fn rls_without_an_audit_table_translates_with_no_monitor() {
+    let audited = helpers::translate_pg(RLS_SCHEMA, &rls_options(Some("rls_audit")))
+        .expect("the audited schema translates");
+    let bare = helpers::translate_pg(RLS_SCHEMA, &rls_options(None))
+        .expect("the schema translates without an audit table");
 
-    let result = helpers::translate_pg(RLS_SCHEMA, &options);
+    let (monitoring, rest): (Vec<_>, Vec<_>) = audited.into_iter().partition(|statement| {
+        statement.contains("rls_audit") || statement.contains("documents_rls_violations")
+    });
 
-    // Should fail with RlsAuditTableNameRequired error
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    let err_msg = err.to_string();
-    assert!(
-        err_msg.contains("audit table name") && err_msg.contains("must be configured"),
-        "Expected error about missing audit table name, got: {}",
-        err_msg
-    );
+    assert_eq!(monitoring.len(), 4, "table, two triggers and view, got {monitoring:#?}");
+    assert_eq!(bare, rest);
 }
 
 /// The audit table lands as a STRICT table, so a log row cannot be stored as

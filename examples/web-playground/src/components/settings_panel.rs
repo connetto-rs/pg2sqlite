@@ -83,7 +83,7 @@ pub fn SettingsPanel(open: Signal<bool>) -> Element {
                 title: "RLS audit table",
                 icon: SettingIcon::Shield,
                 placeholder: "rls_violations",
-                help: "The table a row-level security refusal is recorded in.",
+                help: "The table recording written rows that row-level security hides from their writer. Empty emits no monitors.",
                 value: options.read().rls_audit_table_name.clone(),
                 on_input: move |value| options.write().rls_audit_table_name = value,
             }

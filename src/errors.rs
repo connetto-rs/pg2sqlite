@@ -420,13 +420,6 @@ pub enum Error {
         /// The columns that were provided in the INSERT statement.
         insert_columns: Vec<String>,
     },
-    /// Error when RLS tables are present but no audit table name is configured.
-    #[error(
-        "RLS audit table name must be configured via `with_rls_audit_table_name()` \
-         when translating schemas with RLS policies. \
-         Example: .with_rls_audit_table_name(\"rls_violations\")"
-    )]
-    RlsAuditTableNameRequired,
     /// Error when a migration file is not found among discovered migrations.
     #[error("stop_at path '{path}' was not found among discovered up.sql migrations")]
     MigrationNotFound {
