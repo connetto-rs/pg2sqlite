@@ -3,11 +3,15 @@
 
 use core::mem;
 
-use super::text_search::Configuration;
+use super::text_search::{COLUMN_END, Configuration};
+use crate::impls::object_name::quoted_ident;
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 
 const MAX_PHRASES: usize = 256;
+
+/// The ways one search may split its phrases between columns.
+const MAX_CROSSINGS: usize = 256;
 
 /// The function reading the text of a search.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,13 +61,108 @@ pub(super) struct Search {
     pub(super) split_word: Option<String>,
     /// A prefix some stop word starts with, as `th:*`.
     pub(super) stop_prefix: Option<String>,
-    /// Whether the search looks for words in a row.
-    pub(super) has_phrase: bool,
+    /// Whether `query` misses a phrase running from one column into the next.
+    pub(super) misses_crossings: bool,
+}
+
+/// The columns of a searched document, in the order it joins them.
+#[derive(Clone, Copy)]
+pub(super) struct Document<'t> {
+    pub(super) columns: &'t [String],
+    /// Whether blanks alone join the columns and [`COLUMN_END`] follows each
+    /// in the FTS5 table.
+    pub(super) ends_marked: bool,
+}
+
+/// The phrases of a search running from one column into the next.
+struct Crossings<'t> {
+    document: Document<'t>,
+    /// How many more the search may hold.
+    left: usize,
+    missed: bool,
+}
+
+impl Crossings<'_> {
+    /// Every way `phrase` runs over two or more columns, ending one and
+    /// starting the next.
+    fn of(&mut self, phrase: &Phrase) -> Vec<Query> {
+        let mut columns = self.document.columns;
+        if columns.len() < 2 || phrase.words.len() < 2 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        while self.document.ends_marked
+            && let Some((start, next)) = columns.split_first()
+        {
+            for split in 1..phrase.words.len() {
+                let ending = ending(&phrase.words[..split]);
+                let text = format!("{} : {ending}", quoted_ident(start));
+                self.go_on(phrase, split, next, &text, &mut found);
+            }
+            columns = next;
+        }
+        if found.is_empty() || found.len() > self.left {
+            self.missed = true;
+            return Vec::new();
+        }
+        self.left -= found.len();
+        found
+    }
+
+    /// Adds to `found` the ways the words of `phrase` from `split` on go on
+    /// from the start of the first of `columns`, behind `text`. Stops once
+    /// there are too many.
+    fn go_on(
+        &self,
+        phrase: &Phrase,
+        split: usize,
+        columns: &[String],
+        text: &str,
+        found: &mut Vec<Query>,
+    ) {
+        let Some((name, columns)) = columns.split_first() else { return };
+        if found.len() > self.left {
+            return;
+        }
+        let name = quoted_ident(name);
+        let rest = phrase_text(&phrase.words[split..].join(" "), phrase.prefix);
+        found.push(Query { text: format!("{text} {name} : ^ {rest}"), shape: Shape::Phrases });
+        for next in split..phrase.words.len() {
+            let whole = ending(&phrase.words[split..next]);
+            let text = format!("{text} {name} : ^ {whole}");
+            self.go_on(phrase, next, columns, &text, found);
+        }
+    }
+}
+
+/// The phrase of `words` at the end of a column.
+fn ending(words: &[String]) -> String {
+    let mut text = String::from("\"");
+    for word in words {
+        text.push_str(word);
+        text.push(' ');
+    }
+    text.push(COLUMN_END);
+    text.push('"');
+    text
+}
+
+/// `words` as an FTS5 phrase, the last a prefix or not.
+fn phrase_text(words: &str, prefix: bool) -> String {
+    let bare = words.chars().all(|character| character.is_ascii_alphanumeric())
+        && !matches!(words, "AND" | "OR" | "NOT" | "NEAR");
+    let mut text = if bare { words.to_owned() } else { format!("\"{words}\"") };
+    if prefix {
+        text.push('*');
+    }
+    text
 }
 
 /// Words FTS5 finds in a row.
 #[derive(Clone)]
 struct Phrase {
+    /// The words PostgreSQL reads, one FTS5 splits written as its parts with
+    /// blanks between them.
     words: Vec<String>,
     /// Whether the last word is a prefix.
     prefix: bool,
@@ -74,14 +173,9 @@ struct Phrase {
 }
 
 impl Phrase {
+    /// The phrase inside one column.
     fn query(&self) -> Query {
-        let words = self.words.join(" ");
-        let bare = words.chars().all(|character| character.is_ascii_alphanumeric())
-            && !matches!(words.as_str(), "AND" | "OR" | "NOT" | "NEAR");
-        let mut text = if bare { words } else { format!("\"{words}\"") };
-        if self.prefix {
-            text.push('*');
-        }
+        let text = phrase_text(&self.words.join(" "), self.prefix);
         Query { text, shape: Shape::Phrases }
     }
 }
@@ -136,9 +230,11 @@ struct Rows {
 }
 
 impl Rows {
-    fn of(phrases: &[Phrase]) -> Self {
-        let query =
-            phrases.iter().map(Phrase::query).reduce(|left, right| left.join(Shape::Or, right));
+    fn of(phrases: &[Phrase], crossings: &mut Crossings<'_>) -> Self {
+        let query = phrases
+            .iter()
+            .flat_map(|phrase| core::iter::once(phrase.query()).chain(crossings.of(phrase)))
+            .reduce(|left, right| left.join(Shape::Or, right));
         Self { query, negated: false }
     }
 
@@ -192,35 +288,40 @@ enum Operand {
 
 impl Operand {
     /// `None` for a text holding no word to search.
-    fn rows(self) -> Option<Rows> {
+    fn rows(self, crossings: &mut Crossings<'_>) -> Option<Rows> {
         match self {
             Self::Empty | Self::Stop(_) => None,
-            Self::Phrases(phrases) => Some(Rows::of(&phrases)),
+            Self::Phrases(phrases) => Some(Rows::of(&phrases, crossings)),
             Self::Rows(rows) => Some(rows),
         }
     }
 
-    fn not(self) -> Self {
-        self.rows().map_or(Self::Empty, |rows| Self::Rows(rows.not()))
+    fn not(self, crossings: &mut Crossings<'_>) -> Self {
+        self.rows(crossings).map_or(Self::Empty, |rows| Self::Rows(rows.not()))
     }
 
-    fn and(self, other: Self) -> Self {
-        self.combine(other, Rows::and)
+    fn and(self, other: Self, crossings: &mut Crossings<'_>) -> Self {
+        self.combine(other, crossings, Rows::and)
     }
 
-    fn or(self, other: Self) -> Self {
+    fn or(self, other: Self, crossings: &mut Crossings<'_>) -> Self {
         match (self, other) {
             (Self::Phrases(mut left), Self::Phrases(right)) => {
                 left.extend(right);
                 Self::Phrases(left)
             }
             (Self::Stop(_), other) | (other, Self::Stop(_)) => other,
-            (left, right) => left.combine(right, Rows::or),
+            (left, right) => left.combine(right, crossings, Rows::or),
         }
     }
 
-    fn combine(self, other: Self, join: impl FnOnce(Rows, Rows) -> Rows) -> Self {
-        match (self.rows(), other.rows()) {
+    fn combine(
+        self,
+        other: Self,
+        crossings: &mut Crossings<'_>,
+        join: impl FnOnce(Rows, Rows) -> Rows,
+    ) -> Self {
+        match (self.rows(crossings), other.rows(crossings)) {
             (Some(left), Some(right)) => Self::Rows(join(left, right)),
             (left, right) => left.or(right).map_or(Self::Empty, Self::Rows),
         }
@@ -289,7 +390,7 @@ impl Operator {
     }
 }
 
-/// Reads `text` as `reader` does in `configuration`.
+/// Reads `text` as `reader` does in `configuration`, to search `document`.
 ///
 /// # Errors
 ///
@@ -299,6 +400,7 @@ pub(super) fn read(
     reader: Reader,
     configuration: Configuration,
     text: &str,
+    document: Document<'_>,
 ) -> Result<Search, SearchError> {
     let mut parser = Parser {
         configuration,
@@ -308,24 +410,30 @@ pub(super) fn read(
         operators: Vec::new(),
         split_word: None,
         stop_prefix: None,
-        has_phrase: false,
+        crossings: Crossings { document, left: MAX_CROSSINGS, missed: false },
     };
     let found = match reader {
         Reader::Operators => parser.query()?,
-        Reader::Words => parser.words(text).into_iter().fold(Operand::Empty, Operand::and),
-        Reader::Phrase => {
-            let words = parser.words(text);
-            parser.in_a_row(words)?
+        Reader::Words => {
+            let words = parser.words(text).into_iter();
+            words.fold(Operand::Empty, |found, word| found.and(word, &mut parser.crossings))
         }
+        Reader::Phrase => in_a_row(parser.words(text))?,
     };
-    let rows = found.rows().unwrap_or(Rows { query: None, negated: false });
+    let rows = found.rows(&mut parser.crossings).unwrap_or(Rows { query: None, negated: false });
     Ok(Search {
         query: rows.query.map(|query| query.text),
         negated: rows.negated,
         split_word: parser.split_word,
         stop_prefix: parser.stop_prefix,
-        has_phrase: parser.has_phrase,
+        misses_crossings: parser.crossings.missed,
     })
+}
+
+fn in_a_row(words: Vec<Operand>) -> Result<Operand, SearchError> {
+    let mut words = words.into_iter();
+    let first = words.next().unwrap_or(Operand::Empty);
+    words.try_fold(first, Operand::followed_by)
 }
 
 struct Parser<'t> {
@@ -336,7 +444,7 @@ struct Parser<'t> {
     operators: Vec<Operator>,
     split_word: Option<String>,
     stop_prefix: Option<String>,
-    has_phrase: bool,
+    crossings: Crossings<'t>,
 }
 
 impl Parser<'_> {
@@ -397,16 +505,16 @@ impl Parser<'_> {
             if let Operand::Phrases(phrases) = lexeme {
                 for phrase in phrases {
                     phrase.prefix = prefix;
-                    if let Some(word) = phrase.words.last()
+                    if let Some(word) = phrase.words.last().and_then(|word| word.rsplit(' ').next())
                         && prefix
                         && self.configuration.leaves_out_a_word_from(word)
                     {
-                        self.stop_prefix.get_or_insert_with(|| word.clone());
+                        self.stop_prefix.get_or_insert_with(|| word.to_owned());
                     }
                 }
             }
         }
-        let found = match self.in_a_row(lexemes)? {
+        let found = match in_a_row(lexemes)? {
             Operand::Phrases(_) if !weighed => Operand::Phrases(Vec::new()),
             found => found,
         };
@@ -537,31 +645,17 @@ impl Parser<'_> {
         let right = self.pop();
         let applied = match operator {
             Operator::Open => right,
-            Operator::Not => right.not(),
-            Operator::And => self.pop().and(right),
-            Operator::Or => self.pop().or(right),
-            Operator::Phrase(1) => {
-                let left = self.pop();
-                self.has_phrase |=
-                    ![&left, &right].iter().any(|side| matches!(side, Operand::Stop(_)));
-                left.followed_by(right)?
-            }
+            Operator::Not => right.not(&mut self.crossings),
+            Operator::And => self.pop().and(right, &mut self.crossings),
+            Operator::Or => self.pop().or(right, &mut self.crossings),
+            Operator::Phrase(1) => self.pop().followed_by(right)?,
             Operator::Phrase(distance) => return Err(SearchError::Gap(distance.into())),
         };
         self.operands.push(applied);
         Ok(())
     }
 
-    fn in_a_row(&mut self, words: Vec<Operand>) -> Result<Operand, SearchError> {
-        self.has_phrase |=
-            words.iter().filter(|word| !matches!(word, Operand::Stop(_))).count() > 1;
-        let mut words = words.into_iter();
-        let first = words.next().unwrap_or(Operand::Empty);
-        words.try_fold(first, Operand::followed_by)
-    }
-
-    /// The words of `text`, one PostgreSQL keeps whole standing as the phrase
-    /// of the words FTS5 splits it into.
+    /// The words of `text`.
     fn words(&mut self, text: &str) -> Vec<Operand> {
         let mut found = Vec::new();
         let mut words: Vec<String> = Vec::new();
@@ -602,8 +696,8 @@ impl Parser<'_> {
                 found.push(Operand::Stop(1));
             }
             _ => {
-                let words = mem::take(words);
-                let phrase = Phrase { words, prefix: false, before: 0, after: 0 };
+                let word = mem::take(words).join(" ");
+                let phrase = Phrase { words: vec![word], prefix: false, before: 0, after: 0 };
                 found.push(Operand::Phrases(vec![phrase]));
             }
         }
