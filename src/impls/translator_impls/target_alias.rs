@@ -11,7 +11,8 @@ use core::ops::ControlFlow;
 use sql_traits::utils::walk::{Walk, WalkMut, walk, walk_mut};
 use sqlparser::ast::{
     Delete, Expr, FromTable, Ident, ObjectName, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, TableAlias, TableFactor, Update, Visitor, VisitorMut,
+    SelectItemQualifiedWildcardKind, Statement, TableAlias, TableFactor, Update, Visitor,
+    VisitorMut,
 };
 
 #[cfg(not(feature = "std"))]
@@ -41,11 +42,7 @@ pub(super) fn settle_update<DB: sql_traits::traits::DatabaseLike>(
     if let Some(mut names) =
         settle(&written.table.relation, &mut update.table.relation, schema, options)?
     {
-        for assignment in &mut update.assignments {
-            names.trade(&mut assignment.value);
-        }
-        names.trade(&mut update.from);
-        names.trade(&mut update.selection);
+        names.trade_update(update);
     }
     Ok(())
 }
@@ -84,15 +81,41 @@ fn settle<DB: sql_traits::traits::DatabaseLike>(
     let TableFactor::Table { name: written, .. } = written else { return Ok(None) };
     let TableFactor::Table { name, alias: alias @ Some(_), .. } = target else { return Ok(None) };
     if is_view_on_replica(written, schema, options)? {
-        return Ok(alias
-            .take()
-            .zip(last_ident(name))
-            .map(|(alias, table)| TradedNames { alias: alias.name, table: table.clone() }));
+        return Ok(TradedNames::take(name, alias));
     }
     if let Some(alias) = alias {
         alias.explicit = true;
     }
     Ok(None)
+}
+
+/// Takes the alias off the target of every `UPDATE` and `DELETE` in
+/// `statements`, a finished trigger body, where SQLite before 3.53 accepts
+/// none.
+pub(super) fn unalias_targets(statements: &mut [Statement]) {
+    for statement in statements {
+        match statement {
+            Statement::Update(update) => {
+                if let TableFactor::Table { name, alias, .. } = &mut update.table.relation
+                    && let Some(mut names) = TradedNames::take(name, alias)
+                {
+                    names.trade_update(update);
+                }
+            }
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(targets) | FromTable::WithoutKeyword(targets)) =
+                    &mut delete.from;
+                for target in targets {
+                    if let TableFactor::Table { name, alias, .. } = &mut target.relation
+                        && let Some(mut names) = TradedNames::take(name, alias)
+                    {
+                        names.trade(&mut delete.selection);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Whether the replica holds the relation `name` reaches as a view.
@@ -113,6 +136,21 @@ struct TradedNames {
 }
 
 impl TradedNames {
+    /// Takes `alias` off the target `name`, `None` where it has none.
+    fn take(name: &ObjectName, alias: &mut Option<TableAlias>) -> Option<Self> {
+        let table = last_ident(name)?;
+        alias.take().map(|alias| Self { alias: alias.name, table: table.clone() })
+    }
+
+    /// Trades the names in what `update` reads.
+    fn trade_update(&mut self, update: &mut Update) {
+        for assignment in &mut update.assignments {
+            self.trade(&mut assignment.value);
+        }
+        self.trade(&mut update.from);
+        self.trade(&mut update.selection);
+    }
+
     fn trade(&mut self, part: &mut impl WalkMut) {
         let _: ControlFlow<()> = walk_mut(part, self);
     }

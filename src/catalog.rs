@@ -1,17 +1,19 @@
 //! The catalogs a batch translates over.
 
+use alloc::collections::BTreeMap;
+
 use sql_traits::{
     structs::{AccessResolution, ParseOptions, ParserDB, ParserDBIngestor},
     traits::DatabaseLike,
 };
 use sqlparser::{
-    ast::{Ident, ObjectName, ObjectNamePart, Statement},
+    ast::{Expr, Ident, ObjectName, ObjectNamePart, Set, Statement, Value},
     dialect::PostgreSqlDialect,
 };
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
-use crate::{errors::Error, pg2sqlite::SourceStatement};
+use crate::{errors::Error, history::undone::Step, pg2sqlite::SourceStatement};
 
 /// A catalog a batch translates over.
 pub trait Catalog: DatabaseLike + Clone + sealed::Sealed {}
@@ -77,6 +79,10 @@ pub(crate) trait Ingestion: Sized {
     /// The catalog this state reads as.
     fn snapshot(&mut self) -> Result<Self::Catalog, Error>;
 
+    /// The catalog this state reads as once `steps` run on it, the state
+    /// itself staying as it is.
+    fn replayed(&mut self, steps: &[Step<'_>]) -> Result<Self::Catalog, Error>;
+
     /// The catalog after rolling back a transaction left open, `None` when
     /// none is and the last snapshot still holds.
     fn finish(self) -> Result<Option<Self::Catalog>, Error>;
@@ -106,6 +112,34 @@ pub(crate) fn local_ingestor(
     Ok(options.ingestor(&PostgreSqlDialect {}, "translation_db".to_owned()))
 }
 
+/// The search path of `schema`, each schema with whether it is quoted.
+fn search_path(schema: &ParserDB) -> Vec<(String, bool)> {
+    schema.search_path().map(|(name, quoted)| (name.to_owned(), quoted)).collect()
+}
+
+/// `SET search_path` to `path`, each schema with whether it is quoted.
+fn set_search_path(path: &[(String, bool)]) -> Statement {
+    let mut values: Vec<Expr> = path
+        .iter()
+        .map(|(schema, quoted)| {
+            Expr::Identifier(if *quoted {
+                Ident::with_quote('"', schema)
+            } else {
+                Ident::new(schema)
+            })
+        })
+        .collect();
+    if values.is_empty() {
+        values.push(Expr::Value(Value::SingleQuotedString(String::new()).into()));
+    }
+    Statement::Set(Set::SingleAssignment {
+        scope: None,
+        hivevar: false,
+        variable: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("search_path"))]),
+        values,
+    })
+}
+
 impl Ingestion for ParserDBIngestor {
     type Catalog = ParserDB;
 
@@ -129,6 +163,34 @@ impl Ingestion for ParserDBIngestor {
 
     fn snapshot(&mut self) -> Result<ParserDB, Error> {
         Ok(ParserDBIngestor::snapshot(self))
+    }
+
+    fn replayed(&mut self, steps: &[Step<'_>]) -> Result<ParserDB, Error> {
+        let mut schema = ParserDBIngestor::snapshot(self);
+        let mut paths = BTreeMap::new();
+        for step in steps {
+            let statement = match step {
+                Step::Run(replayed) if Self::applies(replayed.statement()) => {
+                    replayed.statement().clone()
+                }
+                Step::Run(_) => continue,
+                Step::KeepPath(slot) => {
+                    paths.insert(*slot, search_path(&schema));
+                    continue;
+                }
+                Step::RestorePath(slot) => {
+                    match paths.get(slot) {
+                        Some(path) if *path != search_path(&schema) => set_search_path(path),
+                        _ => continue,
+                    }
+                }
+            };
+            // Applying takes the ingestor even when it refuses.
+            if let Ok(applied) = schema.clone().into_ingestor().apply_statement(statement) {
+                schema = ParserDBIngestor::snapshot(&applied);
+            }
+        }
+        Ok(schema)
     }
 
     fn finish(self) -> Result<Option<ParserDB>, Error> {

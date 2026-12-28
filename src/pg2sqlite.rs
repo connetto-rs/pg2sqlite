@@ -1,6 +1,11 @@
 //! Submodule defining the main translator struct.
 
-use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc, sync::Arc};
+use alloc::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 #[cfg(feature = "std")]
 use std::path::PathBuf;
 
@@ -27,6 +32,7 @@ use crate::{
     history::{
         self,
         transactions::{Checkpoints, Outline},
+        undone,
     },
     impls::{
         batch_cache::{KeyClasses, address},
@@ -131,12 +137,15 @@ fn register_spatial_index<DB: crate::catalog::Catalog>(
 }
 
 /// Registers the deferred checks of the foreign keys into rows the acting
-/// role may not read that each of `schemas` holds, so a commit drains them.
-fn register_deferred_key_checks<'s, DB: crate::catalog::Catalog>(
-    schemas: impl Iterator<Item = &'s DB>,
+/// role may not read that `starting`, the batch's schema and those of undone
+/// blocks hold, so a commit drains them.
+fn register_deferred_key_checks<DB: crate::catalog::Catalog>(
+    starting: Option<&DB>,
+    snapshots: &Snapshots<DB>,
     context: &mut TranslationContext<'_, DB>,
 ) -> Result<(), crate::errors::Error> {
-    for schema in schemas {
+    let undone = snapshots.undone.iter().map(|(_, schema)| &**schema);
+    for schema in starting.into_iter().chain([&*snapshots.schema]).chain(undone) {
         let mut checks = Vec::new();
         for table in schema.tables() {
             checks.extend(hidden_referenced_rows::deferred_checks(table, schema, context)?);
@@ -700,6 +709,11 @@ struct Snapshots<DB: crate::catalog::Catalog> {
     /// event, one shared snapshot for each run of snapshots binding equal
     /// keys.
     key_bindings: Vec<(Rc<DB>, Rc<DB>)>,
+    /// The schema of the statements each rollback undoes, where they need
+    /// what an undone statement declares.
+    undone: Vec<(usize, Rc<DB>)>,
+    /// The rollback undoing each statement one undoes.
+    undone_by: BTreeMap<usize, usize>,
 }
 
 /// The schema `input` finishes as, the one `snapshots` holds unless
@@ -754,7 +768,15 @@ impl<DB: crate::catalog::Catalog> Snapshots<DB> {
         index: usize,
         context: &'s TranslationContext<'c, DB>,
     ) -> Position<'s, 'c, DB> {
-        Position { index, schema: &self.schema, binding: self.written(index), context }
+        Position { index, schema: self.shape(index), binding: self.written(index), context }
+    }
+
+    /// The schema deciding the replica's shape while statement `index` runs.
+    fn shape(&self, index: usize) -> &DB {
+        self.undone_by
+            .get(&index)
+            .and_then(|rollback| snapshot_at(&self.undone, *rollback))
+            .unwrap_or(&self.schema)
     }
 
     /// Every schema the batch builds.
@@ -769,6 +791,7 @@ impl<DB: crate::catalog::Catalog> Snapshots<DB> {
             .chain(self.before_index_drops.iter().map(|(_, schema)| schema))
             .chain(self.declarations.iter().map(|(_, schema)| schema))
             .chain(self.events.iter().flat_map(|event| [&event.before, &event.after]))
+            .chain(self.undone.iter().map(|(_, schema)| schema))
     }
 
     /// The schema a column reference in statement `index` binds against.
@@ -1685,7 +1708,7 @@ impl Pg2Sqlite {
             statements.iter().any(|statement| matches!(statement, Statement::CreateTrigger(_)));
         let mut sources = Cow::Borrowed(statements.as_slice());
         let (input, mut snapshots) = Self::prepare_snapshots(
-            self.source_statements(),
+            &self.source_statements().collect::<Vec<_>>(),
             (&mut sources, &mut dispositions),
             follows_triggers,
             input,
@@ -1706,6 +1729,16 @@ impl Pg2Sqlite {
             key_classes,
             initial_schema: initial_namespace,
         })
+    }
+
+    /// Whether `statement` can change what a name written before it binds.
+    fn rebinds_names(statement: &Statement) -> bool {
+        Self::changes_columns(statement)
+            || Self::adds_foreign_key(statement)
+            || matches!(
+                statement,
+                Statement::Set(_) | Statement::Commit { .. } | Statement::Rollback { .. }
+            )
     }
 
     /// Whether the temporary table `statement` creates takes over the name of
@@ -1770,8 +1803,8 @@ impl Pg2Sqlite {
     /// `input` taken since it last changed, which every snapshot of the same
     /// state shares. A `CREATE TABLE IF NOT EXISTS` naming a table `input`
     /// already holds becomes a no-op in `dispositions`.
-    fn prepare_snapshots<'s, I: Ingestion>(
-        statements: impl Iterator<Item = SourceStatement<'s>>,
+    fn prepare_snapshots<I: Ingestion>(
+        statements: &[SourceStatement<'_>],
         (sources, dispositions): (&mut Cow<'_, [Statement]>, &mut [Disposition]),
         follows_triggers: bool,
         mut input: I,
@@ -1781,7 +1814,10 @@ impl Pg2Sqlite {
         let mut before_index_drops = Vec::new();
         let mut declarations = Vec::new();
         let mut events = Vec::new();
-        for (index, written) in statements.enumerate() {
+        let outline = Outline::new(sources, dispositions);
+        let declaring = undone::declaring_rollbacks(statements, &outline);
+        let mut undone = Vec::new();
+        for (index, written) in statements.iter().copied().enumerate() {
             let statement = written.statement();
             if let Statement::CreateTable(create_table) = statement
                 && create_table.if_not_exists
@@ -1803,12 +1839,7 @@ impl Pg2Sqlite {
                     &*shared_snapshot(&mut input, current)?,
                 )?;
             }
-            if Self::changes_columns(statement)
-                || Self::adds_foreign_key(statement)
-                || matches!(
-                    statement,
-                    Statement::Set(_) | Statement::Commit { .. } | Statement::Rollback { .. }
-                )
+            if Self::rebinds_names(statement)
                 || (matches!(statement, Statement::CreateTable(create) if create.temporary)
                     && Self::shadows_table(statement, &*shared_snapshot(&mut input, current)?)?)
             {
@@ -1821,7 +1852,11 @@ impl Pg2Sqlite {
             if matches!(statement, Statement::CreateTrigger(_)) {
                 declarations.push((index, shared_snapshot(&mut input, current)?));
             }
-            let event_before = if follows_triggers && TriggerFollower::is_event(statement) {
+            // A rollback restores the keys bodies bind.
+            let event_before = if follows_triggers
+                && (TriggerFollower::is_event(statement)
+                    || matches!(statement, Statement::Rollback { .. }))
+            {
                 Some(shared_snapshot(&mut input, current)?)
             } else {
                 None
@@ -1857,6 +1892,10 @@ impl Pg2Sqlite {
                 let after = shared_snapshot(&mut input, current)?;
                 events.push(EventSnapshots { index, before, after });
             }
+            for rollback in declaring.get(&index).into_iter().flatten() {
+                let steps = undone::steps(statements, &outline, *rollback);
+                undone.push((*rollback, Rc::new(input.replayed(&steps)?)));
+            }
         }
         let schema = shared_snapshot(&mut input, current)?;
         let snapshots = Snapshots {
@@ -1866,6 +1905,8 @@ impl Pg2Sqlite {
             declarations,
             events,
             key_bindings: Vec::new(),
+            undone,
+            undone_by: outline.undone().collect(),
         };
         Ok((input, snapshots))
     }
@@ -1879,10 +1920,7 @@ fn event_sides<'s, 'c, DB: crate::catalog::Catalog>(
     at: Position<'s, 'c, DB>,
 ) -> Option<(Position<'s, 'c, DB>, Position<'s, 'c, DB>)> {
     let event = snapshots.event(index)?;
-    Some((
-        Position { binding: &event.before, ..at },
-        Position { schema: &*snapshots.schema, binding: &event.after, ..at },
-    ))
+    Some((Position { binding: &event.before, ..at }, Position { binding: &event.after, ..at }))
 }
 
 impl Pg2Sqlite {
@@ -1928,7 +1966,7 @@ impl Pg2Sqlite {
             register_held_fts_indexes(schema, context)?;
         }
         populate_prewalk_catalogs(statements, &snapshots, starting, &outline, context);
-        register_deferred_key_checks(starting.into_iter().chain([&*snapshots.schema]), context)?;
+        register_deferred_key_checks(starting, &snapshots, context)?;
         if let Some(schema) = starting {
             register_stored_deferred_check(schema, context);
         }
@@ -1941,7 +1979,7 @@ impl Pg2Sqlite {
             should_translate,
         )?;
         crate::impls::translator_impls::held_views::hold_forward_views(
-            statements,
+            (statements, &outline),
             &mut translated,
             options.get_rls_table_suffix(),
             |at, create_table| pass_through_view(&snapshots, context, at, create_table),
@@ -2025,7 +2063,6 @@ impl Pg2Sqlite {
         let mut translated = Vec::with_capacity(statements.len());
         let mut emitted_dispatchers = alloc::collections::BTreeSet::new();
         let mut applied = None;
-        let shape = &*snapshots.schema;
         populate_spatial_index_catalog(statements, &*snapshots.schema, context);
         let mut checkpoints = Checkpoints::<Progress<'_, DB>>::new(outline);
         for (index, statement) in statements.iter().enumerate() {
@@ -2070,7 +2107,7 @@ impl Pg2Sqlite {
                     });
                     translated.push(Vec::new());
                 }
-                Disposition::Translate if outline.rolls_back(index) => {
+                Disposition::Translate if outline.controls(index) => {
                     let at = snapshots.position(index, context);
                     translated.push(Trackers::translate(statement, at, &mut emit)?);
                 }
@@ -2081,7 +2118,7 @@ impl Pg2Sqlite {
                     let after = snapshots.body_key_schema_after(index);
                     let mut emitted = translate_shaped(
                         (&mut trackers, &mut follower),
-                        (&mut applied, ((shape, before), after)),
+                        (&mut applied, ((snapshots.shape(index), before), after)),
                         statement,
                         (at, sides),
                         &mut emit,
