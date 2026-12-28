@@ -335,9 +335,7 @@ pub(crate) fn keep_operand_order(expr: &mut Expr, options: &Pg2SqliteOptions) {
                 && holds_query(left)
                 && self.known_role.as_ref() != Some(&**left)
             {
-                let neutral = Expr::Value(Value::Boolean(*op == BinaryOperator::And).into());
-                let neutral =
-                    Expr::Subquery(Box::new(single_expr_query(neutral, Vec::new(), None)));
+                let neutral = neutral_operand(op);
                 let operand = core::mem::replace(&mut **right, Expr::Value(Value::Null.into()));
                 **right = Expr::Nested(Box::new(Expr::BinaryOp {
                     left: Box::new(operand),
@@ -351,6 +349,13 @@ pub(crate) fn keep_operand_order(expr: &mut Expr, options: &Pg2SqliteOptions) {
 
     let _: ControlFlow<()> =
         walk_mut(expr, &mut Ordered { options, known_role: for_known_role(None, options) });
+}
+
+/// The query [`keep_operand_order`] writes beside an operand of `operator`,
+/// which changes no answer.
+pub(crate) fn neutral_operand(operator: &BinaryOperator) -> Expr {
+    let neutral = Expr::Value(Value::Boolean(*operator == BinaryOperator::And).into());
+    Expr::Subquery(Box::new(single_expr_query(neutral, Vec::new(), None)))
 }
 
 /// Whether `expr` holds a query.

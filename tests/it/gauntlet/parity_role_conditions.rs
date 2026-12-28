@@ -4,6 +4,7 @@
 use diesel::{connection::SimpleConnection, prelude::*};
 use postgres_harness::{apply, fresh_database};
 
+use super::parity_policy_operand_order::{locked, locking_read};
 use crate::{
     helpers::postgres as postgres_harness,
     test_runtime_role::{act_as, batch, deliver, hosting, options},
@@ -59,6 +60,15 @@ fn answer(result: QueryResult<Tags>) -> Answer {
 /// Holds PostgreSQL and a replica serving `alice` and `bob` to the same
 /// answers to each of them, under `policies` on `tags`.
 pub(crate) fn agree(policies: &str) {
+    agree_on(policies, &WRITES);
+}
+
+/// [`agree`] on the reads alone.
+pub(crate) fn agree_on_reads(policies: &str) {
+    agree_on(policies, &[]);
+}
+
+fn agree_on(policies: &str, writes: &[&str]) {
     let schema = format!(
         "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
@@ -72,6 +82,7 @@ pub(crate) fn agree(policies: &str) {
 
     let script = batch(&schema).translate(&options()).expect("translate");
     let mut sqlite = hosting(&script);
+    let query = locking_read(&schema, &options());
     act_as(Some("alice"));
     deliver(&mut sqlite, &format!("INSERT INTO tags_rls VALUES {SEED}"));
 
@@ -83,7 +94,9 @@ pub(crate) fn agree(policies: &str) {
             answer(tags::table.order(tags::id).load(postgres)),
             "{role} reads under {policies}"
         );
-        for write in WRITES {
+        let (replica, server) = locked(&mut sqlite, &query, postgres);
+        assert_eq!(answer(replica), answer(server), "{role} locks under {policies}");
+        for write in writes {
             sqlite.batch_execute("BEGIN").expect("begin on the replica");
             let replica = sqlite
                 .batch_execute(write)
