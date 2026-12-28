@@ -34,8 +34,7 @@ const ROWS: &str = "INSERT INTO items VALUES
 fn each_storage() -> impl Iterator<Item = Engines> {
     ["", SECURED].into_iter().map(|policies| {
         let schema = batch("INT", "tag TEXT, note TEXT", "", &[], &format!("{policies}{BESIDE}"));
-        let options = Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit");
-        let mut engines = Engines::new(&schema, options);
+        let mut engines = Engines::new(&schema, audited());
         engines.agree(ROWS, None);
         engines
     })
@@ -118,4 +117,126 @@ fn an_alias_names_a_view_a_trigger_writes() {
         "UPDATE shown AS s SET tag = s.tag || '!' WHERE s.id = 1",
         "DELETE FROM shown AS s WHERE s.id = 2",
     ]);
+}
+
+/// Statements a trigger body runs for the row `NEW` of `calls`, `(id, tag)`.
+const BODY: &str = "
+    UPDATE items AS i SET tag = i.tag || NEW.tag, note = i.tag WHERE i.id = NEW.id;
+    UPDATE items AS i SET note = (SELECT max(items.tag) FROM items WHERE items.id <> i.id)
+        WHERE i.id = NEW.id + 1;
+    UPDATE items AS i SET tag = o.label FROM others AS o WHERE o.item = i.id AND i.id = NEW.id + 1;
+    IF NEW.tag = '-' THEN
+        DELETE FROM items AS i WHERE i.id = NEW.id;
+    ELSE
+        DELETE FROM items AS i USING items WHERE items.tag = i.tag AND items.id < i.id;
+    END IF;";
+
+fn audited() -> Pg2SqliteOptions {
+    Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit")
+}
+
+/// Runs `body` on both engines from an `AFTER INSERT` trigger on `calls`
+/// whose function holds `attributes`, for each of a few rows.
+fn agree_in_trigger(attributes: &str, rest: &str, body: &str) {
+    agree_in_trigger_with(&audited(), attributes, rest, body);
+}
+
+/// [`agree_in_trigger`] translating with `options`.
+fn agree_in_trigger_with(options: &Pg2SqliteOptions, attributes: &str, rest: &str, body: &str) {
+    for policies in ["", SECURED] {
+        let schema = batch(
+            "INT",
+            "tag TEXT, note TEXT",
+            "",
+            &[],
+            &format!(
+                "{policies}{BESIDE}
+                 CREATE TABLE calls (id INT, tag TEXT);
+                 CREATE FUNCTION called() RETURNS trigger LANGUAGE plpgsql {attributes} AS $$
+                 BEGIN {body} RETURN NEW; END $$;
+                 CREATE TRIGGER called AFTER INSERT ON calls
+                     FOR EACH ROW EXECUTE FUNCTION called();
+                 GRANT ALL ON calls TO app;
+                 {rest}"
+            ),
+        );
+        let mut engines = Engines::new(&schema, options.clone());
+        engines.agree(ROWS, None);
+        for call in ["(1, '!')", "(3, '-')", "(4, '?')"] {
+            engines.agree(&format!("INSERT INTO calls VALUES {call}"), None);
+        }
+    }
+}
+
+/// Makes `called()` a function of `keeper`, whom no policy binds.
+const KEPT: &str = "CREATE ROLE keeper BYPASSRLS;
+    GRANT ALL ON items, others, i, shown TO keeper;
+    ALTER FUNCTION called() OWNER TO keeper;";
+
+#[test]
+fn a_trigger_body_writes_an_aliased_target() {
+    agree_in_trigger("", "", BODY);
+}
+
+#[test]
+fn a_definer_body_writes_an_aliased_target() {
+    agree_in_trigger("SECURITY DEFINER", KEPT, BODY);
+}
+
+#[test]
+fn a_definer_body_writes_a_target_by_its_name() {
+    let body = "UPDATE items SET note = items.tag || NEW.tag WHERE items.id = NEW.id;
+        UPDATE items SET note = (SELECT max(items.tag) FROM items) WHERE items.id = NEW.id + 1;
+        INSERT INTO items SELECT items.id + 10, items.tag FROM items WHERE items.id = NEW.id;
+        DELETE FROM items WHERE items.id = NEW.id + 9;";
+    agree_in_trigger("SECURITY DEFINER", KEPT, body);
+}
+
+#[test]
+fn a_trigger_body_writes_an_aliased_view() {
+    let body = "UPDATE shown AS s SET tag = s.tag || NEW.tag WHERE s.id = NEW.id;
+        DELETE FROM shown AS s WHERE s.id = NEW.id + 1;";
+    agree_in_trigger("", "", body);
+}
+
+#[test]
+fn an_instead_of_trigger_writes_an_aliased_target() {
+    for (attributes, rest) in [("", ""), ("SECURITY DEFINER", KEPT)] {
+        for policies in ["", SECURED] {
+            let schema = batch(
+                "INT",
+                "tag TEXT, note TEXT",
+                "",
+                &[],
+                &format!(
+                    "{policies}{BESIDE}
+                     CREATE VIEW calls WITH (security_invoker = true) AS SELECT id, tag FROM items;
+                     CREATE FUNCTION called() RETURNS trigger LANGUAGE plpgsql {attributes} AS $$
+                     BEGIN
+                         UPDATE items AS i SET tag = i.tag || NEW.tag WHERE i.id = OLD.id;
+                         RETURN NEW;
+                     END $$;
+                     CREATE TRIGGER called INSTEAD OF UPDATE ON calls
+                         FOR EACH ROW EXECUTE FUNCTION called();
+                     GRANT ALL ON calls TO app;
+                     {rest}"
+                ),
+            );
+            let mut engines = Engines::new(&schema, audited());
+            engines.agree(ROWS, None);
+            engines.agree("UPDATE calls SET tag = '!' WHERE id < 3", None);
+        }
+    }
+}
+
+/// `sqlite_version()` stands in for an exemption function, being true and
+/// taking no argument.
+#[test]
+fn an_exempted_body_writes_a_target_by_its_name_or_alias() {
+    let by_name = "UPDATE items SET note = items.tag || NEW.tag WHERE items.id = NEW.id;
+        DELETE FROM items WHERE items.id = NEW.id + 1;";
+    for body in [BODY, by_name] {
+        let options = audited().with_rls_exemption_function("sqlite_version");
+        agree_in_trigger_with(&options, "", "", body);
+    }
 }

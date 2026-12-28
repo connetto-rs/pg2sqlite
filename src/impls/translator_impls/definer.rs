@@ -976,11 +976,15 @@ fn backed<DB: sql_traits::traits::DatabaseLike>(
     let running_as = options.with_running_as(owner);
     for statement in &mut statements {
         super::unbound_rows::name_declared_columns(statement, schema, options)?;
-        let outcome = walk_relations_mut(statement, |name: &mut ObjectName| {
+        let backing = |name: &ObjectName| {
             if super::body_storage::is_internal(name, options) {
-                return ControlFlow::Continue(());
+                return Ok(None);
             }
-            match backing_or_refusal(owner, name, refusal, schema, options) {
+            backing_or_refusal(owner, name, refusal, schema, options)
+        };
+        super::target_alias::hold_names(statement, |name| Ok(backing(name)?.is_some()))?;
+        let outcome = walk_relations_mut(statement, |name: &mut ObjectName| {
+            match backing(name) {
                 Ok(Some(backing)) => {
                     *name = backing;
                     ControlFlow::Continue(())

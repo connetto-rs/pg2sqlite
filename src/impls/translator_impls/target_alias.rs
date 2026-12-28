@@ -8,10 +8,10 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::{WalkMut, walk_mut};
+use sql_traits::utils::walk::{Walk, WalkMut, walk, walk_mut};
 use sqlparser::ast::{
     Delete, Expr, FromTable, Ident, ObjectName, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, TableAlias, TableFactor, Update, VisitorMut,
+    SelectItemQualifiedWildcardKind, TableAlias, TableFactor, Update, Visitor, VisitorMut,
 };
 
 #[cfg(not(feature = "std"))]
@@ -179,5 +179,91 @@ impl VisitorMut for TradedNames {
             *parts = vec![traded.clone(), column.clone()];
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Gives every relation of `node` that `renamed` says is about to take another
+/// name its present name as an alias, where a reference is qualified by it.
+///
+/// # Errors
+///
+/// Returns the errors `renamed` runs into.
+pub(super) fn hold_names<N: Walk + WalkMut>(
+    node: &mut N,
+    renamed: impl FnMut(&ObjectName) -> Result<bool, Error>,
+) -> Result<(), Error> {
+    let mut qualifiers = Qualifiers(Vec::new());
+    let _: ControlFlow<()> = walk(&*node, &mut qualifiers);
+    let Qualifiers(qualifiers) = qualifiers;
+    if qualifiers.is_empty() {
+        return Ok(());
+    }
+    match walk_mut(node, &mut HeldNames { qualifiers, renamed }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
+/// The names qualifying a reference.
+struct Qualifiers(Vec<Ident>);
+
+impl Visitor for Qualifiers {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.0.extend(last_ident(name).cloned());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::CompoundIdentifier(parts) = expr
+            && let [.., qualifier, _] = parts.as_slice()
+        {
+            self.0.push(qualifier.clone());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct HeldNames<F> {
+    qualifiers: Vec<Ident>,
+    renamed: F,
+}
+
+impl<F: FnMut(&ObjectName) -> Result<bool, Error>> VisitorMut for HeldNames<F> {
+    type Break = Error;
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Error> {
+        let TableFactor::Table { name, alias: alias @ None, .. } = factor else {
+            return ControlFlow::Continue(());
+        };
+        let Some(held) = last_ident(name).filter(|name| {
+            self.qualifiers
+                .iter()
+                .any(|qualifier| qualifier.value.eq_ignore_ascii_case(&name.value))
+        }) else {
+            return ControlFlow::Continue(());
+        };
+        match (self.renamed)(name) {
+            Ok(true) => {
+                *alias = Some(TableAlias {
+                    explicit: true,
+                    name: held.clone(),
+                    columns: Vec::new(),
+                    at: None,
+                });
+                ControlFlow::Continue(())
+            }
+            Ok(false) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
     }
 }
