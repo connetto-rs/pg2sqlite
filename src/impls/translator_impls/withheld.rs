@@ -1,11 +1,12 @@
-//! The columns of a backing table the acting role cannot read.
+//! The columns of a backing table a reader of part of it cannot read.
 //!
 //! A server holding to PostgreSQL's privileges sends a reader of part of a
 //! table only the columns it may read, so the replica holds every other
 //! column as NULL. The backing table therefore declares no `NOT NULL` on such
-//! a column, no `CHECK` reading one and no `NULLS NOT DISTINCT` key over one,
-//! which under a runtime role function binds the roles reading the column as
-//! [`unbound_rows`](super::unbound_rows) describes.
+//! a column, and a `CHECK` or a `NULLS NOT DISTINCT` key reading one binds
+//! every role but those readers, a key as
+//! [`unbound_rows`](super::unbound_rows) describes. A role reading no column
+//! of the table is sent no row of it, so every constraint binds that role.
 //! The `BEFORE INSERT` trigger this module builds holds the rows the replica
 //! writes itself to what the backing table no longer declares, judging the
 //! default a withheld column takes. A `BEFORE UPDATE` trigger judges an
@@ -14,23 +15,16 @@
 //! Both yield to the delivery function, which a replica storing the server's
 //! rows raises, since the server already judged those rows.
 //!
-//! A unique key over a withheld generated column computed from another withheld
-//! column leaves the table too, and [`Withheld::computed_keys`] declares it as
-//! an index that refuses no row, since SQLite computes one value for every
-//! delivered row.
-//!
 //! A key column stays as declared, since the replica finds a row by its key.
 //! A foreign key referencing columns no acting role reads together is left to
 //! the server, since the replica never holds the values it compares.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, rc::Rc};
 
-use sql_traits::traits::{
-    CheckConstraintLike, ColumnLike, IndexLike, RoleLike, TableIndexLike, TableLike,
-};
+use sql_traits::traits::{CheckConstraintLike, ColumnLike, IndexLike, RoleLike, TableLike};
 use sqlparser::ast::{
-    BinaryOperator, ColumnDef, ColumnOption, CreateIndex, CreateTable, Expr, Ident, ObjectName,
-    Statement, TableConstraint, TriggerEvent, TriggerPeriod, Value,
+    BinaryOperator, ColumnDef, ColumnOption, CreateTable, Expr, Ident, ObjectName, Statement,
+    TableConstraint, TriggerEvent, TriggerPeriod, Value,
 };
 
 #[cfg(not(feature = "std"))]
@@ -48,8 +42,7 @@ use crate::{
         role_set::{RoleSet, role_case},
         session_variable,
         translator_impls::{
-            clock_check::read_through_new, nulls_not_distinct::index_column,
-            rls::delivery_condition_expr, statement::negate,
+            clock_check::read_through_new, rls::delivery_condition_expr, statement::negate,
         },
     },
     options::TranslationContext,
@@ -57,17 +50,14 @@ use crate::{
     warnings::WarningSink,
 };
 
-/// The columns of one table some acting role cannot read, other than its key
-/// columns.
+/// The columns of one table some acting role reading another of them cannot
+/// read, other than its key columns.
 pub(crate) struct Withheld(Vec<WithheldColumn>);
 
 struct WithheldColumn {
     ident: Ident,
     /// The roles that may not read it.
     refused: RoleSet,
-    /// Whether SQLite computes it from another withheld column, which a
-    /// delivered row holds as `NULL`.
-    computed: bool,
 }
 
 /// A check the backing table does not hold for every acting role.
@@ -82,8 +72,8 @@ struct JudgedCheck<'w> {
 }
 
 /// `condition`, the translation of the check `source`, binding every role
-/// but the ones that cannot read a column it reads, whose delivered rows hold
-/// `NULL` there.
+/// but the readers of the table that cannot read a column it reads, whose
+/// delivered rows hold `NULL` there.
 pub(crate) fn binding_readers<DB: sql_traits::traits::DatabaseLike>(
     source: &Expr,
     condition: Expr,
@@ -170,7 +160,8 @@ fn in_unique_key<DB: sql_traits::traits::DatabaseLike>(
 }
 
 impl Withheld {
-    /// The columns of `table` `grants` withholds from some role.
+    /// The columns of `table` `grants` withholds from some role reading
+    /// another of them.
     ///
     /// # Errors
     ///
@@ -180,16 +171,28 @@ impl Withheld {
         schema: &DB,
         grants: &RoleTable,
     ) -> Result<Self, Error> {
+        let reading_none = grants.reading_none();
+        Self::refusing(table, schema, |column| {
+            grants.select_refused_on(column).without(&reading_none)
+        })
+    }
+
+    /// The columns of `table` for which `refused` answers some role, other
+    /// than its key columns.
+    fn refusing<DB: sql_traits::traits::DatabaseLike>(
+        table: &DB::Table,
+        schema: &DB,
+        refused: impl Fn(&str) -> RoleSet,
+    ) -> Result<Self, Error> {
         let key: Vec<Ident> =
             table.primary_key_columns(schema)?.map(declared_column_ident).collect();
-        let mut withheld = Self(
+        Ok(Self(
             table
                 .columns(schema)?
                 .map(|column| {
                     WithheldColumn {
                         ident: declared_column_ident(column),
-                        refused: grants.select_refused_on(column.column_name()),
-                        computed: false,
+                        refused: refused(column.column_name()),
                     }
                 })
                 .filter(|column| {
@@ -197,24 +200,11 @@ impl Withheld {
                         && !key.iter().any(|key| same_identifier(key, &column.ident))
                 })
                 .collect(),
-        );
-        let computed: Vec<Ident> = table
-            .columns(schema)?
-            .filter(|column| {
-                column
-                    .generation_expression()
-                    .is_some_and(|expression| withheld.read_by(expression))
-            })
-            .map(declared_column_ident)
-            .collect();
-        for held in &mut withheld.0 {
-            held.computed = computed.iter().any(|column| same_identifier(column, &held.ident));
-        }
-        Ok(withheld)
+        ))
     }
 
-    /// The columns the acting role cannot read of the table `name` names,
-    /// empty unless the table has a backing table.
+    /// [`Self::of`] the table `name` names, empty unless it has a backing
+    /// table.
     ///
     /// # Errors
     ///
@@ -231,8 +221,7 @@ impl Withheld {
         }
     }
 
-    /// The columns the acting role cannot read of `table`, empty unless the
-    /// table has a backing table.
+    /// [`Self::of`] `table`, empty unless it has a backing table.
     ///
     /// # Errors
     ///
@@ -242,13 +231,25 @@ impl Withheld {
         schema: &DB,
         options: &TranslationContext<'_, DB>,
     ) -> Result<Self, Error> {
+        match Self::backed_grants(table, schema, options)? {
+            Some(grants) => Self::of(table, schema, &grants),
+            None => Ok(Self(Vec::new())),
+        }
+    }
+
+    /// What the acting roles hold on `table`, `None` unless it has a backing
+    /// table.
+    fn backed_grants<DB: sql_traits::traits::DatabaseLike>(
+        table: &DB::Table,
+        schema: &DB,
+        options: &TranslationContext<'_, DB>,
+    ) -> Result<Option<Rc<RoleTable>>, Error> {
         if session_variable::first_served(schema, options)?.is_none()
             || !has_backing_table(table, schema, options)?
         {
-            return Ok(Self(Vec::new()));
+            return Ok(None);
         }
-        let grants = RoleTable::acting(table, schema, options)?;
-        Self::of(table, schema, &grants)
+        RoleTable::acting(table, schema, options).map(Some)
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
@@ -256,7 +257,8 @@ impl Withheld {
     }
 
     /// The `columns` referenced in `target` that some acting role cannot read,
-    /// in the order `columns` names them, empty when a role reads them all.
+    /// one reading no column of it included, in the order `columns` names
+    /// them, empty when a role reads them all.
     ///
     /// # Errors
     ///
@@ -274,7 +276,10 @@ impl Withheld {
             return Ok(Vec::new());
         }
         let Some(parent) = resolve_key_parent(schema, target)? else { return Ok(Vec::new()) };
-        let withheld = Self::of_table(parent, schema, options)?;
+        let Some(grants) = Self::backed_grants(parent, schema, options)? else {
+            return Ok(Vec::new());
+        };
+        let withheld = Self::refusing(parent, schema, |column| grants.select_refused_on(column))?;
         let mut referenced = Vec::new();
         let refused = withheld.refused_among(columns.inspect(|(name, quoted)| {
             if withheld.named(name, *quoted).is_some() {
@@ -299,8 +304,8 @@ impl Withheld {
         })
     }
 
-    /// The roles that cannot read one of `columns`, `None` when every role
-    /// reads each.
+    /// The readers of the table that cannot read one of `columns`, `None` when
+    /// each reads them all.
     pub(crate) fn refused_among<'name>(
         &self,
         columns: impl Iterator<Item = (&'name str, bool)>,
@@ -316,62 +321,8 @@ impl Withheld {
         self.0.iter().any(|withheld| same_identifier(&withheld.ident, column))
     }
 
-    /// Whether SQLite computes `column`, a withheld one, from another withheld
-    /// column.
-    pub(crate) fn computes(&self, column: &Ident) -> bool {
-        self.0.iter().any(|held| held.computed && same_identifier(&held.ident, column))
-    }
-
-    /// The `UNIQUE` constraints [`Self::release`] takes out of `create_table`,
-    /// the declaration of `table`, as the unique indexes PostgreSQL holds them
-    /// in.
-    ///
-    /// # Errors
-    ///
-    /// Propagates a lookup failure.
-    pub(crate) fn computed_keys<DB: sql_traits::traits::DatabaseLike>(
-        &self,
-        create_table: &CreateTable,
-        table: &DB::Table,
-        schema: &DB,
-    ) -> Result<Vec<CreateIndex>, Error> {
-        let mut keys = Vec::new();
-        if !self.0.iter().any(|column| column.computed) {
-            return Ok(keys);
-        }
-        for key in table.unique_indices(schema)? {
-            let columns: Vec<Ident> = key.columns(schema)?.map(declared_column_ident).collect();
-            if !columns.iter().any(|column| self.computes(column)) {
-                continue;
-            }
-            keys.push(CreateIndex {
-                name: key
-                    .constraint_name(schema)?
-                    .map(|name| ObjectName::from(vec![quoted_ident(&name)])),
-                only: false,
-                table_name: create_table.name.clone(),
-                using: None,
-                columns: columns
-                    .into_iter()
-                    .map(|column| index_column(Expr::Identifier(column)))
-                    .collect(),
-                unique: true,
-                concurrently: false,
-                r#async: false,
-                if_not_exists: create_table.if_not_exists,
-                include: key.include_columns(schema)?.map(declared_column_ident).collect(),
-                nulls_distinct: (!key.nulls_distinct()).then_some(false),
-                with: Vec::new(),
-                predicate: None,
-                index_options: Vec::new(),
-                alter_options: Vec::new(),
-            });
-        }
-        Ok(keys)
-    }
-
-    /// The roles that cannot read a column `expr` reads, `None` when every
-    /// role reads each.
+    /// The readers of the table that cannot read a column `expr` reads, `None`
+    /// when each reads them all.
     pub(crate) fn refused_reading(&self, expr: &Expr) -> Option<RoleSet> {
         self.0.iter().filter(|column| reads_column(expr, &column.ident)).fold(
             None,
@@ -384,31 +335,16 @@ impl Withheld {
         )
     }
 
-    /// Whether `expr` reads a withheld column.
-    pub(crate) fn read_by(&self, expr: &Expr) -> bool {
-        self.0.iter().any(|column| reads_column(expr, &column.ident))
-    }
-
-    /// `create_table` without the `NOT NULL`s of the withheld columns and the
-    /// keys [`Self::computed_keys`] declares. The checks and the other keys
-    /// stay, [`binding_readers`] and [`unbound_rows`](super::unbound_rows)
-    /// narrowing them to the roles they bind.
+    /// `create_table` without the `NOT NULL`s of the withheld columns. The
+    /// checks and the keys stay, [`binding_readers`] and
+    /// [`unbound_rows`](super::unbound_rows) narrowing them to the roles they
+    /// bind.
     pub(crate) fn release<'t>(&self, create_table: &'t CreateTable) -> Cow<'t, CreateTable> {
         let columns: Vec<Cow<'_, ColumnDef>> =
             create_table.columns.iter().map(|column| self.release_column(column)).collect();
         let drops = |constraint: &TableConstraint| {
-            match constraint {
-                TableConstraint::NotNull(not_null) => self.holds(&not_null.column),
-                // A deferrable key stays for its refusal.
-                TableConstraint::Unique(unique) => {
-                    unique.characteristics.is_none()
-                        && unique.columns.iter().any(|key| {
-                            matches!(&key.column.expr, Expr::Identifier(column)
-                                if self.computes(column))
-                        })
-                }
-                _ => false,
-            }
+            matches!(constraint, TableConstraint::NotNull(not_null)
+                if self.holds(&not_null.column))
         };
         if columns.iter().all(|column| matches!(column, Cow::Borrowed(_)))
             && !create_table.constraints.iter().any(drops)
@@ -425,25 +361,16 @@ impl Withheld {
         Cow::Owned(released)
     }
 
-    /// `column` without its `NOT NULL` when it is withheld and without a key
-    /// [`Self::computed_keys`] declares.
+    /// `column` without its `NOT NULL` when it is withheld.
     pub(crate) fn release_column<'c>(&self, column: &'c ColumnDef) -> Cow<'c, ColumnDef> {
-        let withheld = self.holds(&column.name);
-        let released = |option: &ColumnOption| {
-            match option {
-                ColumnOption::NotNull => withheld,
-                // A deferrable key stays for its refusal.
-                ColumnOption::Unique(unique) => {
-                    unique.characteristics.is_none() && self.computes(&column.name)
-                }
-                _ => false,
-            }
-        };
-        if !column.options.iter().any(|option| released(&option.option)) {
+        let is_not_null = |option: &ColumnOption| matches!(option, ColumnOption::NotNull);
+        if !self.holds(&column.name)
+            || !column.options.iter().any(|option| is_not_null(&option.option))
+        {
             return Cow::Borrowed(column);
         }
         let mut kept = column.clone();
-        kept.options.retain(|option| !released(&option.option));
+        kept.options.retain(|option| !is_not_null(&option.option));
         Cow::Owned(kept)
     }
 

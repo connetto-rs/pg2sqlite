@@ -937,7 +937,7 @@ fn a_unique_key_binds_the_roles_reading_what_it_judges() {
 }
 
 #[test]
-fn a_unique_constraint_over_a_generated_column_binds_the_roles_reading_its_inputs() {
+fn a_unique_key_over_a_generated_column_binds_a_role_reading_no_column() {
     let options = options().with_delivery_function("write_is_exempt");
     for (constraint, index) in [
         (", UNIQUE (flag)", ""),
@@ -948,19 +948,23 @@ fn a_unique_constraint_over_a_generated_column_binds_the_roles_reading_its_input
             "CREATE TABLE flagged (id INT PRIMARY KEY, secret INT,
                  flag INT GENERATED ALWAYS AS (coalesce(secret, 0)) STORED{constraint});
              {index}
-             GRANT SELECT, INSERT ON flagged TO alice;"
+             GRANT SELECT, INSERT ON flagged TO alice;
+             GRANT INSERT ON flagged TO bob;"
         );
         let mut connection = replica_with(&source, &options);
         act_as(Some("bob"));
-        deliver(&mut connection, "INSERT INTO flagged_rls (id) VALUES (1), (2)");
-        act_as(Some("alice"));
-        deliver(&mut connection, "INSERT INTO flagged_rls (id) VALUES (3)");
-        let error = failure(
-            &mut connection,
-            Some("alice"),
-            "INSERT INTO flagged_rls (id, secret) VALUES (4, 0)",
-        );
-        assert!(error.contains("UNIQUE constraint failed"), "{constraint}{index}: {error}");
+        execute(&mut connection, "INSERT INTO flagged (id) VALUES (1)", []).expect("the first");
+        for role in ["alice", "bob"] {
+            let error = failure(
+                &mut connection,
+                Some(role),
+                "INSERT INTO flagged (id, secret) VALUES (2, 0)",
+            );
+            assert!(
+                error.contains("UNIQUE constraint failed"),
+                "{role} {constraint}{index}: {error}"
+            );
+        }
     }
 }
 
@@ -1099,6 +1103,48 @@ fn a_key_binds_the_roles_holding_what_it_references() {
             .expect("the server checks the author bob cannot read");
         let referenced = failure(&mut connection, Some("alice"), "DELETE FROM users WHERE id = 1");
         assert!(referenced.contains("23503: update or delete on table \"users\""), "{referenced}");
+    }
+}
+
+#[test]
+fn a_constraint_no_reading_role_is_lifted_from_carries_no_role_test() {
+    let source = format!("{LABELLED}{CODED}")
+        .replace("GRANT SELECT (id), ", "GRANT ")
+        .replace("GRANT SELECT (id, slug), ", "GRANT ");
+    let options = options().with_delivery_function("write_is_exempt");
+    let mut connection = replica_with(&source, &options);
+    for lifted in [
+        "name LIKE '%withheld%'",
+        "name IN ('tags_rls', 'coded_rls') AND sql LIKE '%request_role%'",
+        "name IN ('tags_rls', 'coded_rls') AND sql LIKE '%pg2sqlite_unbound%'",
+    ] {
+        let held = format!("SELECT count(*) FROM sqlite_master WHERE {lifted}");
+        assert_eq!(count(&mut connection, &held), 0, "{lifted}");
+    }
+}
+
+#[test]
+fn a_key_spares_a_role_reading_no_column_of_the_referenced_table() {
+    let unread = authored("").replace("GRANT SELECT (id) ON users TO bob;", "");
+    let mut connection = replica(&unread);
+    let orphan = "INSERT INTO posts (id, author) VALUES (1, 'zoe')";
+    let absent = failure(&mut connection, Some("alice"), orphan);
+    assert!(absent.contains(NO_AUTHOR), "{absent}");
+    act_as(Some("bob"));
+    execute(&mut connection, orphan, []).expect("the server checks the author bob cannot read");
+
+    // No role reads the referenced column, so the server keeps both sides.
+    let mut connection = replica(&unread.replace(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON users",
+        "GRANT SELECT (id), INSERT, DELETE ON users",
+    ));
+    act_as(Some("alice"));
+    for write in [
+        "INSERT INTO users (id, handle) VALUES (1, 'ann')",
+        "INSERT INTO posts (id, author) VALUES (1, 'ann'), (2, 'zoe')",
+        "DELETE FROM users WHERE id = 1",
+    ] {
+        execute(&mut connection, write, []).unwrap_or_else(|error| panic!("{error}\n{write}"));
     }
 }
 

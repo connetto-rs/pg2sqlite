@@ -624,17 +624,14 @@ fn translate_create_table_for_role<DB: sql_traits::traits::DatabaseLike>(
         }
         let view_statements = generate_view_statements(table, schema, options, &grants, emit)?;
         let withheld = super::withheld::Withheld::of(table, schema, &grants)?;
-        let mut statements = build_create_table_statements(
+        return build_create_table_statements(
             &withheld.release(create_table),
             schema,
             &options.with_withheld(&withheld),
             Some(view_statements),
             emit,
-        )?;
-        for key in withheld.computed_keys(create_table, table, schema)? {
-            statements.extend(key.translate_with_warnings(schema, options, emit)?);
-        }
-        return Ok(Some(statements));
+        )
+        .map(Some);
     }
 
     if grants.writes_everything() {
