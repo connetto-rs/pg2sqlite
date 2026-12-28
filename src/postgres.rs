@@ -1,14 +1,16 @@
 //! Translating a batch over the catalog of the PostgreSQL server it runs on.
 
+use alloc::collections::BTreeMap;
 #[cfg(feature = "parity")]
 use alloc::rc::Rc;
 use core::fmt;
 
 use diesel::{
-    ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection, QueryDsl, RunQueryDsl,
+    Connection, ExpressionMethods, JoinOnDsl, NullableExpressionMethods, PgConnection, QueryDsl,
+    RunQueryDsl,
     connection::{AnsiTransactionManager, SimpleConnection, TransactionManager},
     define_sql_function,
-    sql_types::Text,
+    sql_types::{Bool, Text},
 };
 use pg_diesel::{
     PgDieselDatabase,
@@ -21,6 +23,7 @@ use sqlparser::ast::{Ident, Statement, Value};
 use crate::{
     catalog::Ingestion,
     errors::Error,
+    history::undone::Step,
     impls::translator_impls::statement::sets_search_path,
     manifest::TranslationManifest,
     options::Pg2SqliteOptions,
@@ -240,6 +243,16 @@ define_sql_function! {
 }
 
 define_sql_function! {
+    /// The value of the setting `name`.
+    fn current_setting(name: Text) -> Text;
+}
+
+define_sql_function! {
+    /// Sets `name` to `value`, for the transaction alone when `local`.
+    fn set_config(name: Text, value: Text, local: Bool) -> Text;
+}
+
+define_sql_function! {
     /// `name` quoted where PostgreSQL needs it quoted to read it back as itself.
     fn quote_ident(name: Text) -> Text;
 }
@@ -325,6 +338,10 @@ impl Ingestion for HeldCatalog<'_> {
         Ok(self.0.clone())
     }
 
+    fn replayed(&mut self, _steps: &[Step<'_>]) -> Result<PgDieselDatabase, Error> {
+        self.snapshot()
+    }
+
     fn finish(self) -> Result<Option<PgDieselDatabase>, Error> {
         Ok(None)
     }
@@ -381,6 +398,34 @@ impl<'s> ServerIngestor<'s> {
     }
 }
 
+/// Runs `steps` on `connection`, inside a transaction the caller rolls back.
+fn replay(connection: &mut PgConnection, steps: &[Step<'_>]) -> diesel::result::QueryResult<()> {
+    let mut paths = BTreeMap::new();
+    for step in steps {
+        match step {
+            Step::Run(replayed) => {
+                let run =
+                    connection.transaction(|connection| connection.batch_execute(&replayed.text()));
+                match run {
+                    Ok(()) | Err(diesel::result::Error::DatabaseError(..)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Step::KeepPath(slot) => {
+                let path: String =
+                    diesel::select(current_setting("search_path")).get_result(connection)?;
+                paths.insert(*slot, path);
+            }
+            Step::RestorePath(slot) => {
+                if let Some(path) = paths.get(slot) {
+                    diesel::select(set_config("search_path", path, false)).execute(connection)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Drop for ServerIngestor<'_> {
     fn drop(&mut self) {
         if self.open {
@@ -425,6 +470,20 @@ impl Ingestion for ServerIngestor<'_> {
             connection.build_transaction().repeatable_read().read_only().run(read)
         };
         database.map_err(|error: PgDatabaseBuildError| Error::ServerRead(Box::new(error)))
+    }
+
+    fn replayed(&mut self, steps: &[Step<'_>]) -> Result<PgDieselDatabase, Error> {
+        let server = |error| Error::Server(Box::new(error));
+        AnsiTransactionManager::begin_transaction(self.connection).map_err(server)?;
+        // The next snapshot shares nothing with objects the rollback undoes.
+        let shared = core::mem::take(&mut self.shared);
+        let open = core::mem::replace(&mut self.open, true);
+        let replayed =
+            replay(self.connection, steps).map_err(server).and_then(|()| self.snapshot());
+        self.shared = shared;
+        self.open = open;
+        AnsiTransactionManager::rollback_transaction(self.connection).map_err(server)?;
+        replayed
     }
 
     fn finish(mut self) -> Result<Option<PgDieselDatabase>, Error> {

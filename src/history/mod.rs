@@ -8,6 +8,7 @@
 mod effects;
 pub(crate) mod placement;
 pub(crate) mod transactions;
+pub(crate) mod undone;
 
 use sqlparser::ast::{ObjectName, ObjectType, Statement};
 

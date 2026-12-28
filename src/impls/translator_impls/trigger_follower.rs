@@ -109,16 +109,19 @@ struct Touched {
 /// a translation reads from the batch's schema, and so as the batch leaves
 /// them.
 pub(crate) fn alters_row_security_alone(alter: &AlterTable) -> bool {
-    alter.operations.iter().all(|operation| {
-        matches!(
-            operation,
-            AlterTableOperation::EnableRowLevelSecurity
-                | AlterTableOperation::DisableRowLevelSecurity
-                | AlterTableOperation::ForceRowLevelSecurity
-                | AlterTableOperation::NoForceRowLevelSecurity
-                | AlterTableOperation::OwnerTo { .. }
-        )
-    })
+    alter.operations.iter().all(alters_row_security)
+}
+
+/// Whether `operation` changes the row security or the owner of a table.
+pub(crate) fn alters_row_security(operation: &AlterTableOperation) -> bool {
+    matches!(
+        operation,
+        AlterTableOperation::EnableRowLevelSecurity
+            | AlterTableOperation::DisableRowLevelSecurity
+            | AlterTableOperation::ForceRowLevelSecurity
+            | AlterTableOperation::NoForceRowLevelSecurity
+            | AlterTableOperation::OwnerTo { .. }
+    )
 }
 
 /// How an event changes the tables exempting one role.

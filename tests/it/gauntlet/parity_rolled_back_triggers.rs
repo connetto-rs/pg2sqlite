@@ -1,6 +1,6 @@
-//! Parity for triggers whose creation, replacement or drop a rollback undoes.
-//! PostgreSQL goes back to the triggers in force where the transaction or the
-//! savepoint started.
+//! Parity for triggers, tables and keys whose declaration, replacement or drop
+//! a rollback undoes. PostgreSQL goes back to what held where the transaction
+//! or the savepoint started.
 
 use diesel::{connection::SimpleConnection, prelude::*};
 use pg2sqlite::prelude::Pg2SqliteOptions;
@@ -255,6 +255,426 @@ fn a_key_into_hidden_rows_declared_again_after_a_rollback_cascades() {
     engines.agree("INSERT INTO children VALUES (1, 1), (2, 2)", None);
     engines.agree("DELETE FROM items WHERE id = 1", None);
     engines.agree("UPDATE items SET note = (SELECT CAST(count(*) AS TEXT) FROM children)", None);
+}
+
+#[test]
+fn a_table_declared_in_a_block_rolled_back_alone_leaves_nothing() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE TABLE extra (id INT PRIMARY KEY, note TEXT);
+         CREATE TRIGGER t_a AFTER INSERT ON extra FOR EACH ROW EXECUTE FUNCTION a();
+         INSERT INTO extra VALUES (1, 'x');
+         ROLLBACK;
+         INSERT INTO fired (entry) VALUES ('after');",
+    );
+    assert_eq!(fired, ["after"]);
+}
+
+#[test]
+fn a_table_declared_after_a_savepoint_rolled_back_to_leaves_the_earlier_one() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE TABLE kept (id INT PRIMARY KEY);
+         SAVEPOINT s;
+         CREATE TABLE undone (id INT PRIMARY KEY, kept INT REFERENCES kept (id));
+         INSERT INTO kept VALUES (1);
+         INSERT INTO undone VALUES (1, 1);
+         ROLLBACK TO s;
+         INSERT INTO fired (entry) SELECT 'kept ' || count(*) FROM kept;
+         COMMIT;",
+    );
+    assert_eq!(fired, ["kept 0"]);
+}
+
+#[test]
+fn a_block_rolled_back_around_a_savepoint_leaves_nothing() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE TABLE outside (id INT PRIMARY KEY);
+         SAVEPOINT s;
+         CREATE TABLE inside (id INT PRIMARY KEY);
+         ROLLBACK TO s;
+         INSERT INTO outside VALUES (1);
+         ROLLBACK;
+         INSERT INTO fired (entry) VALUES ('after');",
+    );
+    assert_eq!(fired, ["after"]);
+}
+
+#[test]
+fn a_table_declared_again_with_other_columns_keeps_each_declaration() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE TABLE extra (id INT PRIMARY KEY, amount INT);
+         INSERT INTO extra (id, amount) VALUES (1, 2);
+         ROLLBACK;
+         CREATE TABLE extra (id INT PRIMARY KEY, note TEXT);
+         INSERT INTO extra (id, note) VALUES (1, 'second');
+         INSERT INTO fired (entry) SELECT note FROM extra;",
+    );
+    assert_eq!(fired, ["second"]);
+}
+
+#[test]
+fn a_key_declared_in_a_block_rolled_back_alone_binds_no_later_statement() {
+    let fired = agreed(
+        "CREATE TABLE orders (id INT PRIMARY KEY);
+         CREATE TABLE children (id INT PRIMARY KEY);
+         CREATE FUNCTION remove_item() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN DELETE FROM items WHERE id = NEW.id; RETURN NEW; END $$;
+         CREATE TRIGGER t_remove AFTER INSERT ON orders
+             FOR EACH ROW EXECUTE FUNCTION remove_item();
+         CREATE TRIGGER t_a AFTER DELETE ON items FOR EACH ROW EXECUTE FUNCTION a();
+         BEGIN;
+         ALTER TABLE children ADD COLUMN item INT REFERENCES items (id) ON DELETE CASCADE;
+         INSERT INTO children VALUES (1, 1);
+         ROLLBACK;
+         CREATE TABLE extra (id INT PRIMARY KEY);
+         INSERT INTO orders VALUES (1);",
+    );
+    assert_eq!(fired, ["a"]);
+}
+
+#[test]
+fn an_assigning_trigger_on_a_table_rolled_back_with_it_leaves_nothing() {
+    let fired = agreed(&format!(
+        "BEGIN;
+         CREATE TABLE extra (id INT PRIMARY KEY, amount INT);
+         CREATE FUNCTION double() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.amount := NEW.amount * 2; RETURN NEW; END $$;
+         CREATE TRIGGER t_double BEFORE INSERT OR UPDATE ON extra
+             FOR EACH ROW EXECUTE FUNCTION double();
+         CREATE TRIGGER t_a AFTER UPDATE ON extra FOR EACH ROW EXECUTE FUNCTION a();
+         CREATE TRIGGER t_b AFTER UPDATE ON extra FOR EACH ROW EXECUTE FUNCTION b();
+         INSERT INTO extra VALUES (1, 1);
+         UPDATE extra SET amount = 3;
+         ROLLBACK;
+         {} {UPDATE}",
+        trigger("c")
+    ));
+    assert_eq!(fired, ["c"]);
+}
+
+#[test]
+fn a_full_text_index_on_a_table_rolled_back_with_it_leaves_nothing() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);
+         CREATE INDEX notes_body ON notes USING GIN (to_tsvector('simple', body));
+         INSERT INTO notes VALUES (1, 'quick fox');
+         INSERT INTO fired (entry) SELECT body FROM notes
+             WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'fox');
+         ROLLBACK;
+         INSERT INTO fired (entry) VALUES ('after');",
+    );
+    assert_eq!(fired, ["after"]);
+}
+
+#[test]
+fn a_view_declared_in_a_block_rolled_back_alone_leaves_nothing() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE VIEW doubled AS SELECT id, amount * 2 AS amount FROM items;
+         INSERT INTO fired (entry) SELECT 'seen ' || count(*) FROM doubled WHERE amount = 2;
+         ROLLBACK;
+         INSERT INTO fired (entry) VALUES ('after');",
+    );
+    assert_eq!(fired, ["after"]);
+}
+
+#[test]
+fn a_later_search_path_leaves_the_names_of_an_undone_block() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE TABLE extra (id INT PRIMARY KEY, amount INT);
+         INSERT INTO extra (id, amount) VALUES (1, 2)
+             ON CONFLICT (id) DO UPDATE SET amount = 3;
+         INSERT INTO fired (entry) SELECT 'seen ' || count(*) FROM extra WHERE amount = 2;
+         ROLLBACK;
+         INSERT INTO fired (entry) VALUES ('after');
+         CREATE SCHEMA side;
+         SET search_path = side, public;
+         CREATE TABLE extra (id INT PRIMARY KEY, note TEXT);
+         INSERT INTO extra (id, note) VALUES (1, 'side');",
+    );
+    assert_eq!(fired, ["after"]);
+}
+
+/// Both engines once `batch` ran after a table `items` the role `app` writes.
+fn guarded(batch: &str) -> Engines {
+    let batch = format!(
+        "CREATE ROLE web;
+         GRANT app TO web;
+         CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, note TEXT);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON items TO app;
+         {batch}"
+    );
+    Engines::new(&batch, guarded_options())
+}
+
+fn guarded_options() -> Pg2SqliteOptions {
+    let deployment = Deployment::new("web", ["app"], []).expect("a valid deployment");
+    Pg2SqliteOptions::default()
+        .with_rls_audit_table_name("rls_audit")
+        .with_deployment(deployment)
+        .acting_as("app")
+}
+
+const EXTRA: &str = "CREATE TABLE extra (id INT PRIMARY KEY, item INT REFERENCES items (id));
+                     GRANT SELECT, INSERT, UPDATE, DELETE ON extra TO app;";
+const REFERENCE: &str = "INSERT INTO items VALUES (1, 'a', NULL);
+                         INSERT INTO extra VALUES (1, 1);";
+const GUARD: &str = "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+                     CREATE POLICY items_shown ON items TO app USING (tag <> 'hidden');";
+const ROWS: &str = "INSERT INTO items VALUES (1, 'a', NULL), (2, 'b', NULL)";
+
+#[test]
+fn a_table_guarded_after_the_rollback_is_referenced_before_it() {
+    let mut engines = guarded(&format!("BEGIN; {EXTRA} {REFERENCE} ROLLBACK; {GUARD}"));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_table_guarded_in_the_undone_block_alone_stays_unguarded() {
+    let mut engines = guarded(&format!(
+        "BEGIN; {EXTRA} {GUARD} {REFERENCE}
+         INSERT INTO items VALUES (1, 'a', NULL) ON CONFLICT (id) DO UPDATE SET tag = 'b';
+         ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+    engines.agree("INSERT INTO items VALUES (3, 'hidden', NULL)", None);
+}
+
+#[test]
+fn a_table_guarded_after_a_savepoint_rolled_back_to_is_referenced_in_it() {
+    let mut engines = guarded(&format!(
+        "BEGIN; SAVEPOINT s; {EXTRA} {REFERENCE} ROLLBACK TO s; {GUARD}
+         INSERT INTO items VALUES (3, 'c', NULL); COMMIT;"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_policy_calling_a_later_function_guards_the_undone_block() {
+    let mut engines = guarded(&format!(
+        "BEGIN; {EXTRA} {REFERENCE} ROLLBACK;
+         CREATE FUNCTION shown(tag TEXT) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE
+             AS $$ SELECT tag <> 'hidden' $$;
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY items_shown ON items TO app USING (shown(tag));"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_table_with_a_withheld_column_after_the_rollback_is_referenced_before_it() {
+    let mut engines = guarded(
+        "CREATE TABLE partial (id INT PRIMARY KEY, secret TEXT);
+         BEGIN;
+         CREATE TABLE extra (id INT PRIMARY KEY, partial INT REFERENCES partial (id));
+         INSERT INTO partial VALUES (1, 'a');
+         INSERT INTO extra VALUES (1, 1);
+         ROLLBACK;
+         GRANT SELECT (id), INSERT ON partial TO app;",
+    );
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_table_guarded_by_its_own_undone_block_leaves_nothing() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN;
+         {EXTRA}
+         CREATE FUNCTION own(item INT) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE
+             AS $$ SELECT item > 0 $$;
+         ALTER TABLE extra ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY extra_shown ON extra TO app USING (own(item));
+         {REFERENCE}
+         DELETE FROM items WHERE id = 2;
+         ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_column_withheld_in_an_undone_block_stays_readable() {
+    for tables in ["items", "items, extra"] {
+        let mut engines = guarded(&format!(
+            "BEGIN; {EXTRA}
+             REVOKE SELECT ON {tables} FROM app;
+             GRANT SELECT (id) ON items TO app;
+             ALTER TABLE items ADD COLUMN size INT;
+             INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+             INSERT INTO extra VALUES (1, 1);
+             ROLLBACK;"
+        ));
+        engines.agree(ROWS, None);
+    }
+}
+
+#[test]
+fn a_column_granted_in_an_undone_block_stays_withheld() {
+    for tables in ["partial", "partial, extra", "ALL TABLES IN SCHEMA public"] {
+        let mut engines = guarded(&format!(
+            "CREATE TABLE partial (id INT PRIMARY KEY, secret TEXT);
+             GRANT SELECT (id), INSERT ON partial TO app;
+             BEGIN; {EXTRA}
+             GRANT SELECT ON {tables} TO app;
+             ALTER TABLE partial ADD COLUMN size INT;
+             INSERT INTO partial (id, secret) VALUES (1, 'a');
+             {REFERENCE} ROLLBACK;"
+        ));
+        engines.agree(ROWS, None);
+    }
+}
+
+#[test]
+fn a_policy_altered_or_dropped_in_an_undone_block_still_guards() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN; {EXTRA}
+         ALTER POLICY items_shown ON items USING (tag = 'other');
+         DROP POLICY items_shown ON items;
+         {REFERENCE} ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_membership_revoked_in_an_undone_block_still_holds() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN; {EXTRA}
+         REVOKE app FROM web;
+         {REFERENCE} ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_column_added_beside_an_undone_guard_is_written_in_the_block() {
+    let mut engines = guarded(
+        "BEGIN;
+         ALTER TABLE items ADD COLUMN size INT, ENABLE ROW LEVEL SECURITY;
+         INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+         ROLLBACK;",
+    );
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_table_declared_after_a_nested_rollback_leaves_nothing() {
+    let fired = agreed(
+        "CREATE SCHEMA \"Side\";
+         SET search_path = public, \"Side\";
+         BEGIN;
+         CREATE TABLE outside (id INT PRIMARY KEY);
+         SAVEPOINT s;
+         CREATE TABLE inside (id INT PRIMARY KEY, outside INT REFERENCES outside (id));
+         INSERT INTO inside VALUES (1, NULL);
+         ROLLBACK TO s;
+         CREATE TABLE later (id INT PRIMARY KEY, outside INT REFERENCES outside (id));
+         INSERT INTO outside VALUES (1);
+         INSERT INTO later VALUES (1, 1);
+         ROLLBACK;
+         CREATE TABLE last (id INT PRIMARY KEY);
+         INSERT INTO last VALUES (1);
+         INSERT INTO fired (entry) VALUES ('after');",
+    );
+    assert_eq!(fired, ["after"]);
+}
+
+#[test]
+fn an_empty_search_path_is_restored_after_an_undone_block() {
+    let fired = agreed(
+        "SET search_path = '';
+         BEGIN;
+         CREATE TABLE public.extra (id INT PRIMARY KEY, amount INT);
+         INSERT INTO public.extra (id, amount) VALUES (1, 2);
+         ROLLBACK;
+         CREATE TABLE public.extra (id INT PRIMARY KEY, note TEXT);
+         INSERT INTO public.extra (id, note) VALUES (1, 'second');
+         SET search_path = public;
+         INSERT INTO fired (entry) SELECT note FROM extra;",
+    );
+    assert_eq!(fired, ["second"]);
+}
+
+#[test]
+fn a_deferred_key_declared_in_an_undone_block_leaves_nothing() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN;
+         CREATE TABLE extra (id INT PRIMARY KEY,
+             item INT REFERENCES items (id) DEFERRABLE INITIALLY DEFERRED);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON extra TO app;
+         {REFERENCE}
+         ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_filling_trigger_undone_beside_a_stamp_leaves_the_stamp() {
+    let batch = format!(
+        "CREATE ROLE web;
+         GRANT app TO web;
+         CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, note TEXT);
+         GRANT SELECT, INSERT, UPDATE, DELETE ON items TO app;
+         {GUARD}
+         CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.tag := 'stamped'; RETURN NEW; END $$;
+         CREATE TRIGGER items_stamp BEFORE INSERT ON items
+             FOR EACH ROW EXECUTE FUNCTION stamp();
+         BEGIN;
+         CREATE FUNCTION annotate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.note := 'annotated'; RETURN NEW; END $$;
+         CREATE TRIGGER items_annotate BEFORE INSERT ON items
+             FOR EACH ROW EXECUTE FUNCTION annotate();
+         ROLLBACK;"
+    );
+    let options = guarded_options().with_delivery_function("delivery_exempt");
+    let mut engines = Engines::new(&batch, options);
+    engines.deliver(false);
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_key_declared_in_an_undone_block_acts_in_it() {
+    let fired = agreed(
+        "CREATE TABLE orders (id INT PRIMARY KEY);
+         CREATE TABLE children (id INT PRIMARY KEY);
+         CREATE FUNCTION remove_item() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN DELETE FROM items WHERE id = NEW.id; RETURN NEW; END $$;
+         CREATE TRIGGER t_remove AFTER INSERT ON orders
+             FOR EACH ROW EXECUTE FUNCTION remove_item();
+         CREATE TRIGGER t_a AFTER DELETE ON items FOR EACH ROW EXECUTE FUNCTION a();
+         CREATE TRIGGER t_b AFTER DELETE ON children FOR EACH ROW EXECUTE FUNCTION b();
+         BEGIN;
+         ALTER TABLE children ADD COLUMN item INT REFERENCES items (id) ON DELETE CASCADE;
+         INSERT INTO children VALUES (1, 1);
+         INSERT INTO orders VALUES (1);
+         ROLLBACK;
+         INSERT INTO orders VALUES (1);",
+    );
+    assert_eq!(fired, ["a"]);
+}
+
+#[test]
+fn a_view_trigger_declared_in_an_undone_block_takes_its_write() {
+    let fired = agreed(
+        "BEGIN;
+         CREATE VIEW doubled AS SELECT id, amount * 2 AS amount FROM items;
+         CREATE FUNCTION halve() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO items VALUES (NEW.id, NEW.amount / 2); RETURN NEW; END $$;
+         CREATE TRIGGER t_halve INSTEAD OF INSERT ON doubled
+             FOR EACH ROW EXECUTE FUNCTION halve();
+         INSERT INTO doubled VALUES (2, 8);
+         ROLLBACK;
+         INSERT INTO fired (entry) VALUES ('after');",
+    );
+    assert_eq!(fired, ["after"]);
 }
 
 #[test]
