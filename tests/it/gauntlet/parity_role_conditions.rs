@@ -58,7 +58,7 @@ fn answer(result: QueryResult<Tags>) -> Answer {
 
 /// Holds PostgreSQL and a replica serving `alice` and `bob` to the same
 /// answers to each of them, under `policies` on `tags`.
-fn agree(policies: &str) {
+pub(crate) fn agree(policies: &str) {
     let schema = format!(
         "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          ALTER TABLE tags ENABLE ROW LEVEL SECURITY;

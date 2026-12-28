@@ -274,9 +274,14 @@ fn merged<'s, DB: DatabaseLike>(
             })
             .collect::<Result<Vec<_>, Error>>()
     };
+    // PostgreSQL evaluates the permissive policies in descending name order and
+    // the restrictive ones in ascending name order.
+    let name = |(position, ..): &Binding| policies[*position].name();
     merged
         .into_iter()
-        .map(|gate| {
+        .map(|mut gate| {
+            gate.permissive.sort_by(|left, right| name(right).cmp(name(left)));
+            gate.restrictive.sort_by(|left, right| name(left).cmp(name(right)));
             Ok(PolicyGate {
                 command: gate.command,
                 row: gate.row,

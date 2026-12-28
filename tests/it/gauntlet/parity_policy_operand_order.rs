@@ -71,7 +71,7 @@ fn answer(result: QueryResult<Tags>) -> Answer {
 
 /// Holds PostgreSQL and a replica serving `alice` alone to the same answers
 /// under `policies` on `tags`, `marks` listing the tags `marked`.
-fn agree(policies: &str, marked: &str) {
+pub(crate) fn agree(policies: &str, marked: &str) {
     let schema = format!(
         "CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          CREATE TABLE marks (id INT PRIMARY KEY);

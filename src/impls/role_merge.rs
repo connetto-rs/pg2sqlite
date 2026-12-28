@@ -14,39 +14,74 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         role_arms::{self, Arm},
-        role_set::{RoleSet, for_roles, unless_roles},
-        translator_impls::{definer_helper::SharedSets, rls::joined},
+        role_set::{RoleSet, by_roles, for_roles, unless_roles},
+        translator_impls::{definer_helper::SharedSets, plpgsql::may_raise, rls::joined},
     },
     options::TranslationContext,
     script::HelperFunction,
 };
 
-/// `terms`, conditions each binding a set of roles, with those that no role
-/// is bound by two of and that have the same shape, or operands in common,
-/// written once.
-pub(crate) fn merged<DB: sql_traits::traits::DatabaseLike>(
+/// `terms`, conditions each binding a set of roles, gathered by the roles they
+/// bind, with those that no role is bound by two of and that have the same
+/// shape, or operands in common, written once. A role meets its terms in the
+/// order given wherever one of the two may fail.
+pub(crate) fn gathered<DB: sql_traits::traits::DatabaseLike>(
     terms: Vec<(RoleSet, Expr)>,
     options: &TranslationContext<'_, DB>,
-) -> Vec<(RoleSet, Expr)> {
-    let terms: Vec<_> = terms.into_iter().filter(|(roles, _)| !roles.is_none()).collect();
+) -> Vec<(RoleSet, Vec<Expr>)> {
     if options.get_runtime_role_function().is_none() || terms.len() < 2 {
-        return terms;
+        return by_roles(terms);
     }
     let sources = Sources { known: options.helper_functions().len(), options };
-    let mut nodes: Vec<Node> = Vec::new();
+    let mut nodes: Vec<(Node, bool)> = Vec::new();
     for (roles, term) in terms {
+        if roles.is_none() {
+            continue;
+        }
+        let raises = may_raise(&term, options);
         let term = Node::whole(roles, term, &sources);
+        let from = first_place(
+            nodes.iter().map(|(node, raises)| (&node.roles, *raises)),
+            (&term.roles, raises),
+        );
         let place = nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| !node.roles.meets(&term.roles))
-            .find_map(|(position, node)| Some((position, node.absorbing(&term, &sources)?)));
+            .skip(from)
+            .filter(|(_, (node, _))| !node.roles.meets(&term.roles))
+            .find_map(|(position, (node, _))| Some((position, node.absorbing(&term, &sources)?)));
         match place {
-            Some((position, node)) => nodes[position] = node,
-            None => nodes.push(term),
+            Some((position, node)) => nodes[position] = (node, nodes[position].1 || raises),
+            None => nodes.push((term, raises)),
         }
     }
-    nodes.into_iter().map(|node| (node.roles.clone(), node.written(&sources))).collect()
+    let mut groups: Vec<(RoleSet, Vec<Expr>, bool)> = Vec::new();
+    for (node, raises) in nodes {
+        let from = first_place(
+            groups.iter().map(|(roles, _, raises)| (roles, *raises)),
+            (&node.roles, raises),
+        );
+        let roles = node.roles.clone();
+        let term = node.written(&sources);
+        match groups[from..].iter_mut().find(|(listed, ..)| *listed == roles) {
+            Some((_, terms, any_raises)) => {
+                terms.push(term);
+                *any_raises |= raises;
+            }
+            None => groups.push((roles, vec![term], raises)),
+        }
+    }
+    groups.into_iter().map(|(roles, terms, _)| (roles, terms)).collect()
+}
+
+/// The first of `places`, each the roles its terms bind and whether one may
+/// fail, a later term can join with each role still meeting its terms in
+/// order.
+fn first_place<'r>(
+    mut places: impl DoubleEndedIterator<Item = (&'r RoleSet, bool)> + ExactSizeIterator,
+    (roles, raises): (&RoleSet, bool),
+) -> usize {
+    places.rposition(|(bound, may_fail)| (raises || may_fail) && bound.meets(roles)).unwrap_or(0)
 }
 
 /// What the relations the conditions read answer.
