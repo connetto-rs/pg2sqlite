@@ -5,8 +5,8 @@ use core::ops::ControlFlow;
 
 use sql_traits::utils::walk::walk;
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, Expr, LimitClause, Query, Value, Visitor,
-    helpers::attached_token::AttachedToken,
+    BinaryOperator, CaseWhen, Expr, LimitClause, Query, SelectItem, SetExpr, Value, ValueWithSpan,
+    Visitor, helpers::attached_token::AttachedToken,
 };
 use sqlstate::pg;
 
@@ -15,6 +15,7 @@ use crate::no_std::prelude::*;
 use crate::{
     impls::{
         function_helpers::{integer_literal, simple_function_expr, string_literal},
+        object_name::last_ident,
         query_builder::single_expr_query,
         translator_impls::{
             expr::{aborting, raised_error},
@@ -158,6 +159,31 @@ pub(crate) fn role_test(roles: &RoleSet, options: &Pg2SqliteOptions) -> Option<E
         else_result: Some(Box::new(no_acting_role(function))),
     };
     Some(Expr::Subquery(Box::new(single_expr_query(test, Vec::new(), None))))
+}
+
+/// The roles `expr` tests the connection for, where [`role_test`] wrote it.
+pub(crate) fn tested_roles(expr: &Expr, options: &Pg2SqliteOptions) -> Option<RoleSet> {
+    let function = options.get_runtime_role_function()?;
+    let Expr::Subquery(query) = expr else { return None };
+    let SetExpr::Select(select) = &*query.body else { return None };
+    let [SelectItem::UnnamedExpr(Expr::Case { operand: Some(operand), conditions, .. })] =
+        select.projection.as_slice()
+    else {
+        return None;
+    };
+    let Expr::Function(call) = &**operand else { return None };
+    if !select.from.is_empty() || last_ident(&call.name).is_none_or(|name| name.value != function) {
+        return None;
+    }
+    conditions.iter().map(|arm| truth(&arm.result)).collect::<Option<_>>().map(RoleSet)
+}
+
+/// The boolean `expr` is written as.
+pub(crate) fn truth(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Value(ValueWithSpan { value: Value::Boolean(value), .. }) => Some(*value),
+        _ => None,
+    }
 }
 
 /// [`role_choice`] between a truth value and `otherwise`.
@@ -313,7 +339,7 @@ pub(crate) fn joined_in_order(
 }
 
 /// Whether `expr` holds a query.
-fn holds_query(expr: &Expr) -> bool {
+pub(crate) fn holds_query(expr: &Expr) -> bool {
     struct QuerySearch;
 
     impl Visitor for QuerySearch {

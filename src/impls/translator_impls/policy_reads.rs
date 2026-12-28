@@ -33,6 +33,7 @@ use crate::{
         batch_cache::address,
         object_name::resolve_translation_table,
         privileges::{Checked, RoleTable, has_backing_table, unheld_by_policy, unheld_table},
+        role_reach::decide_nested_tests,
         row_answers::served_rows,
         scoped_relations::relation_occurrences,
         session_variable::served_roles,
@@ -178,7 +179,8 @@ fn refused_view_read<DB: DatabaseLike>(
 /// acting role or an invoker view they read, makes of a relation some of them
 /// may not read at the rows its own view shows. A view declared by the source
 /// keeps its name where a role may read some of its columns alone, whose
-/// refusal is the authorizer's.
+/// refusal is the authorizer's. The rows keep the arms of the roles that reach
+/// them alone.
 ///
 /// # Errors
 ///
@@ -226,6 +228,7 @@ pub(super) fn read_in_place<N: Walk + WalkMut, DB: DatabaseLike>(
     }
     if !rows.is_empty() {
         read_rows(node, rows);
+        decide_nested_tests(node, options);
     }
     Ok(())
 }

@@ -77,7 +77,7 @@ fn each(roles: &[&str], condition: impl Fn(&str) -> String) -> String {
         .join(" ")
 }
 
-fn serving(roles: &[&str]) -> Pg2SqliteOptions {
+pub(crate) fn serving(roles: &[&str]) -> Pg2SqliteOptions {
     options().with_deployment(
         Deployment::new("gateway", roles.iter().copied(), []).expect("a valid deployment"),
     )
@@ -100,7 +100,7 @@ fn replica(sql: &str, roles: &[&str]) -> SqliteConnection {
 
 /// The cursors SQLite numbers in the program of `statement`, its triggers'
 /// included.
-fn cursors(connection: &mut SqliteConnection, statement: &str) -> i64 {
+pub(crate) fn cursors(connection: &mut SqliteConnection, statement: &str) -> i64 {
     query(connection, &format!("EXPLAIN {statement}"), [])
         .unwrap_or_else(|error| panic!("{statement}: {error}"))
         .iter()
