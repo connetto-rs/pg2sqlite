@@ -123,6 +123,17 @@ fn answers(connection: &mut SqliteConnection, role: Option<&str>) -> Vec<Result<
     answers
 }
 
+/// Holds a replica of `sql` serving every role to what one serving each role
+/// alone answers it.
+fn each_answers_as_alone(sql: &str) {
+    let mut together = replica(sql, &ROLES);
+    for role in ROLES {
+        let alone = answers(&mut replica(sql, &[role]), Some(role));
+        assert!(alone[0].is_ok(), "{role}: {alone:?}\n{sql}");
+        assert_eq!(answers(&mut together, Some(role)), alone, "{role}: {sql}");
+    }
+}
+
 const NOTED: &str = "id IN (SELECT item FROM notes)";
 const MAY_FAIL: &str = "label::json -> 'k' IS NOT NULL";
 const NOTE_MAY_FAIL: &str = "body::json -> 'k' IS NOT NULL";
@@ -173,12 +184,7 @@ fn each_role_keeps_the_answers_of_a_replica_serving_it_alone() {
             [marked, &format!("id = 1 AND {NOTE_MAY_FAIL}"), "id > 0"],
         ] {
             let sql = schema(&items, notes);
-            let mut together = replica(&sql, &ROLES);
-            for role in ROLES {
-                let alone = answers(&mut replica(&sql, &[role]), Some(role));
-                assert!(alone[0].is_ok(), "{role}: {alone:?}\n{sql}");
-                assert_eq!(answers(&mut together, Some(role)), alone, "{role}: {sql}");
-            }
+            each_answers_as_alone(&sql);
         }
     }
 }
@@ -213,12 +219,7 @@ fn a_role_test_beside_any_condition_keeps_the_answers() {
         (&guarded, [failing.as_str(), marked, "id > 0"], ""),
     ] {
         let sql = format!("{} {more}", schema(items, notes));
-        let mut together = replica(&sql, &ROLES);
-        for role in ROLES {
-            let alone = answers(&mut replica(&sql, &[role]), Some(role));
-            assert!(alone[0].is_ok(), "{role}: {alone:?}\n{sql}");
-            assert_eq!(answers(&mut together, Some(role)), alone, "{role}: {sql}");
-        }
+        each_answers_as_alone(&sql);
     }
 }
 
