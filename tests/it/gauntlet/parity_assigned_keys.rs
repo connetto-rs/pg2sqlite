@@ -66,6 +66,7 @@ fn an_after_trigger_reads_the_assigned_key() {
             FOR EACH ROW EXECUTE FUNCTION refused();";
     let mut engines = assigned(COLUMNS, "INSERT", &["NEW.id := NEW.id + 10"], after);
     engines.agree("INSERT INTO items VALUES (1, 'b')", None);
+    drop(engines);
     let mut engines = assigned(
         COLUMNS,
         "INSERT OR UPDATE OF tag",
