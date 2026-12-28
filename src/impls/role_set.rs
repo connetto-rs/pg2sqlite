@@ -3,10 +3,10 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::utils::walk::walk;
+use sql_traits::utils::walk::{walk, walk_mut};
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, Expr, LimitClause, Query, SelectItem, SetExpr, Value, ValueWithSpan,
-    Visitor, helpers::attached_token::AttachedToken,
+    Visitor, VisitorMut, helpers::attached_token::AttachedToken,
 };
 use sqlstate::pg;
 
@@ -307,35 +307,50 @@ pub(crate) fn for_roles(
     })
 }
 
-/// `conditions` joined by `operator`, an `AND` or an `OR`, `None` where there
-/// is none. With a runtime role function, one that may fail is evaluated only
-/// where the ones before it leave the answer open.
+/// Has SQLite evaluate the operands of each `AND` and `OR` in `expr` in the
+/// order they are written, as PostgreSQL does, where one that may fail follows
+/// one holding a subquery.
 ///
-/// SQLite evaluates an operand holding a subquery, as a role test is, after
-/// one holding none, so such an operand is given one that changes no answer.
-pub(crate) fn joined_in_order(
-    conditions: Vec<Expr>,
-    operator: &BinaryOperator,
-    options: &Pg2SqliteOptions,
-) -> Option<Expr> {
-    let by_role = options.get_runtime_role_function().is_some();
-    let join = |left: Expr, right: Expr| {
-        Expr::BinaryOp { left: Box::new(left), op: operator.clone(), right: Box::new(right) }
-    };
-    let mut conditions = conditions.into_iter();
-    let first = conditions.next()?;
-    let mut queried = by_role && holds_query(&first);
-    Some(conditions.fold(first, |joined, condition| {
-        let holds = by_role && holds_query(&condition);
-        let overtakes = queried && !holds && may_raise(&condition, options);
-        queried |= holds;
-        if !overtakes {
-            return join(joined, condition);
+/// SQLite evaluates an operand holding a subquery after one holding none, so
+/// the operand that may fail is given one that changes no answer. The test
+/// that the connection acts as a served role decides no row, so what follows
+/// it alone stays as it is.
+pub(crate) fn keep_operand_order(expr: &mut Expr, options: &Pg2SqliteOptions) {
+    struct Ordered<'a> {
+        options: &'a Pg2SqliteOptions,
+        known_role: Option<Expr>,
+    }
+
+    impl VisitorMut for Ordered<'_> {
+        type Break = ();
+
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::BinaryOp {
+                left,
+                op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                right,
+            } = expr
+                && !holds_query(right)
+                && may_raise(&**right, self.options)
+                && holds_query(left)
+                && self.known_role.as_ref() != Some(&**left)
+            {
+                let neutral = Expr::Value(Value::Boolean(*op == BinaryOperator::And).into());
+                let neutral =
+                    Expr::Subquery(Box::new(single_expr_query(neutral, Vec::new(), None)));
+                let operand = core::mem::replace(&mut **right, Expr::Value(Value::Null.into()));
+                **right = Expr::Nested(Box::new(Expr::BinaryOp {
+                    left: Box::new(operand),
+                    op: op.clone(),
+                    right: Box::new(neutral),
+                }));
+            }
+            ControlFlow::Continue(())
         }
-        let neutral = Expr::Value(Value::Boolean(*operator == BinaryOperator::And).into());
-        let neutral = Expr::Subquery(Box::new(single_expr_query(neutral, Vec::new(), None)));
-        join(joined, Expr::Nested(Box::new(join(condition, neutral))))
-    }))
+    }
+
+    let _: ControlFlow<()> =
+        walk_mut(expr, &mut Ordered { options, known_role: for_known_role(None, options) });
 }
 
 /// Whether `expr` holds a query.

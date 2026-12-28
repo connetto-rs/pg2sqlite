@@ -249,3 +249,6 @@ mod parity_nested_view_columns;
 
 #[path = "gauntlet/parity_role_conditions.rs"]
 mod parity_role_conditions;
+
+#[path = "gauntlet/parity_policy_operand_order.rs"]
+mod parity_policy_operand_order;

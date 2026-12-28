@@ -67,7 +67,8 @@ use crate::{
         role_arms::{self, Arm, Arms, raising_denials},
         role_merge::merged,
         role_set::{
-            RoleSet, by_roles, for_known_role, for_roles, joined_in_order, role_test, unless_roles,
+            RoleSet, by_roles, for_known_role, for_roles, keep_operand_order, role_test,
+            unless_roles,
         },
         row_answers::{GateTerm, PolicyGate, RowAnswer, Rows, served_rows, settled_rows},
         session_variable,
@@ -721,7 +722,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
             if bound.is_every() {
                 return terms;
             }
-            joined_in_order(terms, &BinaryOperator::And, options)
+            joined(terms, &BinaryOperator::And)
                 .map(|held| unless_roles(&bound, held, options))
                 .into_iter()
                 .collect()
@@ -736,9 +737,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
             if bound.is_every() {
                 return terms;
             }
-            for_roles(&bound, joined_in_order(terms, &BinaryOperator::Or, options), options)
-                .into_iter()
-                .collect()
+            for_roles(&bound, joined(terms, &BinaryOperator::Or), options).into_iter().collect()
         }))
         .collect();
 
@@ -750,7 +749,7 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
     // When a permissive condition is constantly true for every role, the OR of
     // all permissive conditions is true, so no permissive conjunct is needed.
     if !open.is_every()
-        && let Some(admits) = joined_in_order(permissive, &BinaryOperator::Or, options)
+        && let Some(admits) = joined(permissive, &BinaryOperator::Or)
     {
         conjuncts.push(if restrictive.is_empty() {
             admits
@@ -760,8 +759,13 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
     }
     conjuncts.extend(restrictive);
 
-    let predicate = joined_in_order(conjuncts, &BinaryOperator::And, options)
-        .map_or(PolicyPredicate::AllowAll, |predicate| PolicyPredicate::Expr(Box::new(predicate)));
+    let predicate = joined(conjuncts, &BinaryOperator::And).map_or(
+        PolicyPredicate::AllowAll,
+        |mut predicate| {
+            keep_operand_order(&mut predicate, options);
+            PolicyPredicate::Expr(Box::new(predicate))
+        },
+    );
     Ok((predicate, (!denied.is_none()).then_some(denied)))
 }
 
@@ -890,7 +894,7 @@ fn translate_term<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// `conditions` joined by `op`, `None` where there is none.
-fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
+pub(crate) fn joined(conditions: Vec<Expr>, op: &BinaryOperator) -> Option<Expr> {
     conditions.into_iter().reduce(|left, right| {
         Expr::BinaryOp { left: Box::new(left), op: op.clone(), right: Box::new(right) }
     })
@@ -3019,7 +3023,7 @@ impl<DB: sql_traits::traits::DatabaseLike> OwnerWrite<'_, DB> {
             RLS_VIOLATION.to_string()
         };
         let written = self.written.take();
-        let after = self.refuse(written, violation([check, read_back]), &message, options);
+        let after = self.refuse(written, violation([check, read_back], options), &message, options);
         Ok((before.into_iter().collect(), after.into_iter().collect()))
     }
 
@@ -3208,11 +3212,13 @@ pub(crate) fn locking_read_rows<DB: sql_traits::traits::DatabaseLike>(
         (PolicyPredicate::DenyAll, _) | (_, None) => PolicyPredicate::DenyAll,
         (PolicyPredicate::AllowAll, Some(update)) => PolicyPredicate::Expr(update),
         (PolicyPredicate::Expr(select), Some(update)) => {
-            PolicyPredicate::Expr(Box::new(Expr::BinaryOp {
+            let mut both = Expr::BinaryOp {
                 left: Box::new(Expr::Nested(select)),
                 op: BinaryOperator::And,
                 right: Box::new(Expr::Nested(update)),
-            }))
+            };
+            keep_operand_order(&mut both, options);
+            PolicyPredicate::Expr(Box::new(both))
         }
     };
     let grants = RoleTable::acting(table, schema, options)?;
@@ -3594,12 +3600,14 @@ enum Violation {
 
 impl Violation {
     /// The rows violating `self` or `other`.
-    fn or(self, other: Self) -> Self {
+    fn or(self, other: Self, options: &Pg2SqliteOptions) -> Self {
         match (self, other) {
             (Self::Every, _) | (_, Self::Every) => Self::Every,
             (Self::Rows(None), rows) | (rows, Self::Rows(None)) => rows,
             (Self::Rows(Some(left)), Self::Rows(Some(right))) => {
-                Self::Rows(Some(Box::new(Expr::BinaryOp { left, op: BinaryOperator::Or, right })))
+                let mut either = Expr::BinaryOp { left, op: BinaryOperator::Or, right };
+                keep_operand_order(&mut either, options);
+                Self::Rows(Some(Box::new(either)))
             }
         }
     }
@@ -3624,7 +3632,10 @@ impl Violation {
 
 /// A predicate appearing twice, as a `FOR ALL USING (p)` policy's check and
 /// read-back do, is tested once.
-fn violation(predicates: impl IntoIterator<Item = PolicyPredicate>) -> Violation {
+fn violation(
+    predicates: impl IntoIterator<Item = PolicyPredicate>,
+    options: &Pg2SqliteOptions,
+) -> Violation {
     let mut failing = Vec::new();
     for predicate in predicates {
         match predicate {
@@ -3638,18 +3649,10 @@ fn violation(predicates: impl IntoIterator<Item = PolicyPredicate>) -> Violation
             }
         }
     }
-    Violation::Rows(
-        failing
-            .into_iter()
-            .reduce(|left, right| {
-                Expr::BinaryOp {
-                    left: Box::new(left),
-                    op: BinaryOperator::Or,
-                    right: Box::new(right),
-                }
-            })
-            .map(Box::new),
-    )
+    Violation::Rows(joined(failing, &BinaryOperator::Or).map(|mut failing| {
+        keep_operand_order(&mut failing, options);
+        Box::new(failing)
+    }))
 }
 
 /// The `INSTEAD OF UPDATE` statement refusing an updated row that fails
@@ -3661,7 +3664,7 @@ fn new_row_guard(
     using: Option<Expr>,
     options: &Pg2SqliteOptions,
 ) -> Option<Statement> {
-    let violation = match violation([Some(check), read_back].into_iter().flatten()) {
+    let violation = match violation([Some(check), read_back].into_iter().flatten(), options) {
         Violation::Every => None,
         Violation::Rows(None) => return None,
         Violation::Rows(Some(violation)) => {
@@ -3753,9 +3756,14 @@ fn generate_insert_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     } else {
         let (WriteGuard { check, read_back, items, .. }, judged) =
             build_backing_guard(&rows, GuardKind::Insert, table, schema, options, emit)?;
-        let unforwarded = violation(read_back)
+        let unforwarded = violation(read_back, options)
             .restricted_to(marks.then(|| super::reentry::not_forwarding(&marker)));
-        (violation([check]).or(unforwarded), items, judged, RLS_VIOLATION.to_string())
+        (
+            violation([check], options).or(unforwarded, options),
+            items,
+            judged,
+            RLS_VIOLATION.to_string(),
+        )
     };
     let condition = match failing {
         Violation::Every => Some(write_guard_condition_expr(None, options)),
@@ -3912,14 +3920,18 @@ fn generate_update_check_trigger_sql<DB: sql_traits::traits::DatabaseLike>(
     let checks = [Some(check), read_back].into_iter().flatten();
     let (written, stored) = match judged {
         Judged::Written => (Some(checks), None),
-        Judged::Stored => (None, Some(violation(checks))),
+        Judged::Stored => (None, Some(violation(checks, options))),
     };
     let written = written.into_iter().flatten();
     // The existing row answers to the policies of the caller's statement.
     let existing = [Some(using), visible].into_iter().flatten();
     let violation = match unmarked_after(MaintainedEvent::Update) {
-        None => violation(existing.chain(written)),
-        Some(unmarked) => violation(existing).restricted_to(Some(unmarked)).or(violation(written)),
+        None => violation(existing.chain(written), options),
+        Some(unmarked) => {
+            violation(existing, options)
+                .restricted_to(Some(unmarked))
+                .or(violation(written, options), options)
+        }
     };
     let before = match violation.restricted_to(unmarked_after(MaintainedEvent::Insert)) {
         Violation::Every => Some(None),
