@@ -2482,14 +2482,17 @@ fn read_backing_tables<DB: sql_traits::traits::DatabaseLike>(
         }
     }
     super::unbound_rows::name_declared_columns(translated, schema, options)?;
-    let flow = walk_relations_mut(translated, |relation| {
-        let backing = match helper.security_mode() {
+    let backing = |relation: &ObjectName| {
+        match helper.security_mode() {
             FunctionSecurity::Definer => backing_name(helper, owner, relation, schema, options),
             FunctionSecurity::Invoker => {
                 invoked_backing_name(helper, owner, relation, schema, options)
             }
-        };
-        match backing {
+        }
+    };
+    super::target_alias::hold_names(translated, |relation| Ok(backing(relation)?.is_some()))?;
+    let flow = walk_relations_mut(translated, |relation| {
+        match backing(relation) {
             Ok(Some(backing)) => {
                 *relation = backing;
                 ControlFlow::Continue(())

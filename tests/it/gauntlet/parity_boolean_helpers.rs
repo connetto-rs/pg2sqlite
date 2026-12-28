@@ -114,7 +114,31 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   )
 $$;
 
+CREATE FUNCTION authz.archived_by_table_name(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.resources
+    WHERE resources.id = resource AND resources.archived_at IS NOT NULL
+  )
+$$;
+
 CREATE SCHEMA authz_private;
+
+CREATE FUNCTION authz_private.has_archived_parent_by_name(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SET search_path = '' AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.resource_parents
+    WHERE resource_parents.id = resource AND EXISTS (
+      SELECT 1 FROM public.resources
+      WHERE resources.id = resource_parents.parent_id AND resources.archived_at IS NOT NULL
+    )
+  )
+$$;
+
+CREATE FUNCTION authz.has_archived_parent_by_name(resource UUID) RETURNS BOOLEAN
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT authz_private.has_archived_parent_by_name(resource)
+$$;
 
 CREATE FUNCTION authz_private.has_archived_parent(resource UUID) RETURNS BOOLEAN
 LANGUAGE sql STABLE SET search_path = '' AS $$
@@ -171,6 +195,9 @@ ALTER FUNCTION authz.is_archived_privately(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz.is_kept(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz.is_under_archived_parent(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz_private.has_archived_parent(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz.archived_by_table_name(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz.has_archived_parent_by_name(UUID) OWNER TO archive_owner;
+ALTER FUNCTION authz_private.has_archived_parent_by_name(UUID) OWNER TO archive_owner;
 ALTER FUNCTION authz_private.is_archived(UUID, TEXT) OWNER TO archive_owner;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz_private FROM PUBLIC;
@@ -189,7 +216,7 @@ CREATE POLICY ownables_read ON ownables FOR SELECT TO app USING (false);
 /// answers `NULL` for the `NULL` argument, where its body would answer true,
 /// and a body may name a relation as the translation names the arguments it
 /// reads.
-const READS: [&str; 16] = [
+const READS: [&str; 18] = [
     "NOT authz.is_archived(id)",
     "authz.is_archived(id)",
     "NOT authz.has_archived_ancestor(id)",
@@ -200,6 +227,8 @@ const READS: [&str; 16] = [
     "authz.is_live(id)",
     "authz.archived_by_query_name(id)",
     "authz.archived_by_alias(id)",
+    "authz.archived_by_table_name(id)",
+    "authz.has_archived_parent_by_name(id)",
     "authz.has_archived_parent(id)",
     "NOT authz.has_archived_parent(id)",
     "authz.is_archived_privately(id)",
@@ -209,13 +238,14 @@ const READS: [&str; 16] = [
 ];
 
 /// The predicates an insert policy over `ownables` holds.
-const WRITES: [&str; 6] = [
+const WRITES: [&str; 7] = [
     "NOT authz.is_archived(project_id)",
     "authz.is_archived(project_id)",
     "NOT authz.has_archived_ancestor(project_id) AND NOT authz.is_archived(id)",
     "authz.has_archived_parent(project_id)",
     "NOT authz.has_archived_parent(project_id)",
     "authz.has_archived_ancestor(project_id)",
+    "NOT authz.archived_by_table_name(project_id)",
 ];
 
 /// Each resource, by the last two hex digits of its id, and whether it is
