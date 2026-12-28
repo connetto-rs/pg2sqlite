@@ -1,7 +1,5 @@
 //! Submodule defining a set of translation options.
 
-pub use pg2sqlite_runtime::JsonbFunctions;
-
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 

@@ -34,8 +34,5 @@ fn view_with_exists_subquery() {
 /// Translates `pg` with default options and executes every emitted statement
 /// against an in-memory SQLite connection.
 fn apply_translated_pg(pg: &str) {
-    helpers::execute_all(
-        pg,
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    );
+    helpers::execute_all(pg, &Pg2SqliteOptions::default());
 }

@@ -111,13 +111,7 @@ impl crate::traits::translator::TranslatorWithContext for Query {
                 None => super::cte::pin_output_names(with, source, scope),
             }
         }
-        let order_by = translate_order_by(
-            query.order_by.as_ref(),
-            query.body.as_ref(),
-            schema,
-            options,
-            emit,
-        )?;
+        let order_by = translate_order_by(query, schema, options, emit)?;
         let (limit_clause, fetch) = forward_translate_limit_and_fetch(
             query.limit_clause.as_ref(),
             query.fetch.as_ref(),
@@ -183,18 +177,23 @@ impl crate::traits::translator::TranslatorWithContext for Query {
 }
 
 fn translate_order_by<DB: sql_traits::traits::DatabaseLike>(
-    order_by: Option<&OrderBy>,
-    body: &SetExpr,
+    query: &Query,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<OrderBy>, crate::errors::Error> {
-    let projection = match body {
-        SetExpr::Select(select) => Some(select.projection.as_slice()),
-        _ => None,
+    let projection = if let SetExpr::Select(select) = query.body.as_ref() {
+        Some(select.projection.as_slice())
+    } else {
+        crate::impls::jsonb::reject_order_by_output(query, schema, options)?;
+        None
     };
     crate::impls::shared_helpers::translate_order_by_clause::<Forward, DB>(
-        order_by, projection, schema, options, emit,
+        query.order_by.as_ref(),
+        projection,
+        schema,
+        options,
+        emit,
     )
 }
 
@@ -795,7 +794,7 @@ fn try_translate_distinct_on_query<DB: sql_traits::traits::DatabaseLike>(
             crate::impls::interval::keys::position_key(
                 expression,
                 Some(&select.projection),
-                false,
+                crate::impls::interval::keys::Position::Partition,
                 args.schema,
                 args.options,
                 emit,

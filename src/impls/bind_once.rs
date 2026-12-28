@@ -101,6 +101,12 @@ pub(crate) fn bound<const N: usize>(
     ))))
 }
 
+/// True when `expr` calls an aggregate or a window function, which a bound
+/// operand would evaluate over its own single row.
+pub(crate) fn holds_aggregate_or_window(expr: &Expr) -> bool {
+    holds(expr, Held::AggregateOrWindow)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     AggregateOrWindow,

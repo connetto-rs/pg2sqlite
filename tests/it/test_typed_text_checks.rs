@@ -9,7 +9,7 @@
 use diesel::{prelude::*, result::DatabaseErrorKind, sqlite::SqliteConnection};
 use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{apply_translated_ddl, jsonb_functions};
+use crate::helpers::apply_translated_ddl;
 
 diesel::table! {
     typed (id) {
@@ -19,8 +19,7 @@ diesel::table! {
 }
 
 fn text_uuid_options() -> Pg2SqliteOptions {
-    jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_uuid_representation(UuidRepresentation::Text)
+    Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text)
 }
 
 /// A replica holding `typed (id, v <data_type>)`.

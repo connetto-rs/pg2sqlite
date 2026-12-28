@@ -1585,11 +1585,11 @@ fn classify_path_text(text: String) -> JsonPathElement {
 }
 
 /// PostgreSQL's `#>` and `#>>`, read into SQLite's `->` chains by
-/// [`json_path_chain`], with `#>>` handing the value to the registered text
-/// function, as `->>` does.
+/// [`json_path_chain`], with `#>>` reading the text of the value as `->>`
+/// does.
 ///
-/// The empty path is the document itself: the operand for `#>`, and the text
-/// function over the operand for `#>>`. A path with a NULL element answers
+/// The empty path is the document itself: the operand for `#>`, and the
+/// operand's text for `#>>`. A path with a NULL element answers
 /// NULL, as PostgreSQL 18.7 does whatever the document holds.
 fn translate_json_path_operator<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
@@ -1625,7 +1625,13 @@ fn translate_json_path_operator<DB: sql_traits::traits::DatabaseLike>(
         json_path_chain(operator, left, elements, schema, options, emit)?
     };
     if text_form {
-        return crate::impls::jsonb::extracted_text(value, options, &format_args!("`{operator}`"));
+        return crate::impls::jsonb::extracted_text(
+            &format_args!("{left} {operator} {right}"),
+            value,
+            true,
+            options,
+            emit,
+        );
     }
     Ok(value)
 }
@@ -1640,22 +1646,27 @@ fn translate_json_path_operator<DB: sql_traits::traits::DatabaseLike>(
 ///
 /// # Errors
 ///
-/// As [`json_path_chain`], and refuses the `_text` forms when
-/// `with_jsonb_functions` names no functions.
+/// As [`json_path_chain`] and, for the `_text` forms,
+/// [`extracted_text`](crate::impls::jsonb::extracted_text).
 pub(crate) fn translate_json_extract_path<DB: sql_traits::traits::DatabaseLike>(
     function: &str,
     document: &Expr,
-    elements: &[&str],
+    keys: &[&str],
     text_form: bool,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
-    let elements =
-        elements.iter().map(|element| classify_path_text((*element).to_owned())).collect();
+    let elements = keys.iter().map(|element| classify_path_text((*element).to_owned())).collect();
     let value = json_path_chain(function, document, elements, schema, options, emit)?;
     if text_form {
-        return crate::impls::jsonb::extracted_text(value, options, &format_args!("`{function}`"));
+        return crate::impls::jsonb::extracted_text(
+            &format_args!("{function}({document}, '{}')", keys.join("', '")),
+            value,
+            true,
+            options,
+            emit,
+        );
     }
     Ok(value)
 }
@@ -4076,7 +4087,13 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             if *op == BinaryOperator::Arrow {
                 return Ok(json);
             }
-            return crate::impls::jsonb::extracted_text(json, options, &"`->>`");
+            return crate::impls::jsonb::extracted_text(
+                &format_args!("{left} ->> {right}"),
+                json,
+                true,
+                options,
+                emit,
+            );
         }
     }
 
@@ -4937,7 +4954,7 @@ impl crate::traits::translator::TranslatorWithContext for Expr {
         let typed = crate::impls::scope_context::typed_beside_operands(self, schema, options);
         let expression = typed.as_ref().unwrap_or(self);
         let translated = expression.translate_unfinished(schema, options, emit)?;
-        crate::impls::jsonb::finish(expression, translated, schema, options)
+        crate::impls::jsonb::finish(expression, translated, schema, options, emit)
     }
 }
 
@@ -4976,7 +4993,7 @@ impl TranslateUnfinished for Expr {
             return Err(trigger_row.refusal());
         }
         reject_unstored_vector_reference(self, schema, options)?;
-        if let Some(read) = session_variable::translate_expr_read(self, schema, options)? {
+        if let Some(read) = session_variable::translate_expr_read(self, schema, options, emit)? {
             return Ok(read);
         }
         if let Some(rewritten) = crate::impls::enum_type::rewrite(self, schema, options)? {
@@ -5145,7 +5162,7 @@ impl TranslateUnfinished for Expr {
                     // and numeric paths, since the pattern decides the shape
                     // rather than the type written over it.
                     if let Some(paired) =
-                        session_variable::translate_cast(expr, data_type, schema, options)?
+                        session_variable::translate_cast(expr, data_type, schema, options, emit)?
                     {
                         return Ok(paired);
                     }

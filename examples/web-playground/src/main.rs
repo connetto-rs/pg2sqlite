@@ -239,7 +239,6 @@ fn run_translate(mut state: AppState, pg_sql: &str, opts: &state::WebOptions) {
             let apply_result = db::reopen(
                 opts.role_function(),
                 &session_var_funcs,
-                opts.replica_functions,
                 &output.functions,
             )
             .and_then(|()| db::run_script(&output.sqlite_sql));

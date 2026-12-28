@@ -485,7 +485,7 @@ const TRANSLATOR_REFUSALS: &[(&str, &str)] = &[
 #[test]
 fn reverse_output_runs_in_postgres() {
     let schema = build_schema();
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let mut conn = fresh_database();
     apply(conn.connection(), SCHEMA_DDL).expect("schema applied to fresh database");
 
@@ -613,10 +613,10 @@ fn a_reversed_session_variable_runs_in_postgres() {
     let mut connection = fresh_database();
     apply(connection.connection(), SCHEMA_DDL).expect("schema applied to fresh database");
 
-    let untyped = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
+    let untyped = Pg2SqliteOptions::default()
         .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
         .with_deployment(deployment([], [caller("app.user_id", "text")]));
-    let typed = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
+    let typed = Pg2SqliteOptions::default()
         .with_session_variable(SessionVariableMapping::new("app.user_id", "app_user_id"))
         .with_deployment(deployment([], [caller("app.user_id", "uuid")]));
 
@@ -679,7 +679,7 @@ struct MaybeInteger {
 #[test]
 fn the_reverse_of_unicode_agrees_with_sqlite_on_the_empty_string() {
     let schema = build_schema();
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let pg_sql = Pg2Sqlite::default()
         .reverse_sql("SELECT unicode('') AS val", &schema, &options)
         .expect("unicode reverses")
@@ -742,7 +742,6 @@ fn stored_pair(
         .expect("the fixture translates")
         .into_vec();
     let mut sqlite = SqliteConnection::establish(":memory:").expect("SQLite opens");
-    crate::helpers::jsonb_functions::register(&mut sqlite);
     for statement in &replica {
         sql_query(statement).execute(&mut sqlite).expect("the emitted fixture applies");
     }
@@ -761,7 +760,7 @@ fn stored_pair(
 
 /// Options naming both storage representations `stored` needs.
 fn stored_options() -> Pg2SqliteOptions {
-    crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
         .with_uuid_representation(pg2sqlite::prelude::UuidRepresentation::Blob)
         .with_array_representation(pg2sqlite::prelude::ArrayRepresentation::Json)
 }

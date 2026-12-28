@@ -2,15 +2,12 @@
 #![no_std]
 
 extern crate alloc;
-// The `Arbitrary` derive names `std`, and the diesel authorizer keeps its
-// last refusal behind a `std` mutex.
-#[cfg(any(feature = "arbitrary", feature = "diesel"))]
+// The diesel authorizer keeps its last refusal behind a `std` mutex.
+#[cfg(feature = "diesel")]
 extern crate std;
 
 mod helper_function;
-mod jsonb;
 pub mod statement_refusals;
 pub mod write_guard;
 
 pub use helper_function::HelperFunction;
-pub use jsonb::JsonbFunctions;

@@ -1,93 +1,236 @@
-//! `jsonb` on the replica, stored as the text PostgreSQL prints for it and
-//! compared under the collation the host registers.
+//! `jsonb` on the replica, stored as text.
 //!
-//! A literal becomes that text during translation. Every other value reaching
-//! a `jsonb` position goes through the canonicalising function the host names
-//! with [`with_jsonb_functions`](Pg2SqliteOptions::with_jsonb_functions), and
-//! carries the collation, which orders and equates canonical texts as
-//! `jsonb`'s btree operator class does. A `jsonb` column declares the
-//! collation, so SQLite applies it to everything that compares the column.
+//! A literal becomes the text PostgreSQL prints for it during translation. A
+//! cast or bound value is the text SQLite's `json` answers, which keeps the
+//! order of the keys, duplicate keys and the spelling of numbers. Two
+//! documents compare as that text, and SQLite has no form of `jsonb`'s order.
 
-use sqlparser::ast::{BinaryOperator, DataType, Expr, Ident, ObjectName, Value, ValueWithSpan};
+use sql_traits::traits::DatabaseLike;
+use sql_values::postgres::PgJsonb;
+use sqlparser::ast::{
+    BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, InTarget, OrderByKind, Query, SelectItem, SetExpr, Value, ValueWithSpan,
+    helpers::attached_token::AttachedToken,
+};
+use sqlparser_expr_eval::syntax::unnest;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        expression_type::type_name,
-        function_helpers::{simple_function_expr, single_quoted_literal, string_literal},
-        object_name::last_ident_value_or_display,
-        shared_helpers::is_default_keyword,
+        bind_once::{bound, holds_aggregate_or_window, is_atomic},
+        expression_type::{query_output_type_name, type_name},
+        function_helpers::{
+            is_function_named, simple_function_expr, single_quoted_literal, string_literal,
+        },
+        interval::keys::output_position,
+        object_name::last_ident,
+        replay::{calls_replay, reject_duplicated_operand},
+        shared_helpers::{function_argument_exprs, is_default_keyword},
+        sqlite_functions::classify,
     },
     options::TranslationContext,
-    prelude::Pg2SqliteOptions,
-    traits::JsonbFunctions,
+    warnings::{DowngradeLocation, TranslationWarning, WarningSink},
 };
 
-/// The collation SQLite compares bytes under.
-const BINARY: &str = "BINARY";
+/// SQLite's functions whose answer is a document without whitespace.
+const DOCUMENT_FUNCTIONS: [&str; 11] = [
+    "json",
+    "json_array",
+    "json_group_array",
+    "json_group_object",
+    "json_insert",
+    "json_object",
+    "json_patch",
+    "json_quote",
+    "json_remove",
+    "json_replace",
+    "json_set",
+];
 
-/// The functions and collation `options` names, or the refusal naming the
-/// option, with `construct` saying what needs them.
-///
-/// # Errors
-///
-/// Refuses when `with_jsonb_functions` names none.
-pub(crate) fn functions<'o>(
-    options: &'o Pg2SqliteOptions,
+/// Reports that `text` keeps less of a `jsonb` value than PostgreSQL does.
+fn warn<DB: DatabaseLike>(
     construct: &str,
-) -> Result<&'o JsonbFunctions, Error> {
-    named(options, || {
-        format!(
-            "{construct} is jsonb, which the replica stores as the text PostgreSQL prints for \
-             it and compares under jsonb's own order, so `'1.0'::jsonb = '1'::jsonb` holds. \
-             That takes a SQLite function bringing a text to that form and a collation \
-             comparing two of them."
-        )
-    })
+    text: &dyn core::fmt::Display,
+    to: &str,
+    reason: &str,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) {
+    emit(TranslationWarning::LossyDowngrade {
+        construct: construct.to_string(),
+        from: "JSONB".to_string(),
+        to: to.to_string(),
+        location: DowngradeLocation::Expression {
+            object: options.declared_object(),
+            text: text.to_string(),
+        },
+        reason: reason.to_string(),
+    });
 }
 
-/// The functions and collation `options` names, or the refusal opening with
-/// `need` and closing with how to name them.
-fn named(
-    options: &Pg2SqliteOptions,
-    need: impl FnOnce() -> String,
-) -> Result<&JsonbFunctions, Error> {
-    options.get_jsonb_functions().ok_or_else(|| {
-        Error::forward_refusal(format!(
-            "{} Register the jsonb functions and collation on the connection, with \
-             `JsonbFunctions::register` under the `diesel` feature, and name them with \
-             `with_jsonb_functions(...)`.",
-            need()
-        ))
-    })
+/// Reports a `jsonb` value, `text`, whose keys and numbers the translation
+/// cannot see.
+pub(crate) fn warn_of_unseen_value<DB: DatabaseLike>(
+    text: &dyn core::fmt::Display,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) {
+    warn(
+        "jsonb value",
+        text,
+        "JSON text",
+        "PostgreSQL orders the keys, keeps the last of duplicate keys and prints a number as \
+         numeric does. SQLite keeps the keys and the numbers as they are written, so 1e2 stays 1e2 \
+         and a duplicate key stays twice.",
+        options,
+        emit,
+    );
 }
 
-/// The text `->>` and `#>>` extract from `json`, the value SQLite's `->`
-/// reads, through the registered text function, with `construct` saying
-/// what extracts it.
+/// Reports a text read from a `jsonb` value by `read`.
+fn warn_of_text<DB: DatabaseLike>(
+    read: &dyn core::fmt::Display,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) {
+    warn(
+        "jsonb text",
+        read,
+        "JSON text",
+        "PostgreSQL prints an object or an array with a space after each comma and colon, and \
+         SQLite's JSON functions print none.",
+        options,
+        emit,
+    );
+}
+
+/// The text `->>` and `#>>` extract from `value`, a document SQLite reads, and
+/// `read` the source that extracts it.
 ///
-/// SQLite's `->>` answers a number as an integer or a real and a boolean as
-/// 1 or 0, where PostgreSQL answers the text the value prints.
+/// SQLite's `->>` answers a number as an integer or a real and a boolean as 1
+/// or 0, where PostgreSQL answers the text the value prints, so only a string
+/// is read through it.
 ///
 /// # Errors
 ///
-/// Refuses when `with_jsonb_functions` names no functions.
-pub(crate) fn extracted_text(
-    json: Expr,
-    options: &Pg2SqliteOptions,
-    construct: &dyn core::fmt::Display,
+/// Refuses a `value` that may answer something else each time it is read.
+pub(crate) fn extracted_text<DB: DatabaseLike>(
+    read: &dyn core::fmt::Display,
+    value: Expr,
+    nested_documents: bool,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
-    let functions = named(options, || {
-        format!(
-            "{construct} extracts text from a JSON value, which PostgreSQL answers as the text \
-             the value prints, so `'{{\"a\": 7}}'::jsonb ->> 'a'` is the text '7' and `true` \
-             reads as 'true'. SQLite's ->> answers them as the integers 7 and 1, so the replica \
-             reads the value through a SQLite function answering PostgreSQL's text."
-        )
-    })?;
-    Ok(simple_function_expr(&functions.text, vec![json], None))
+    if nested_documents {
+        warn_of_text(read, options, emit);
+    }
+    if is_arrow_chain(&value) {
+        return Ok(text_of(&value));
+    }
+    if !calls_replay(&value, options) {
+        return Err(reject_duplicated_operand(&read.to_string(), &value));
+    }
+    if options.allows_subqueries() && !holds_aggregate_or_window(&value) {
+        return bound([value], |[value]| Ok(text_of(value)));
+    }
+    Ok(text_of(&value))
+}
+
+/// Whether `value` reads keys written out of a column or a literal, which
+/// costs little to repeat.
+fn is_arrow_chain(value: &Expr) -> bool {
+    match value {
+        Expr::BinaryOp { left, op: BinaryOperator::Arrow, right } => {
+            is_atomic(right) && is_arrow_chain(left)
+        }
+        other => is_atomic(other),
+    }
+}
+
+/// `CASE json_type(<value>) WHEN 'text' THEN <value ->> '$'> ELSE
+/// NULLIF(<value>, 'null') END`.
+fn text_of(value: &Expr) -> Expr {
+    let string = match value {
+        Expr::BinaryOp { left, op: BinaryOperator::Arrow, right } => {
+            Expr::BinaryOp {
+                left: left.clone(),
+                op: BinaryOperator::LongArrow,
+                right: right.clone(),
+            }
+        }
+        _ => {
+            Expr::BinaryOp {
+                left: Box::new(value.clone()),
+                op: BinaryOperator::LongArrow,
+                right: Box::new(string_literal(ROOT)),
+            }
+        }
+    };
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: Some(Box::new(simple_function_expr("json_type", vec![value.clone()], None))),
+        conditions: vec![CaseWhen { condition: string_literal("text"), result: string }],
+        else_result: Some(Box::new(simple_function_expr(
+            "NULLIF",
+            vec![value.clone(), string_literal("null")],
+            None,
+        ))),
+    }
+}
+
+/// SQLite's path to the document itself.
+const ROOT: &str = "$";
+
+/// The document whose text [`extracted_text`] reads in `expr`, and the key it
+/// reads it at, `None` for the document's own text. Answers `None` for any
+/// other expression.
+pub(crate) fn extracted_document(expr: &Expr) -> Option<(Expr, Option<Expr>)> {
+    let (text, operand) = match expr {
+        Expr::Subquery(query) => {
+            let (text, operand) = bound_operand(query)?;
+            (text, Some(operand))
+        }
+        other => (other, None),
+    };
+    let Expr::Case { operand: Some(kind), .. } = text else { return None };
+    let Expr::Function(Function { args: FunctionArguments::List(list), .. }) = &**kind else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = list.args.as_slice() else {
+        return None;
+    };
+    if text_of(value) != *text {
+        return None;
+    }
+    Some(match operand.unwrap_or(value) {
+        Expr::BinaryOp { left, op: BinaryOperator::Arrow, right } => {
+            ((**left).clone(), Some((**right).clone()))
+        }
+        document => (document.clone(), None),
+    })
+}
+
+/// The expression and the operand of the scalar subquery [`bound`] builds over
+/// one operand.
+fn bound_operand(query: &Query) -> Option<(&Expr, &Expr)> {
+    let SetExpr::Select(select) = &*query.body else { return None };
+    let ([SelectItem::UnnamedExpr(form)], [from]) =
+        (select.projection.as_slice(), select.from.as_slice())
+    else {
+        return None;
+    };
+    let sqlparser::ast::TableFactor::Derived { subquery, .. } = &from.relation else {
+        return None;
+    };
+    let SetExpr::Select(operands) = &*subquery.body else { return None };
+    let [SelectItem::ExprWithAlias { expr: operand, .. }] = operands.projection.as_slice() else {
+        return None;
+    };
+    let rebuilt = bound([operand.clone()], |_| Ok(form.clone())).ok()?;
+    matches!(&rebuilt, Expr::Subquery(rebuilt) if **rebuilt == *query).then_some((form, operand))
 }
 
 /// The text PostgreSQL prints for the `jsonb` document `text`.
@@ -96,12 +239,31 @@ pub(crate) fn extracted_text(
 ///
 /// Refuses a text `jsonb` does not read, with PostgreSQL's message.
 pub(crate) fn canonical_text(text: &str) -> Result<String, Error> {
-    JsonbFunctions::canonical_text(text).map_err(|error| {
+    PgJsonb::parse(text).map(|document| document.to_string()).map_err(|error| {
         Error::forward_refusal(format!(
             "{text} is not a jsonb document: PostgreSQL answers `{error}`, so the statement fails \
              there."
         ))
     })
+}
+
+/// The text `json` answers for `canonical`, a text PostgreSQL prints for a
+/// `jsonb` document.
+fn minified(canonical: &str) -> String {
+    let (mut in_string, mut escaped) = (false, false);
+    canonical
+        .chars()
+        .filter(|&character| {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = !in_string,
+                ' ' => return in_string,
+                _ => {}
+            }
+            true
+        })
+        .collect()
 }
 
 /// `value` as PostgreSQL's assignment into a `jsonb` column takes it, a cast
@@ -110,7 +272,7 @@ pub(crate) fn canonical_text(text: &str) -> Result<String, Error> {
 ///
 /// A literal and `NULL` are left for the column's own conversion, which reads
 /// them during translation, and so is `DEFAULT`.
-pub(crate) fn assignment_cast<DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn assignment_cast<DB: DatabaseLike>(
     value: &Expr,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
@@ -121,7 +283,7 @@ pub(crate) fn assignment_cast<DB: sql_traits::traits::DatabaseLike>(
     };
     (!as_written).then(|| {
         Expr::Cast {
-            kind: sqlparser::ast::CastKind::Cast,
+            kind: CastKind::Cast,
             expr: Box::new(value.clone()),
             data_type: DataType::JSONB,
             format: None,
@@ -130,7 +292,7 @@ pub(crate) fn assignment_cast<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Whether `expr` settles on the `jsonb` type.
-pub(crate) fn is_jsonb_typed<DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn is_jsonb_typed<DB: DatabaseLike>(
     expr: &Expr,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
@@ -141,98 +303,379 @@ pub(crate) fn is_jsonb_typed<DB: sql_traits::traits::DatabaseLike>(
         .is_some_and(|name| name.eq_ignore_ascii_case("jsonb"))
 }
 
-/// `expr` under `collation`, parenthesised so an operator around it reads the
-/// collated value.
-fn collated(expr: Expr, collation: &str) -> Expr {
-    Expr::Nested(Box::new(Expr::Collate {
-        expr: Box::new(expr),
-        collation: ObjectName::from(vec![Ident::new(collation)]),
-    }))
+/// `translated`, the translation of `source`, as the replica holds a `jsonb`
+/// value and compares two of them.
+///
+/// # Errors
+///
+/// Refuses what orders two `jsonb` values, and the comparisons that read a
+/// `jsonb` value out of rows or an array the translation cannot reach.
+pub(crate) fn finish<DB: DatabaseLike>(
+    source: &Expr,
+    translated: Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let is_jsonb = |side: &Expr| is_jsonb_typed(side, schema, options);
+    match source {
+        Expr::BinaryOp {
+            left,
+            op:
+                op @ (BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq),
+            right,
+        } if is_jsonb(left) || is_jsonb(right) => {
+            if !matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) {
+                return Err(order_refusal(source));
+            }
+            compared(source, translated, options, emit)
+        }
+        Expr::Between { expr, low, high, .. } if [expr, low, high].iter().any(|e| is_jsonb(e)) => {
+            Err(order_refusal(source))
+        }
+        Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right)
+            if is_jsonb(left) || is_jsonb(right) =>
+        {
+            compared(source, translated, options, emit)
+        }
+        Expr::In { expr, target: InTarget::List(items), .. }
+            if is_jsonb(expr) || items.iter().any(is_jsonb) =>
+        {
+            compared(source, translated, options, emit)
+        }
+        Expr::In { expr, target: InTarget::Subquery(query), .. }
+            if is_jsonb(expr) || answers_jsonb(query, 0, schema, options) =>
+        {
+            compared(source, translated, options, emit)
+        }
+        Expr::AnyOp { left, compare_op, .. } | Expr::AllOp { left, compare_op, .. }
+            if is_jsonb(left) =>
+        {
+            if matches!(compare_op, BinaryOperator::Eq | BinaryOperator::NotEq) {
+                return compared(source, translated, options, emit);
+            }
+            Err(order_refusal(source))
+        }
+        Expr::Case { operand: Some(operand), conditions, .. }
+            if is_jsonb(operand) || conditions.iter().any(|arm| is_jsonb(&arm.condition)) =>
+        {
+            compared(source, translated, options, emit)
+        }
+        Expr::Function(call) => finished_call(source, call, translated, schema, options, emit),
+        Expr::Cast { expr, data_type, .. } => {
+            let from_jsonb = is_jsonb(expr);
+            if from_jsonb && is_text_type(data_type, schema) && !is_document_literal(expr) {
+                warn_of_text(source, options, emit);
+            }
+            if from_jsonb
+                || matches!(
+                    translated,
+                    Expr::Value(ValueWithSpan {
+                        value: Value::Null | Value::SingleQuotedString(_),
+                        ..
+                    })
+                )
+                || !is_jsonb(source)
+            {
+                return Ok(translated);
+            }
+            warn_of_unseen_value(source, options, emit);
+            Ok(document_text(translated))
+        }
+        _ => Ok(translated),
+    }
 }
 
-/// Whether `expr` already carries `collation`.
-fn is_collated(expr: &Expr, collation: &str) -> bool {
-    match expr {
-        Expr::Nested(inner) => is_collated(inner, collation),
-        Expr::Collate { collation: carried, .. } => {
-            last_ident_value_or_display(carried).eq_ignore_ascii_case(collation)
+/// `translated`, the translation of the call `source`, refusing an order over
+/// `jsonb`, comparing the operands of `NULLIF`, reporting the calls that place
+/// a key where SQLite does, and bringing the answer of a function the caller
+/// registers to the text `json` answers.
+///
+/// # Errors
+///
+/// As [`finish`].
+fn finished_call<DB: DatabaseLike>(
+    source: &Expr,
+    call: &Function,
+    translated: Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let reads_jsonb = || {
+        function_argument_exprs(&call.args)
+            .iter()
+            .any(|argument| is_jsonb_typed(argument, schema, options))
+    };
+    if (is_function_named(call, "greatest") || is_function_named(call, "least")) && reads_jsonb() {
+        return Err(order_refusal(source));
+    }
+    if is_function_named(call, "nullif") && reads_jsonb() {
+        return compared(source, translated, options, emit);
+    }
+    let adds_keys = is_function_named(call, "jsonb_insert")
+        || is_function_named(call, "jsonb_object")
+        || is_function_named(call, "jsonb_set")
+            && !matches!(
+                function_argument_exprs(&call.args).get(3),
+                Some(Expr::Value(ValueWithSpan { value: Value::Boolean(false), .. }))
+            );
+    if adds_keys {
+        warn_of_unseen_value(source, options, emit);
+        return Ok(translated);
+    }
+    if let Expr::Function(emitted) = &translated
+        && last_ident(&emitted.name)
+            .is_some_and(|name| !classify(&name.value.to_ascii_lowercase()).is_known())
+        && is_jsonb_typed(source, schema, options)
+    {
+        warn_of_unseen_value(source, options, emit);
+        return Ok(document_text(translated));
+    }
+    Ok(translated)
+}
+
+/// Whether the column `query` answers at `position` is `jsonb`.
+fn answers_jsonb<DB: DatabaseLike>(
+    query: &Query,
+    position: usize,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
+    query_output_type_name(query, position, schema, options)
+        .ok()
+        .flatten()
+        .is_some_and(|name| name.eq_ignore_ascii_case("jsonb"))
+}
+
+/// Whether `expr` is a `jsonb` literal, whose text the translation writes.
+fn is_document_literal(expr: &Expr) -> bool {
+    match unnest(expr) {
+        Expr::TypedString(_) => true,
+        Expr::Cast { expr, .. } => {
+            matches!(unnest(expr), Expr::Value(literal)
+            if !matches!(literal.value, Value::Placeholder(_)))
         }
         _ => false,
     }
 }
 
-/// `translated`, the translation of `source`, as the replica holds a `jsonb`
-/// value: a computed or cast `jsonb` passed through the canonicalising
-/// function and carrying the collation, and a `jsonb` value cast to text
-/// carrying `BINARY`, since SQLite keeps a column's collation through a
-/// `CAST`.
-///
-/// A column holds canonical text and declares the collation, so a reference
-/// is left as it is, and so is a parenthesised expression, whose inner one
-/// was finished when it was translated.
-///
-/// # Errors
-///
-/// Refuses a `jsonb` value when no function and collation are named.
-pub(crate) fn finish<DB: sql_traits::traits::DatabaseLike>(
-    source: &Expr,
-    translated: Expr,
-    schema: &DB,
-    options: &TranslationContext<'_, DB>,
-) -> Result<Expr, Error> {
-    // A `jsonb` merge is refused and `jsonb || text` answers text, so a
-    // concatenation chain is never read for its type here.
-    if !matches!(
-        source,
-        Expr::Function(_)
-            | Expr::BinaryOp {
-                op: BinaryOperator::Arrow
-                    | BinaryOperator::HashArrow
-                    | BinaryOperator::HashMinus
-                    | BinaryOperator::Minus,
-                ..
-            }
-            | Expr::Cast { .. }
-            | Expr::TypedString(_)
-            | Expr::Case { .. }
-            | Expr::Subquery(_)
-    ) {
-        return Ok(translated);
-    }
-    if !is_jsonb_typed(source, schema, options) {
-        if let Expr::Cast { expr: inner, data_type, .. } = source
-            && is_text_type(data_type, schema)
-            && is_jsonb_typed(inner, schema, options)
-            && !is_collated(&translated, BINARY)
-        {
-            return Ok(collated(translated, BINARY));
-        }
-        return Ok(translated);
-    }
-    let functions = functions(options, &source.to_string())?;
-    if is_collated(&translated, &functions.collation)
-        || matches!(translated, Expr::Value(ValueWithSpan { value: Value::Null, .. }))
-    {
-        return Ok(translated);
-    }
-    // A literal was brought to its canonical text during translation, a
-    // subquery answers a column or a value finished inside it, and a cast of
-    // a `jsonb` value changes nothing.
-    let canonical = single_quoted_literal(&translated).is_some()
-        || matches!(source, Expr::Subquery(_))
-        || matches!(source, Expr::Cast { expr: inner, .. } if is_jsonb_typed(inner, schema, options));
-    if canonical {
-        return Ok(collated(translated, &functions.collation));
-    }
-    Ok(collated(
-        simple_function_expr(&functions.canonical, vec![translated], None),
-        &functions.collation,
+/// The refusal of `construct`, which orders `jsonb` values.
+pub(crate) fn order_refusal(construct: &dyn core::fmt::Display) -> Error {
+    Error::forward_refusal(format!(
+        "{construct} orders jsonb values, which the replica holds as text. PostgreSQL orders them \
+         by kind, by size and then by value, and SQLite orders the text by its bytes. Order by a \
+         value read out of the document, as (doc ->> 'n')::integer."
     ))
 }
 
-/// Whether a cast to `data_type` answers text, which compares bytewise in
-/// PostgreSQL.
-fn is_text_type<DB: sql_traits::traits::DatabaseLike>(data_type: &DataType, schema: &DB) -> bool {
+/// Refuses `item` as an `ORDER BY` item when it is `jsonb`.
+///
+/// # Errors
+///
+/// The refusal itself.
+pub(crate) fn reject_order_by<DB: DatabaseLike>(
+    item: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<(), Error> {
+    if is_jsonb_typed(item, schema, options) {
+        return Err(order_refusal(&format_args!("ORDER BY {item}")));
+    }
+    Ok(())
+}
+
+/// Refuses an `ORDER BY` of the set operation `query` over a `jsonb` column of
+/// its output, which names the column by position or as its first `SELECT`
+/// does.
+///
+/// # Errors
+///
+/// The refusal itself.
+pub(crate) fn reject_order_by_output<DB: DatabaseLike>(
+    query: &Query,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<(), Error> {
+    let Some(OrderByKind::Expressions(items)) = query.order_by.as_ref().map(|order| &order.kind)
+    else {
+        return Ok(());
+    };
+    let columns = first_projection(&query.body);
+    for item in items {
+        if output_position(&item.expr, columns)
+            .is_some_and(|position| answers_jsonb(query, position, schema, options))
+        {
+            return Err(order_refusal(&format_args!("ORDER BY {}", item.expr)));
+        }
+    }
+    Ok(())
+}
+
+/// The projection of the first `SELECT` of `body`, which names the output of a
+/// set operation.
+fn first_projection(body: &SetExpr) -> &[SelectItem] {
+    match body {
+        SetExpr::Select(select) => &select.projection,
+        SetExpr::Query(query) => first_projection(&query.body),
+        SetExpr::SetOperation { left, .. } => first_projection(left),
+        _ => &[],
+    }
+}
+
+/// `translated`, the translation of the comparison `source`, over the text
+/// `json` answers for each side.
+///
+/// # Errors
+///
+/// Refuses a comparison that reads rows or an array the text cannot be written
+/// around.
+fn compared<DB: DatabaseLike>(
+    source: &Expr,
+    mut translated: Expr,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Result<Expr, Error> {
+    if !compare_documents(&mut translated)? {
+        return Err(Error::forward_refusal(format!(
+            "{source} compares jsonb values as documents, and SQLite would compare the stored \
+             text, whose spacing may differ between two equal documents. List the values, as \
+             doc IN ('1'::jsonb, '2'::jsonb), or select them as one named column."
+        )));
+    }
+    warn(
+        "jsonb comparison",
+        source,
+        "a comparison of JSON text",
+        "PostgreSQL compares the documents, so 1.0 equals 1. The replica compares the text \
+         SQLite's json answers for each side, where a number written another way, another order of \
+         the keys or a duplicate key makes two texts differ.",
+        options,
+        emit,
+    );
+    Ok(translated)
+}
+
+/// Compares the sides of `comparison` as the text `json` answers for them.
+/// Answers `false` for a shape it cannot write that text into.
+///
+/// # Errors
+///
+/// Refuses a literal side `jsonb` does not read.
+fn compare_documents(comparison: &mut Expr) -> Result<bool, Error> {
+    match comparison {
+        Expr::Nested(inner) => return compare_documents(inner),
+        Expr::BinaryOp { left, op: BinaryOperator::Eq | BinaryOperator::NotEq, right }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            compare_side(left)?;
+            compare_side(right)?;
+        }
+        Expr::In { expr, target: InTarget::List(items), .. } => {
+            compare_side(expr)?;
+            items.iter_mut().try_for_each(compare_side)?;
+        }
+        Expr::In { expr, target: InTarget::Subquery(query), .. } => {
+            compare_side(expr)?;
+            return compare_rows(&mut query.body);
+        }
+        Expr::Case { operand: Some(operand), conditions, .. } => {
+            compare_side(operand)?;
+            conditions.iter_mut().try_for_each(|arm| compare_side(&mut arm.condition))?;
+        }
+        Expr::Function(Function { args: FunctionArguments::List(list), .. }) => {
+            for argument in &mut list.args {
+                if let FunctionArg::Unnamed(FunctionArgExpr::Expr(side)) = argument {
+                    compare_side(side)?;
+                }
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// [`compare_side`] of the one column `rows` answers, `false` when it is not
+/// written out.
+///
+/// # Errors
+///
+/// As [`compare_side`].
+fn compare_rows(rows: &mut SetExpr) -> Result<bool, Error> {
+    match rows {
+        SetExpr::Select(select) => {
+            let [SelectItem::UnnamedExpr(column) | SelectItem::ExprWithAlias { expr: column, .. }] =
+                select.projection.as_mut_slice()
+            else {
+                return Ok(false);
+            };
+            compare_side(column)?;
+            Ok(true)
+        }
+        SetExpr::Query(query) => compare_rows(&mut query.body),
+        SetExpr::SetOperation { left, right, .. } => {
+            Ok(compare_rows(left)? && compare_rows(right)?)
+        }
+        SetExpr::Values(values) => {
+            for row in &mut values.rows {
+                row.iter_mut().try_for_each(compare_side)?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Replaces `side` with the text `json` answers for it.
+///
+/// # Errors
+///
+/// Refuses a literal `jsonb` does not read.
+fn compare_side(side: &mut Expr) -> Result<(), Error> {
+    if let Some(text) = single_quoted_literal(side) {
+        *side = string_literal(&minified(&canonical_text(text)?));
+        return Ok(());
+    }
+    let written = core::mem::replace(side, Expr::Value(Value::Null.with_empty_span()));
+    *side = document_text(written);
+    Ok(())
+}
+
+/// The text `json` answers for the translated `value`, which is `value` when
+/// SQLite's JSON functions wrote it.
+pub(crate) fn document_text(value: Expr) -> Expr {
+    if is_document_text(&value) { value } else { simple_function_expr("json", vec![value], None) }
+}
+
+/// Whether the translated `value` answers a document without whitespace.
+fn is_document_text(value: &Expr) -> bool {
+    match value {
+        Expr::Nested(inner) => is_document_text(inner),
+        Expr::Value(literal) => literal.value == Value::Null,
+        Expr::BinaryOp { op: BinaryOperator::Arrow, .. } => true,
+        Expr::Function(call) => {
+            last_ident(&call.name).is_some_and(|name| {
+                DOCUMENT_FUNCTIONS.iter().any(|known| name.value.eq_ignore_ascii_case(known))
+            })
+        }
+        Expr::Case { conditions, else_result, .. } => {
+            conditions
+                .iter()
+                .map(|arm| &arm.result)
+                .chain(else_result.as_deref())
+                .all(is_document_text)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a cast to `data_type` answers text.
+pub(crate) fn is_text_type<DB: DatabaseLike>(data_type: &DataType, schema: &DB) -> bool {
     matches!(
         crate::impls::type_kind::TypeKind::of(
             crate::impls::type_kind::written_type(data_type, schema).as_ref(),
@@ -246,8 +689,8 @@ fn is_text_type<DB: sql_traits::traits::DatabaseLike>(data_type: &DataType, sche
 }
 
 /// A cast to `jsonb`: a literal as the text PostgreSQL prints for it, and
-/// anything else as its own translation, which [`finish`] passes through the
-/// canonicalising function.
+/// anything else as its own translation, which [`finish`] passes through
+/// `json`.
 ///
 /// # Errors
 ///

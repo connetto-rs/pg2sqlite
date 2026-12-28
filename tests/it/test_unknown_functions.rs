@@ -36,7 +36,7 @@ fn translate_parserdb(pg: &str, options: &Pg2SqliteOptions) -> Result<Vec<String
 /// Translates `SELECT <call> FROM t` and asserts SQLite resolves every name in
 /// the emitted statement, which is what proves the passthrough was justified.
 fn assert_sqlite_resolves(call: &str) {
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let emitted = translate_parserdb(&format!("{TABLE} SELECT {call} FROM t;"), &options)
         .unwrap_or_else(|error| panic!("{call} should translate: {error}"));
 
@@ -57,11 +57,9 @@ fn assert_sqlite_resolves(call: &str) {
 
 #[test]
 fn a_postgres_only_function_is_refused() {
-    let error = translate(
-        &format!("{TABLE} SELECT pg_sleep(1) FROM t;"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    )
-    .expect_err("pg_sleep has no SQLite form and must not be emitted verbatim");
+    let error =
+        translate(&format!("{TABLE} SELECT pg_sleep(1) FROM t;"), &Pg2SqliteOptions::default())
+            .expect_err("pg_sleep has no SQLite form and must not be emitted verbatim");
     assert!(error.contains("pg_sleep"), "the error should name the function: {error}");
 }
 
@@ -113,8 +111,8 @@ fn sqlite_builtins_still_translate() {
 /// way the translator can know SQLite will resolve it.
 #[test]
 fn a_declared_user_defined_function_translates() {
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_user_defined_functions(["my_udf", "another_udf"]);
+    let options =
+        Pg2SqliteOptions::default().with_user_defined_functions(["my_udf", "another_udf"]);
     let emitted = translate_parserdb(&format!("{TABLE} SELECT my_udf(n) FROM t;"), &options)
         .expect("a declared function should translate");
     assert!(

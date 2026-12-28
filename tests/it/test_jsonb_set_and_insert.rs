@@ -26,21 +26,16 @@ use crate::helpers::run_translated as run_translated_helper;
 fn translate(pg: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
     Pg2Sqlite::default()
         .sql(pg)?
-        .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
-            Pg2SqliteOptions::default(),
-        ))
+        .translate_to_sql(&Pg2SqliteOptions::default())
         .map(pg2sqlite::script::Script::into_vec)
 }
 
 /// The document the last statement returns.
 fn run_translated(pg: &str) -> String {
-    run_translated_with(
-        pg,
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    )
-    .pop()
-    .expect("the probe should return a row")
-    .expect("the probe should return a document")
+    run_translated_with(pg, &Pg2SqliteOptions::default())
+        .pop()
+        .expect("the probe should return a row")
+        .expect("the probe should return a document")
 }
 
 fn translate_err(pg: &str) -> String {
@@ -51,17 +46,14 @@ fn translate_err(pg: &str) -> String {
 /// untouched, matching PostgreSQL rather than erroring.
 #[test]
 fn create_if_missing_false_becomes_json_replace() {
-    assert_eq!(run_translated("SELECT jsonb_set('{\"a\":1}', '{b}', '2', false);"), r#"{"a": 1}"#);
-    assert_eq!(run_translated("SELECT jsonb_set('{\"a\":1}', '{a}', '2', true);"), r#"{"a": 2}"#);
+    assert_eq!(run_translated("SELECT jsonb_set('{\"a\":1}', '{b}', '2', false);"), r#"{"a":1}"#);
+    assert_eq!(run_translated("SELECT jsonb_set('{\"a\":1}', '{a}', '2', true);"), r#"{"a":2}"#);
 }
 
 /// `jsonb_insert` adds a key that is absent.
 #[test]
 fn jsonb_insert_adds_a_missing_key() {
-    assert_eq!(
-        run_translated("SELECT jsonb_insert('{\"a\":1}', '{b}', '2');"),
-        r#"{"a": 1, "b": 2}"#
-    );
+    assert_eq!(run_translated("SELECT jsonb_insert('{\"a\":1}', '{b}', '2');"), r#"{"a":1,"b":2}"#);
 }
 
 /// A malformed path, a bound parameter and an `ARRAY[...]` with a computed
@@ -90,7 +82,7 @@ fn a_non_literal_path_is_rejected() {
 fn an_array_literal_path_is_translated() {
     assert_eq!(
         run_translated("SELECT jsonb_set('{\"a\":{\"b\":1}}', ARRAY['a','b'], '2');"),
-        r#"{"a": {"b": 2}}"#
+        r#"{"a":{"b":2}}"#
     );
 }
 
@@ -100,11 +92,11 @@ fn an_array_literal_path_is_translated() {
 fn an_array_in_spelling_of_the_path_is_translated() {
     assert_eq!(
         run_translated("SELECT jsonb_set('{\"a\":{\"b\":1}}', '[5:6]={a,b}', '2');"),
-        r#"{"a": {"b": 2}}"#
+        r#"{"a":{"b":2}}"#
     );
     assert_eq!(
         run_translated("SELECT '{\"a\":{\"b,c\":1}}'::jsonb #- '{a,b\\,c}';"),
-        r#"{"a": {}}"#
+        r#"{"a":{}}"#
     );
 }
 

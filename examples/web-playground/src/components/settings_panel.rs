@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 use dioxus_free_icons::{
     Icon,
     icons::fa_solid_icons::{
-        FaClock, FaCode, FaFingerprint, FaKey, FaLayerGroup, FaPlug, FaRotateLeft, FaShieldHalved,
+        FaClock, FaCode, FaFingerprint, FaKey, FaLayerGroup, FaRotateLeft, FaShieldHalved,
         FaXmark,
     },
 };
@@ -61,7 +61,6 @@ pub fn SettingsPanel(open: Signal<bool>) -> Element {
             }
             UuidRepresentationSetting {}
             ArrayRepresentationSetting {}
-            ReplicaFunctionsSetting {}
             TextSetting {
                 title: "UUID function",
                 icon: SettingIcon::Fingerprint,
@@ -196,37 +195,6 @@ fn ArrayRepresentationSetting() -> Element {
             }
             p { class: "field-help",
                 "JSON stores an array as JSON text read through json1. None refuses array constructs."
-            }
-        }
-    }
-}
-
-/// Whether the replica registers the `jsonb` functions the translation calls.
-#[component]
-fn ReplicaFunctionsSetting() -> Element {
-    let state: AppState = use_context();
-    let mut options = state.options;
-    let current = options.read().replica_functions;
-
-    rsx! {
-        div { class: "setting",
-            span { class: "choice-title",
-                Icon { width: 12, height: 12, icon: FaPlug }
-                "Replica functions"
-            }
-            div { class: "segmented", role: "group", aria_label: "Replica functions",
-                for (label, choice) in [("Registered", true), ("None", false)] {
-                    button {
-                        r#type: "button",
-                        class: if current == choice { "seg-option active" } else { "seg-option" },
-                        "aria-pressed": (current == choice).to_string(),
-                        onclick: move |_| options.write().replica_functions = choice,
-                        "{label}"
-                    }
-                }
-            }
-            p { class: "field-help",
-                "Registered names pg_jsonb and pg_jsonb_text, which the in-page database registers from pg2sqlite-runtime. None refuses jsonb."
             }
         }
     }

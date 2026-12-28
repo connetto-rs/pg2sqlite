@@ -81,7 +81,7 @@ struct ComplexDefaults {
 fn translate_and_setup() -> Result<diesel::SqliteConnection, Box<dyn std::error::Error>> {
     crate::support::fixtures::apply_fixture(
         include_str!("../fixtures/data_types_extended.sql"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+        &Pg2SqliteOptions::default(),
     )
 }
 
@@ -179,7 +179,7 @@ fn test_upsert_insert_new_row() -> Result<(), Box<dyn std::error::Error>> {
     let sql = "
         CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, counter INTEGER NOT NULL DEFAULT 0);
     ";
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     let mut connection =
@@ -218,7 +218,7 @@ fn test_upsert_update_existing_row() -> Result<(), Box<dyn std::error::Error>> {
     let sql = "
         CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, counter INTEGER NOT NULL DEFAULT 0);
     ";
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let translated = BothCatalogs::default().sql(sql)?.translate(&options)?.into_vec();
 
     let mut connection =

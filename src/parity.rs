@@ -156,9 +156,9 @@ pub enum UntracedKey {
 /// `case_acting_role` answering the role a connection acts as, UUIDs stored as
 /// blobs and minted by `uuidv4`, the `rls_audit` table, `connetto_write_exempt`
 /// marking the schema's and the seed's writes as the owner's,
-/// `connetto_delivering` marking the seed as the server's rows, the `jsonb`
-/// functions, and every setting the deployment declares answered by
-/// `case_setting_N`, `N` counting the declarations from zero.
+/// `connetto_delivering` marking the seed as the server's rows, and every
+/// setting the deployment declares answered by `case_setting_N`, `N` counting
+/// the declarations from zero.
 ///
 /// # Errors
 ///
@@ -172,12 +172,7 @@ pub fn case_options(case: &Case) -> Result<Pg2SqliteOptions, ParityError> {
             .with_uuid_function_name("uuidv4")
             .with_rls_audit_table_name("rls_audit".to_owned())
             .with_rls_exemption_function("connetto_write_exempt")
-            .with_delivery_function("connetto_delivering")
-            .with_jsonb_functions(JsonbFunctions::new(
-                "jsonb_canonical",
-                "jsonb_text",
-                "jsonb_order",
-            )),
+            .with_delivery_function("connetto_delivering"),
         |options, (index, setting)| {
             options.with_session_variable(SessionVariableMapping::new(
                 setting.name(),
@@ -684,7 +679,7 @@ fn refusal_message(authorizer: &Authorizer, error: &DieselError) -> Option<Strin
 /// Register on `connection` the functions `options` name: the runtime role
 /// function answering `role`, each session variable's function answering the
 /// current caller's setting as the replica stores it, the RLS exemption and the
-/// delivery function, the UUID minter, and the `jsonb` functions and collation.
+/// delivery function, and the UUID minter.
 fn register_functions(
     connection: &mut SqliteConnection,
     options: &Pg2SqliteOptions,
@@ -731,9 +726,6 @@ fn register_functions(
             volatile,
             move |step: i32| open.fetch_add(step, Ordering::Relaxed) + step,
         )?;
-    }
-    if let Some(functions) = options.get_jsonb_functions() {
-        functions.register(connection)?;
     }
     Ok(())
 }

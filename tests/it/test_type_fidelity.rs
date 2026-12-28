@@ -17,18 +17,16 @@ use run_translated_helper::run_translated_with;
 use crate::helpers::{catalogs::BothCatalogs, run_translated as run_translated_helper};
 
 fn default_opts() -> Pg2SqliteOptions {
-    crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
 }
 
 fn array_opts() -> Pg2SqliteOptions {
     use pg2sqlite::traits::ArrayRepresentation;
-    crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_array_representation(ArrayRepresentation::Json)
+    Pg2SqliteOptions::default().with_array_representation(ArrayRepresentation::Json)
 }
 
 fn text_uuid_opts() -> Pg2SqliteOptions {
-    crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_uuid_representation(UuidRepresentation::Text)
+    Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text)
 }
 
 /// Translate and execute, then return the first column of the last query as
@@ -817,14 +815,14 @@ fn money_type_refusal_does_not_say_unknown() {
 }
 
 #[test]
-fn jsonb_column_warns_about_string_order() {
+fn jsonb_column_warns_that_uniqueness_reads_the_stored_text() {
     let ws = warnings("CREATE TABLE t (col jsonb);", &default_opts());
     let has_jsonb_warn = ws.iter().any(|w| {
         matches!(
             w,
             TranslationWarning::LossyDowngrade { construct, reason, .. }
             if construct.eq_ignore_ascii_case("jsonb")
-                && reason.contains("orders strings inside a jsonb value bytewise")
+                && reason.contains("compare the stored text")
         )
     });
     assert!(has_jsonb_warn, "jsonb column must emit a LossyDowngrade warning, got: {ws:?}");

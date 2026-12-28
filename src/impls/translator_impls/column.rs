@@ -225,34 +225,6 @@ fn round_scale_zero_default<DB: sql_traits::traits::DatabaseLike>(
     Ok(crate::impls::function_helpers::number_literal(&rounded.to_string()))
 }
 
-/// The `COLLATE` a `jsonb` column of `table` declares, comparing its canonical
-/// texts under `jsonb`'s own order, `None` for any other column.
-///
-/// # Errors
-///
-/// Refuses a `jsonb` column when `options` names no `jsonb` functions.
-fn jsonb_collation<DB: sql_traits::traits::DatabaseLike>(
-    column: &ColumnDef,
-    table: &ObjectName,
-    schema: &DB,
-    options: &Pg2SqliteOptions,
-) -> Result<Option<ColumnOptionDef>, crate::errors::Error> {
-    if !is_jsonb(crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(), schema)
-    {
-        return Ok(None);
-    }
-    let functions = crate::impls::jsonb::functions(
-        options,
-        &format!("the column {}.{}", last_ident_value_or_display(table), column.name.value),
-    )?;
-    Ok(Some(ColumnOptionDef {
-        name: None,
-        option: ColumnOption::Collation(ObjectName::from(vec![Ident::new(
-            functions.collation.as_str(),
-        )])),
-    }))
-}
-
 /// Translates a column definition, reporting what its declared type loses.
 ///
 /// `table` is taken rather than derived because a warning naming only the
@@ -358,7 +330,6 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
         .collect();
 
     reject_role_reading_generation(&column.name, &translated_options, options)?;
-    translated_options.extend(jsonb_collation(column, table, schema, options)?);
 
     for bound in declared_bound_checks(column, schema, options)? {
         translated_options.push(ColumnOptionDef {
@@ -806,18 +777,17 @@ fn report_column_downgrades<DB: sql_traits::traits::DatabaseLike>(
         });
     }
 
-    // A jsonb value is stored as the text PostgreSQL prints for it and compared
-    // under the replica's collation, which orders strings bytewise.
     if kind == TypeKind::Jsonb {
         emit(crate::warnings::TranslationWarning::LossyDowngrade {
             construct: "JSONB".to_string(),
             from: "JSONB".to_string(),
             to: "TEXT".to_string(),
             location: location(),
-            reason: "The replica orders strings inside a jsonb value bytewise, as the C \
-                     collation does, where a server whose default collation is another locale \
-                     orders them by that locale."
-                .to_string(),
+            reason:
+                "UNIQUE, PRIMARY KEY, DISTINCT, GROUP BY, set operations and USING compare the \
+                     stored text, so two documents PostgreSQL holds equal, as 1.0 and 1, stay \
+                     apart."
+                    .to_string(),
         });
     }
 
