@@ -158,6 +158,9 @@ mod parity_fts_keys;
 #[path = "gauntlet/parity_fts_nulls.rs"]
 mod parity_fts_nulls;
 
+#[path = "gauntlet/parity_fts_outer_joins.rs"]
+mod parity_fts_outer_joins;
+
 #[path = "gauntlet/parity_fts_phrases.rs"]
 mod parity_fts_phrases;
 

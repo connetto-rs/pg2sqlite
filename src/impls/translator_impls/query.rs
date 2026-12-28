@@ -1352,7 +1352,7 @@ impl crate::traits::translator::TranslatorWithContext for SetExpr {
                 options.written_schema().unwrap_or(schema),
                 sql_traits::structs::IdentifierCase::AsWritten,
             )?;
-            let scoped = options.with_scope(&scope);
+            let scoped = options.with_joined_scope(&scope, &select.from);
             return Ok(SetExpr::Select(Box::new(
                 crate::impls::shared_helpers::translate_select_forward(
                     select, schema, &scoped, emit,
