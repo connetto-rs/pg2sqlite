@@ -8,10 +8,16 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use diesel::{prelude::*, result::Error as DieselError, sql_types::Bool, sqlite::SqliteConnection};
+use diesel::{
+    prelude::*,
+    result::{DatabaseErrorKind, Error as DieselError},
+    sql_types::Bool,
+    sqlite::SqliteConnection,
+};
 use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, TranslationWarning, postgres_error};
 use sqlstate::pg;
 
+use super::harness::execute_ddl;
 use crate::helpers::{
     acting::ActingAs, catalogs::BothCatalogs, deployment::deployment, establish_connection,
     postgres as postgres_harness,
@@ -98,10 +104,20 @@ mod schema {
             note -> Nullable<Text>,
         }
     }
+    diesel::table! {
+        deposits (id) {
+            id -> Integer,
+            body -> Nullable<Text>,
+            size -> Nullable<Integer>,
+            slot -> Nullable<Integer>,
+            label -> Nullable<Text>,
+        }
+    }
 }
 
 use schema::{
-    asked, coded, coded_rls, codes, codes_rls, docs, docs_rls, notes, notes_rls, priced_rls, uses,
+    asked, coded, coded_rls, codes, codes_rls, deposits, docs, docs_rls, notes, notes_rls,
+    priced_rls, uses,
 };
 
 const TABLES: &str = "
@@ -576,5 +592,109 @@ fn an_owners_upsert_names_a_unique_index_over_a_withheld_column() {
             [(1, Some("s".to_owned()))],
             "{action}"
         );
+    }
+}
+
+/// A table `alice` reads in full and `app` only inserts into, whose keys
+/// judge an expression and hold their `NULL`s together.
+const DEPOSITS: &str = "
+CREATE TABLE deposits (
+    id INTEGER PRIMARY KEY,
+    body TEXT NOT NULL,
+    size INTEGER CHECK (size > 0),
+    slot INTEGER,
+    label TEXT,
+    UNIQUE NULLS NOT DISTINCT (slot)
+);
+CREATE UNIQUE INDEX deposits_label ON deposits (coalesce(label, ''));
+GRANT SELECT, INSERT ON deposits TO alice;
+GRANT INSERT ON deposits TO app;
+";
+
+/// The SQLSTATE `result` was refused with, `None` when the write went through.
+fn refusal(result: QueryResult<usize>) -> Option<SqlState> {
+    let Err(error) = result else { return None };
+    let DieselError::DatabaseError(kind, information) = &error else {
+        panic!("not a database answer: {error}")
+    };
+    Some(match kind {
+        DatabaseErrorKind::NotNullViolation => pg::NOT_NULL_VIOLATION,
+        DatabaseErrorKind::CheckViolation => pg::CHECK_VIOLATION,
+        DatabaseErrorKind::UniqueViolation => pg::UNIQUE_VIOLATION,
+        _ => {
+            postgres_error(information.message())
+                .unwrap_or_else(|| panic!("{error} is no constraint's refusal"))
+                .sqlstate()
+        }
+    })
+}
+
+/// The deposits the acting role makes, run alike on either engine.
+macro_rules! deposited {
+    ($connection:expr) => {
+        [
+            (1, Some("a"), Some(1), Some(1), Some("a")),
+            (2, None, Some(1), Some(2), Some("b")),
+            (3, Some("a"), Some(0), Some(3), Some("c")),
+            (4, Some("a"), None, None, Some("d")),
+            (5, Some("a"), None, None, Some("e")),
+            (6, Some("a"), None, Some(6), None),
+            (7, Some("a"), None, Some(7), Some("")),
+            (8, Some("a"), None, Some(1), Some("h")),
+        ]
+        .map(|(id, body, size, slot, label)| {
+            refusal(
+                diesel::insert_into(deposits::table)
+                    .values((
+                        deposits::id.eq(id),
+                        deposits::body.eq(body),
+                        deposits::size.eq(size),
+                        deposits::slot.eq(slot),
+                        deposits::label.eq(label),
+                    ))
+                    .execute($connection),
+            )
+        })
+    };
+}
+
+#[test]
+fn a_role_reading_no_column_is_held_to_every_constraint_of_the_table() {
+    // A third role reading part of the table is lifted from them alone.
+    for partial in ["", "GRANT SELECT (id) ON deposits TO bob;"] {
+        let tables = format!("{DEPOSITS}{partial}");
+        let mut postgres = postgres_harness::fresh_database();
+        postgres_harness::apply(postgres.connection(), &tables)
+            .unwrap_or_else(|error| panic!("PostgreSQL refused the schema: {error}"));
+        // A role switch has no typed DSL form.
+        diesel::sql_query("SET ROLE app").execute(postgres.connection()).expect("act as app");
+
+        let options = Pg2SqliteOptions::default()
+            .with_deployment(deployment(["alice", "bob", "app"], []))
+            .acting_as("app")
+            .with_rls_exemption_function("write_exempt")
+            .with_delivery_function("write_exempt");
+        let script = BothCatalogs::default()
+            .sql(&format!("CREATE ROLE alice; CREATE ROLE bob; CREATE ROLE app;{tables}"))
+            .expect("parse")
+            .translate(&options)
+            .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"));
+        let mut replica = establish_connection();
+        write_exempt_utils::register_nondeterministic_impl(&mut replica, || false)
+            .expect("register the exemption");
+        execute_ddl(&mut replica, &script.into_vec());
+
+        let expected = [
+            None,
+            Some(pg::NOT_NULL_VIOLATION),
+            Some(pg::CHECK_VIOLATION),
+            None,
+            Some(pg::UNIQUE_VIOLATION),
+            None,
+            Some(pg::UNIQUE_VIOLATION),
+            Some(pg::UNIQUE_VIOLATION),
+        ];
+        assert_eq!(deposited!(postgres.connection()), expected, "PostgreSQL {partial}");
+        assert_eq!(deposited!(&mut replica), expected, "the replica {partial}");
     }
 }
