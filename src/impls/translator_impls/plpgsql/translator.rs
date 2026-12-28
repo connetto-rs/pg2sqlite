@@ -1696,7 +1696,7 @@ impl PlPgSqlTranslator {
             let columns = column_names(&trigger.table_name, source_schema)?;
             let mut body = super::maintenance::MaintenanceBody::new(
                 block,
-                signature(function, schema),
+                signature(function, source_schema),
                 &columns,
                 &assignments,
             );

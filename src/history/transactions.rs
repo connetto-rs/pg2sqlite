@@ -36,6 +36,9 @@ pub(crate) struct Outline {
     open_before: Vec<bool>,
     /// The statement whose end each rollback returns the batch to.
     returns_to: BTreeMap<usize, usize>,
+    /// The rollback undoing each statement and each earlier rollback one
+    /// undoes.
+    undone_by: BTreeMap<usize, usize>,
     /// The statement opening the transaction the batch leaves open.
     left_open_at: Option<usize>,
 }
@@ -59,6 +62,7 @@ impl Outline {
         let mut open: Option<TransactionId> = None;
         let mut next = 0;
         let mut returns_to = BTreeMap::new();
+        let mut undone_by = BTreeMap::new();
 
         for (index, statement) in statements.iter().enumerate() {
             open_before.push(open.is_some());
@@ -92,8 +96,10 @@ impl Outline {
                     if let Some(position) = innermost(&frames, name) {
                         let start = frames[position].start;
                         for undone in pending.drain(start..) {
-                            outcomes[undone] = Outcome::Undone;
+                            settle(&mut outcomes[undone], Outcome::Undone);
+                            undone_by.insert(undone, index);
                         }
+                        pending.push(index);
                         returns_to.insert(index, frames[position].opened_at);
                         frames.truncate(position + 1);
                     }
@@ -109,7 +115,10 @@ impl Outline {
                         Outcome::Undone
                     };
                     for finished in pending.drain(..) {
-                        outcomes[finished] = outcome;
+                        settle(&mut outcomes[finished], outcome);
+                        if outcome == Outcome::Undone {
+                            undone_by.insert(finished, index);
+                        }
                     }
                     frames.clear();
                     open = None;
@@ -128,15 +137,35 @@ impl Outline {
             }
         }
         for unfinished in pending {
-            outcomes[unfinished] = Outcome::Undone;
+            settle(&mut outcomes[unfinished], Outcome::Undone);
         }
         let left_open_at = frames.first().map(|transaction| transaction.opened_at);
-        Self { outcomes, transactions, open_before, returns_to, left_open_at }
+        Self { outcomes, transactions, open_before, returns_to, undone_by, left_open_at }
+    }
+
+    /// Whether statement `index` of the batch controls its transactions.
+    pub(crate) fn controls(&self, index: usize) -> bool {
+        self.outcomes[index] == Outcome::Control
     }
 
     /// Whether statement `index` of the batch rolls back earlier ones.
     pub(crate) fn rolls_back(&self, index: usize) -> bool {
         self.returns_to.contains_key(&index)
+    }
+
+    /// The rollback undoing statement `index`.
+    pub(crate) fn undone_by(&self, index: usize) -> Option<usize> {
+        self.undone_by.get(&index).copied()
+    }
+
+    /// Each statement a rollback undoes, with that rollback.
+    pub(crate) fn undone(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.undone_by.iter().map(|(undone, rollback)| (*undone, *rollback))
+    }
+
+    /// `rollback` and the rollbacks around it, the innermost first.
+    pub(crate) fn enclosing(&self, rollback: usize) -> impl Iterator<Item = usize> + '_ {
+        core::iter::successors(Some(rollback), |rollback| self.undone_by(*rollback))
     }
 
     /// Whether statement `index` never commits.
@@ -201,6 +230,13 @@ impl<'o, T: Clone> Checkpoints<'o, T> {
     /// The state the batch leaves, `state` following its last statement.
     pub(crate) fn finish(mut self, state: T) -> T {
         self.outline.left_open_at.and_then(|start| self.kept.remove(&start)).unwrap_or(state)
+    }
+}
+
+/// Settles the outcome of a statement its transaction decides.
+fn settle(outcome: &mut Outcome, settled: Outcome) {
+    if *outcome != Outcome::Control {
+        *outcome = settled;
     }
 }
 
