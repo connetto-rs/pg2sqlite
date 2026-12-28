@@ -15,12 +15,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
-pg2sqlite = { path = "..", features = ["arbitrary"] }
+pg2sqlite = { path = "..", features = ["arbitrary", "postgres"] }
 arbitrary = { version = "1", features = ["derive"] }
-# Needed so the reverse fuzz target can name `ParserDB` in the static
-# context type. Track the same `main` branch pg2sqlite does, so the lockfile
-# holds one copy and the trait bounds line up.
-sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["std"] }
+# Read the committed server catalog.
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "serde"] }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+lz4 = "1.24"
 # Direct dep so the round-trip harness can name `Statement` for its
 # render helper. Routed through the `[patch.crates-io]` block at the
 # bottom of this file onto the same apache main sqlparser pg2sqlite uses.
@@ -72,3 +72,4 @@ sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch 
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main" }
 # Released diesel caps `libsqlite3-sys` below the 0.41 this crate bundles.
 diesel = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }
+sqlstate = { git = "https://github.com/diesel-rs/diesel", branch = "upstream/sqlite-table-function-registration" }

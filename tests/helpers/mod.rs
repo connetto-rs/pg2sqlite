@@ -519,7 +519,7 @@ fn sqlite_vec_extension(connection: &mut BorrowedSqliteConnection) -> QueryResul
 /// # Panics
 ///
 /// Panics when SQLite refuses the registration.
-#[allow(dead_code, reason = "used by the sqlite_vec and playground test binaries alone")]
+#[allow(dead_code, reason = "used by the sqlite_vec test binary alone")]
 pub fn register_sqlite_vec() {
     register_auto_extension(sqlite_vec_extension).expect("register sqlite-vec");
 }

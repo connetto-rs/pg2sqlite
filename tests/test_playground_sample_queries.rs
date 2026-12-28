@@ -8,7 +8,7 @@
 //!    enabled, RLS audit table for the RLS sample, session variable mapping
 //!    where applicable).
 //! 2. Applies the translated SQL to an in-memory `diesel` connection with
-//!    `sqlite-vec` and `current_app_user()` returning the integer `42` for RLS.
+//!    `current_app_user()` returning the integer `42` for RLS.
 //! 3. Runs every chip query through the matching dialect path
 //!    (`Pg2Sqlite::translate` for the Postgres dialect, raw SQL for the SQLite
 //!    dialect) and asserts that positive chips succeed and negative chips fail.
@@ -48,11 +48,11 @@ use pg2sqlite::prelude::{
     ArrayRepresentation, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 use request::declaring_role;
-use sample_sql::PGVECTOR_SQL as PGVECTOR_SCHEMA;
 #[cfg(feature = "sqlitegis")]
 use sample_sql::POSTGIS_SQL as POSTGIS_SCHEMA;
 use sql_traits::structs::{Deployment, SessionSetting};
 
+#[cfg(feature = "sqlitegis")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dialect {
     Postgres,
@@ -63,6 +63,7 @@ enum Dialect {
     Sqlite,
 }
 
+#[cfg(feature = "sqlitegis")]
 struct CannedQuery {
     label: &'static str,
     sql: &'static str,
@@ -70,7 +71,6 @@ struct CannedQuery {
 }
 
 fn open_connection() -> diesel::SqliteConnection {
-    helpers::register_sqlite_vec();
     #[cfg(feature = "sqlitegis")]
     helpers::sqlitegis::register_sqlitegis();
     diesel::SqliteConnection::establish(":memory:").expect("open in-memory sqlite")
@@ -103,6 +103,7 @@ fn playground_options() -> Pg2SqliteOptions {
         .with_deployment(playground_deployment(Vec::new()))
 }
 
+#[cfg(feature = "sqlitegis")]
 fn translate(schema: &str, options: &Pg2SqliteOptions) -> String {
     let stmts = Pg2Sqlite::default()
         .sql(&declaring_role(schema))
@@ -113,6 +114,7 @@ fn translate(schema: &str, options: &Pg2SqliteOptions) -> String {
     stmts.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n")
 }
 
+#[cfg(feature = "sqlitegis")]
 fn run_query_once(
     connection: &mut diesel::SqliteConnection,
     schema: &str,
@@ -125,8 +127,8 @@ fn run_query_once(
         Dialect::Postgres => {
             // Mirror the playground's schema-aware query translation:
             // translate `schema + query` together and keep only the
-            // tail. That way the vector-insert wrap and other
-            // schema-driven rewrites get a complete table picture.
+            // tail. That way schema-driven rewrites get a complete table
+            // picture.
             let schema = declaring_role(schema);
             let schema_stmts = Pg2Sqlite::default()
                 .sql(&schema)
@@ -151,6 +153,7 @@ fn run_query_once(
     });
 }
 
+#[cfg(feature = "sqlitegis")]
 fn run_queries_twice(
     connection: &mut diesel::SqliteConnection,
     schema: &str,
@@ -161,32 +164,6 @@ fn run_queries_twice(
         run_query_once(connection, schema, q, options, "first click");
         run_query_once(connection, schema, q, options, "second click");
     }
-}
-
-const PGVECTOR_QUERIES: &[CannedQuery] = &[
-    CannedQuery {
-        label: "All items",
-        sql: "SELECT id, embedding FROM items",
-        dialect: Dialect::Postgres,
-    },
-    CannedQuery {
-        label: "Nearest to [0.5, 0.5, 0.5]",
-        sql: "SELECT id FROM items ORDER BY embedding <-> '[0.5, 0.5, 0.5]' LIMIT 3",
-        dialect: Dialect::Postgres,
-    },
-    CannedQuery {
-        label: "Insert a vector",
-        sql: "INSERT INTO items (embedding) VALUES ('[0.5, 0.5, 0.5]')",
-        dialect: Dialect::Postgres,
-    },
-];
-
-#[test]
-fn pgvector_sample_queries() {
-    let opts = playground_options();
-    let mut connection = open_connection();
-    connection.batch_execute(&translate(PGVECTOR_SCHEMA, &opts)).expect("apply pgvector schema");
-    run_queries_twice(&mut connection, PGVECTOR_SCHEMA, PGVECTOR_QUERIES, &opts);
 }
 
 /// Options for the RLS samples, whose `app.user_id` is an integer.

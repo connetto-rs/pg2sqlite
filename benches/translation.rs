@@ -12,6 +12,8 @@ use pg2sqlite::prelude::{
     Error, JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 
+const TABLES_CATALOG: &[u8] = include_bytes!("catalog/tables.postcard.lz4");
+
 // Schema fixtures loaded at compile time (non-RLS)
 const DATA_TYPES_EXTENDED_SQL: &str = include_str!("../tests/fixtures/data_types_extended.sql");
 const VIEWS_SQL: &str = include_str!("../tests/fixtures/views.sql");
@@ -226,7 +228,7 @@ fn bench_statements(
     function: Option<&str>,
 ) {
     let options = Pg2SqliteOptions::default();
-    let schema = held_catalog();
+    let schema = held_catalog(TABLES_CATALOG);
     let mut group = c.benchmark_group(group_name);
     for (name, sql) in statements {
         let id = match function {
@@ -471,7 +473,7 @@ fn bench_query_shapes(c: &mut Criterion) {
 
     let options = Pg2SqliteOptions::default();
     let translator = Pg2Sqlite::default().sql(QUERY_SCHEMA).unwrap();
-    let schema = held_catalog();
+    let schema = held_catalog(TABLES_CATALOG);
 
     for &(name, sql) in QUERY_CASES {
         let shape = prepare_query_shape(name, sql, &schema, &options).unwrap();
@@ -574,7 +576,7 @@ struct QueryNumber {
 
 fn bench_query_runtime(c: &mut Criterion) {
     let options = Pg2SqliteOptions::default();
-    let schema = held_catalog();
+    let schema = held_catalog(TABLES_CATALOG);
 
     for &(name, sql) in QUERY_CASES {
         let shape = prepare_query_shape(name, sql, &schema, &options).unwrap();

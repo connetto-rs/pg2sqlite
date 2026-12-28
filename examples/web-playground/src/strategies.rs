@@ -2,9 +2,7 @@
 //! PostgreSQL it starts from, self-contained so the test crate can load it by
 //! path without pulling in the wasm-only playground.
 
-use crate::sample_sql::{
-    CONSTRAINTS_SQL, FTS5_SQL, PGVECTOR_SQL, POSTGIS_SQL, RLS_SQL, SIMPLE_SQL,
-};
+use crate::sample_sql::{CONSTRAINTS_SQL, FTS5_SQL, POSTGIS_SQL, RLS_SQL, SIMPLE_SQL};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
@@ -82,7 +80,6 @@ pub enum Glyph {
     ListOl,
     LayerGroup,
     MagnifyingGlass,
-    Brain,
     MapLocationDot,
     UserLock,
     UserShield,
@@ -259,18 +256,6 @@ SELECT id FROM posts WHERE 'rust' = ANY (tags);
         ),
         registration: None,
         sql: FTS5_SQL,
-        preset: Preset::Default,
-        outcome: Outcome::Translates,
-    },
-    Strategy {
-        id: "pgvector",
-        group: Group::Extensions,
-        glyph: Glyph::Brain,
-        title: "pgvector",
-        reason: "A `vector` column is stored as a `BLOB` and mirrored by triggers into a sqlite-vec `vec0` table, and the distance operators become `vec_distance_*` calls.",
-        difference: None,
-        registration: None,
-        sql: PGVECTOR_SQL,
         preset: Preset::Default,
         outcome: Outcome::Translates,
     },

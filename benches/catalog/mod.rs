@@ -1,6 +1,5 @@
-//! The PostgreSQL 18 catalog the statement and query benches translate over,
-//! read once from a server running `tables.sql` and committed as `postcard` in
-//! an `lz4` frame.
+//! PostgreSQL 18 catalogs read once from a server and committed as `postcard`
+//! in an `lz4` frame.
 
 use std::io::Read as _;
 
@@ -11,19 +10,19 @@ use pg_diesel::{
 
 const _: () = assert!(
     CATALOG_ROWS_FORMAT_VERSION == 12,
-    "write tables.postcard.lz4 again as tests/it/test_bench_catalog.rs says, then set its format here"
+    "write the committed catalogs again as tests/it/test_committed_catalogs.rs says, then set their format here"
 );
 
-/// The committed catalog, assembled with no server.
+/// The catalog `committed` holds, assembled with no server.
 ///
 /// # Panics
 ///
-/// Panics when the committed file is no catalog of the format `pg_diesel`
-/// reads. `tests/it/test_bench_catalog.rs` says how to write it again.
+/// Panics when `committed` is no catalog of the format `pg_diesel` reads.
+/// `tests/it/test_committed_catalogs.rs` says how to write the files again.
 #[must_use]
-pub fn held_catalog() -> PgDieselDatabase {
+pub fn held_catalog(committed: &[u8]) -> PgDieselDatabase {
     let mut serialized = Vec::new();
-    lz4::Decoder::new(include_bytes!("tables.postcard.lz4").as_slice())
+    lz4::Decoder::new(committed)
         .and_then(|mut decoder| decoder.read_to_end(&mut serialized))
         .expect("a complete LZ4 frame");
     let rows: PgCatalogRows = postcard::from_bytes(&serialized).expect("catalog rows");

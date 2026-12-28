@@ -63,7 +63,7 @@ sqlippy = { git = "https://github.com/connetto-rs/SQLippy", branch = "main" }
 zerocopy = "0.8.48"
 rand = "0.10.1"
 tempfile = "3.27"
-# Read and write the serialized catalog the benches translate over.
+# Read and write the serialized catalogs of the benches and the fuzz targets.
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 lz4 = "1.24"
 # Leases the PostgreSQL 18 clusters the tests run batches on.
@@ -177,9 +177,7 @@ name = "sqlitegis"
 path = "tests/sqlitegis/main.rs"
 required-features = ["sqlitegis"]
 
-# Separate because it registers both sqlite-vec and, with the `sqlitegis`
-# feature, SQLiteGIS as auto-extensions, so it shares a process with neither
-# group above.
+# Separate because the `sqlitegis` feature makes it register SQLiteGIS as an auto-extension.
 [[test]]
 name = "test_playground_sample_queries"
 path = "tests/test_playground_sample_queries.rs"
