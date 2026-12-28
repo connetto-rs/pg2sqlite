@@ -4,7 +4,7 @@
 
 use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions},
-    warnings::TranslationWarning,
+    warnings::{KeptConstruct, TranslationWarning},
 };
 use sql_traits::structs::Deployment;
 
@@ -56,8 +56,7 @@ fn readers_in(warnings: Vec<TranslationWarning>) -> Vec<(String, String, String,
         .filter_map(|warning| {
             match warning {
                 TranslationWarning::ReadsLeftToServer {
-                    construct,
-                    name,
+                    constructs,
                     read,
                     columns,
                     writer,
@@ -65,16 +64,17 @@ fn readers_in(warnings: Vec<TranslationWarning>) -> Vec<(String, String, String,
                     ..
                 } => {
                     assert_eq!(writer, "FOREIGN KEY");
-                    Some((
-                        construct,
-                        name,
-                        format!("{} of {read}", columns.join(", ")),
-                        writer_name,
+                    let read = format!("{} of {read}", columns.join(", "));
+                    Some(constructs.into_iter().map(
+                        move |KeptConstruct { construct, name, .. }| {
+                            (construct, name, read.clone(), writer_name.clone())
+                        },
                     ))
                 }
                 _ => None,
             }
         })
+        .flatten()
         .collect()
 }
 
@@ -93,8 +93,8 @@ fn through(warnings: &[TranslationWarning], name: &str) -> Vec<String> {
         .iter()
         .find_map(|warning| {
             match warning {
-                TranslationWarning::ReadsLeftToServer { name: named, through, .. }
-                    if named == name =>
+                TranslationWarning::ReadsLeftToServer { constructs, through, .. }
+                    if constructs.iter().any(|construct| construct.name == name) =>
                 {
                     Some(through.clone())
                 }
@@ -275,6 +275,45 @@ GRANT SELECT ON invitations TO app;",
                 "invitations_accepted_by_id_fkey"
             ),
         ]),
+    );
+}
+
+#[test]
+fn constructs_sharing_a_read_path_and_writer_share_one_warning() {
+    let pg = INVITATIONS.replace(
+        "accepted_by_id INT REFERENCES users (id) ON DELETE SET NULL);",
+        "accepted_by_id INT UNIQUE REFERENCES users (id) ON DELETE CASCADE);",
+    ) + "
+CREATE TABLE seats (organization_id INT NOT NULL, invitation_id INT PRIMARY KEY);
+ALTER TABLE seats ENABLE ROW LEVEL SECURITY;
+CREATE POLICY seats_read ON seats FOR SELECT TO app USING (true);
+CREATE POLICY seats_insert ON seats FOR INSERT TO app
+  WITH CHECK ((organization_id, invitation_id) IN (SELECT * FROM pending_invitations()));
+GRANT SELECT, INSERT ON seats TO app;";
+    let messages: Vec<String> = stored_warnings(&pg, &options())
+        .iter()
+        .filter(|warning| matches!(warning, TranslationWarning::ReadsLeftToServer { .. }))
+        .map(ToString::to_string)
+        .collect();
+    let changed = "which FOREIGN KEY invitations_accepted_by_id_fkey on invitations changes on \
+                   the server alone, so the replica decides on them as they were before";
+    assert_eq!(
+        messages,
+        [
+            format!(
+                "kept PRIMARY KEY invitations_pkey on invitations reads id of invitations, \
+                 {changed}"
+            ),
+            format!(
+                "kept UNIQUE invitations_accepted_by_id_key on invitations reads accepted_by_id \
+                 of invitations, {changed}"
+            ),
+            format!(
+                "kept POLICY memberships_insert on memberships, POLICY seats_insert on seats read \
+                 accepted_by_id, id, organization_id of invitations through \
+                 pending_invitations(), {changed}"
+            ),
+        ]
     );
 }
 

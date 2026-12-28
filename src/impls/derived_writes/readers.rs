@@ -41,7 +41,7 @@ use crate::{
         },
     },
     options::TranslationContext,
-    warnings::TranslationWarning,
+    warnings::{KeptConstruct, TranslationWarning},
 };
 
 /// A foreign key whose action, or a trigger whose statements, the replica
@@ -125,11 +125,11 @@ fn read_triggers<'a, DB: sql_traits::traits::DatabaseLike>(
     Ok(read)
 }
 
-/// A [`TranslationWarning::ReadsLeftToServer`] for each construct the replica
-/// keeps on `schema`, the schema `statements` build, and each writer it leaves
-/// to the server that changes what the construct reads: a foreign key action
-/// where the replica leaves those actions or every foreign key out, and a
-/// trigger the replica leaves to the server whole.
+/// A [`TranslationWarning::ReadsLeftToServer`] for each read path of the
+/// constructs the replica keeps on `schema`, the schema `statements` build, and
+/// each writer it leaves to the server that changes what is read there: a
+/// foreign key action where the replica leaves those actions or every foreign
+/// key out, and a trigger the replica leaves to the server whole.
 ///
 /// # Errors
 ///
@@ -153,9 +153,9 @@ fn leaves_key_actions<DB: sql_traits::traits::DatabaseLike>(
     options.get_server_derived_write_function().is_some() || options.is_foreign_keys_omitted()
 }
 
-/// Every pair of a kept construct and a writer left to the server that
-/// changes what it reads, the foreign keys in the order `schema` holds them,
-/// then the triggers.
+/// Every pair of a read path and a writer left to the server that changes what
+/// is read there, with the kept constructs reading by that path, the foreign
+/// keys in the order `schema` holds them, then the triggers.
 fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     triggers: &Triggers<'_>,
@@ -173,6 +173,9 @@ fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
         for table in schema.tables().filter(|table| table.stored_table_name() == write.relation) {
             held.extend(table.columns(schema)?.map(ColumnLike::stored_column_name));
         }
+        // `add` keeps one entry per writer and table, so no other write shares
+        // these paths.
+        let mut paths: Vec<(&[String], Vec<String>, Vec<KeptConstruct>)> = Vec::new();
         for reader in &readers {
             if let (Some(left), Some(run)) = (&write.roles, &reader.roles)
                 && !left.meets(run)
@@ -191,21 +194,29 @@ fn stale_reads<DB: sql_traits::traits::DatabaseLike>(
                 columns.extend(shared);
             }
             let Some(through) = through else { continue };
-            let warning = TranslationWarning::ReadsLeftToServer {
+            let columns = if whole { Vec::new() } else { columns.into_iter().collect() };
+            let construct = KeptConstruct {
                 construct: reader.construct.to_owned(),
                 name: reader.name.clone(),
                 table: reader.table.clone(),
+            };
+            match paths.iter_mut().find(|path| path.0 == through && path.1 == columns) {
+                Some((.., constructs)) if constructs.contains(&construct) => {}
+                Some((.., constructs)) => constructs.push(construct),
+                None => paths.push((through, columns, vec![construct])),
+            }
+        }
+        warnings.extend(paths.into_iter().map(|(through, columns, constructs)| {
+            TranslationWarning::ReadsLeftToServer {
+                constructs,
                 through: through.to_vec(),
                 read: write.relation.clone(),
-                columns: if whole { Vec::new() } else { columns.into_iter().collect() },
+                columns,
                 writer: write.writer.construct.to_owned(),
                 writer_name: write.writer.name.clone(),
                 writer_table: write.writer.table.clone(),
-            };
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
             }
-        }
+        }));
     }
     Ok(warnings)
 }

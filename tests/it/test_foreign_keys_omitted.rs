@@ -121,18 +121,22 @@ CREATE TRIGGER memberships_audit AFTER INSERT ON memberships
   FOR EACH ROW EXECUTE FUNCTION record_audit_event();
 ";
 
-    let stale: Vec<(String, String, String)> = report(pg, &omitted())
-        .warnings
-        .into_iter()
-        .filter_map(|warning| {
-            match warning {
-                TranslationWarning::ReadsLeftToServer { construct, name, writer_name, .. } => {
-                    Some((construct, name, writer_name))
+    let stale: Vec<(String, String, String)> =
+        report(pg, &omitted())
+            .warnings
+            .into_iter()
+            .filter_map(|warning| {
+                match warning {
+                    TranslationWarning::ReadsLeftToServer { constructs, writer_name, .. } => {
+                        Some(constructs.into_iter().map(move |reader| {
+                            (reader.construct, reader.name, writer_name.clone())
+                        }))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        })
-        .collect();
+            })
+            .flatten()
+            .collect();
 
     assert_eq!(
         stale,

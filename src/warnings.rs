@@ -143,32 +143,28 @@ pub enum TranslationWarning {
         /// Why the server runs the construct.
         reason: String,
     },
-    /// A construct the replica keeps reads what a construct it leaves to the
+    /// Constructs the replica keeps read what a construct it leaves to the
     /// server writes: the actions of a foreign key it leaves out whole, or a
-    /// trigger [`TranslationWarning::LeftToServer`] names.
+    /// trigger [`TranslationWarning::LeftToServer`] names. Those reading the
+    /// same columns through the same functions share one warning per writer.
     ///
     /// Until the server's rows arrive, the replica holds the rows the writer
-    /// changes as they were before it, so the construct may admit or refuse a
+    /// changes as they were before it, so each construct may admit or refuse a
     /// later write, or show a row, where the server decides otherwise. A
     /// policy of any command, a `CHECK`, a trigger, a unique key or index and
     /// a foreign key each count, reading the table itself or through the
     /// functions it calls.
     ReadsLeftToServer {
-        /// The kind of the construct that reads, as SQL spells it.
-        construct: String,
-        /// Its name, a foreign key named as in
-        /// [`TranslationWarning::LeftToServer`].
-        name: String,
-        /// The table it is declared on, as written.
-        table: String,
-        /// The functions it reads through, the one it calls first, empty
-        /// when it reads the table itself.
+        /// The constructs that read, never empty.
+        constructs: Vec<KeptConstruct>,
+        /// The functions they read through, the one they call first, empty
+        /// when they read the table itself.
         through: Vec<String>,
-        /// The table it reads, which the write changes, folded as
+        /// The table they read, which the write changes, folded as
         /// PostgreSQL folds an unquoted name.
         read: String,
-        /// The columns of `read` it reads that the write changes, folded,
-        /// empty when it reads whole rows or which rows the table holds.
+        /// The columns of `read` they read that the write changes, folded,
+        /// empty when they read whole rows or which rows the table holds.
         columns: Vec<String>,
         /// The kind of what leaves the write to the server, as
         /// [`TranslationWarning::LeftToServer`] names it.
@@ -204,6 +200,19 @@ pub enum TranslationWarning {
         /// The triggers the action fires.
         fired: Vec<String>,
     },
+}
+
+/// A construct the replica keeps, as
+/// [`TranslationWarning::ReadsLeftToServer`] names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptConstruct {
+    /// Its kind, as SQL spells it.
+    pub construct: String,
+    /// Its name, a foreign key named as in
+    /// [`TranslationWarning::LeftToServer`].
+    pub name: String,
+    /// The table it is declared on, as written.
+    pub table: String,
 }
 
 /// Where a [`TranslationWarning::LossyDowngrade`] happened, each name being
@@ -393,9 +402,7 @@ impl core::fmt::Display for TranslationWarning {
                 write!(f, "left {construct} {name} on {table} to the server, since {reason}")
             }
             Self::ReadsLeftToServer {
-                construct,
-                name,
-                table,
+                constructs,
                 through,
                 read,
                 columns,
@@ -403,7 +410,13 @@ impl core::fmt::Display for TranslationWarning {
                 writer_name,
                 writer_table,
             } => {
-                write!(f, "kept {construct} {name} on {table} reads ")?;
+                for (position, KeptConstruct { construct, name, table }) in
+                    constructs.iter().enumerate()
+                {
+                    let joint = if position == 0 { "kept" } else { "," };
+                    write!(f, "{joint} {construct} {name} on {table}")?;
+                }
+                f.write_str(if constructs.len() == 1 { " reads " } else { " read " })?;
                 if columns.is_empty() {
                     write!(f, "rows of {read}")?;
                 } else {
