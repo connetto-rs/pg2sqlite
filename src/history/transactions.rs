@@ -168,6 +168,16 @@ impl Outline {
         core::iter::successors(Some(rollback), |rollback| self.undone_by(*rollback))
     }
 
+    /// Whether what statement `later` does holds for as long as what the
+    /// earlier statement `index` does.
+    pub(crate) fn lasts(&self, later: usize, index: usize) -> bool {
+        let around = self.undone_by(index);
+        around.is_none_or(|rollback| later < rollback)
+            && self.undone_by(later).is_none_or(|undoing| {
+                around.is_some_and(|rollback| self.enclosing(rollback).any(|by| by == undoing))
+            })
+    }
+
     /// Whether statement `index` never commits.
     pub(crate) fn undoes(&self, index: usize) -> bool {
         self.outcomes[index] == Outcome::Undone

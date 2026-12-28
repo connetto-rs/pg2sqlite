@@ -563,6 +563,175 @@ fn a_column_added_beside_an_undone_guard_is_written_in_the_block() {
     engines.agree(ROWS, None);
 }
 
+const HIDDEN_ROW: &str = "INSERT INTO items VALUES (3, 'hidden', NULL)";
+const VIOLATION: Option<&str> = Some("new row violates row-level security policy");
+
+#[test]
+fn a_column_added_in_an_undone_block_leaves_the_guard_in_force() {
+    let mut engines =
+        guarded(&format!("{GUARD} BEGIN; ALTER TABLE items ADD COLUMN size INT; ROLLBACK;"));
+    engines.agree(ROWS, None);
+    engines.agree(HIDDEN_ROW, VIOLATION);
+}
+
+#[test]
+fn a_row_hidden_before_an_undone_column_stays_hidden() {
+    let mut engines = guarded(
+        "ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY items_written ON items FOR INSERT TO app WITH CHECK (true);
+         CREATE POLICY items_shown ON items FOR SELECT TO app USING (tag <> 'hidden');
+         INSERT INTO items VALUES (4, 'hidden', NULL);
+         BEGIN; ALTER TABLE items ADD COLUMN size INT; ROLLBACK;",
+    );
+    engines.agree(ROWS, None);
+}
+
+#[test]
+fn a_column_added_in_an_undone_block_is_written_in_it() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN;
+         ALTER TABLE items ADD COLUMN size INT;
+         INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+         UPDATE items SET size = size + 1 WHERE size = 3;
+         DELETE FROM items WHERE size = 4;
+         ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+    engines.agree(HIDDEN_ROW, VIOLATION);
+}
+
+#[test]
+fn two_columns_added_in_an_undone_block_are_written_in_it() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN;
+         ALTER TABLE items ADD COLUMN size INT;
+         SAVEPOINT s;
+         ALTER TABLE items ADD COLUMN weight INT;
+         INSERT INTO items (id, tag, size, weight) VALUES (1, 'a', 3, 4);
+         ROLLBACK TO s;
+         INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+         ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+    engines.agree(HIDDEN_ROW, VIOLATION);
+}
+
+#[test]
+fn a_column_added_after_a_savepoint_to_a_table_of_the_block_is_undone_alone() {
+    let mut engines = guarded(&format!(
+        "BEGIN;
+         {EXTRA}
+         ALTER TABLE extra ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY extra_shown ON extra TO app USING (item > 0);
+         SAVEPOINT s;
+         ALTER TABLE extra ADD COLUMN size INT;
+         {REFERENCE}
+         UPDATE extra SET size = 3;
+         ROLLBACK TO s;
+         {REFERENCE}
+         COMMIT;"
+    ));
+    engines.agree("INSERT INTO items VALUES (2, 'b', NULL)", None);
+    engines.agree("INSERT INTO extra VALUES (2, 2)", None);
+    engines.agree("INSERT INTO extra VALUES (3, -1)", VIOLATION);
+}
+
+const NOTING: &str = "CREATE FUNCTION annotate() RETURNS trigger LANGUAGE plpgsql AS $$
+                      BEGIN NEW.note := 'annotated'; RETURN NEW; END $$;
+                      CREATE TRIGGER items_annotate BEFORE INSERT ON items
+                          FOR EACH ROW EXECUTE FUNCTION annotate();";
+
+#[test]
+fn a_trigger_dropped_beside_an_undone_column_fires_after_it() {
+    let mut engines = guarded(&format!(
+        "{GUARD} {NOTING}
+         BEGIN;
+         ALTER TABLE items ADD COLUMN size INT;
+         DROP TRIGGER items_annotate ON items;
+         INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+         ROLLBACK;"
+    ));
+    engines.agree(ROWS, None);
+    engines.agree(HIDDEN_ROW, VIOLATION);
+}
+
+#[test]
+fn a_trigger_whose_drop_is_undone_fires_after_a_later_column() {
+    let mut engines = guarded(&format!(
+        "{GUARD} {NOTING}
+         BEGIN;
+         DROP TRIGGER items_annotate ON items;
+         INSERT INTO items VALUES (1, 'a', NULL);
+         ROLLBACK;
+         ALTER TABLE items ADD COLUMN size INT;"
+    ));
+    engines.agree("INSERT INTO items VALUES (1, 'a', NULL, 3)", None);
+    engines.agree("INSERT INTO items VALUES (3, 'hidden', NULL, 3)", VIOLATION);
+}
+
+#[test]
+fn a_policy_reading_a_table_declared_again_after_the_rollback_is_in_force() {
+    let shown = "CREATE TABLE shown (tag TEXT PRIMARY KEY);
+                 GRANT SELECT, INSERT ON shown TO app;";
+    let mut engines = guarded(&format!(
+        "BEGIN; {shown} INSERT INTO shown VALUES ('a'); ROLLBACK;
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         {shown}
+         INSERT INTO shown VALUES ('a'), ('b');
+         CREATE POLICY items_shown ON items TO app USING (tag IN (SELECT tag FROM shown));"
+    ));
+    engines.agree(ROWS, None);
+    engines.agree(HIDDEN_ROW, VIOLATION);
+}
+
+#[test]
+fn a_column_added_after_a_savepoint_rolled_back_to_is_written_in_it() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN;
+         SAVEPOINT s;
+         ALTER TABLE items ADD COLUMN size INT;
+         INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+         ROLLBACK TO s;
+         INSERT INTO items VALUES (4, 'd', NULL);
+         COMMIT;"
+    ));
+    engines.agree(ROWS, None);
+    engines.agree(HIDDEN_ROW, VIOLATION);
+}
+
+#[test]
+fn a_column_added_again_after_the_rollback_is_guarded() {
+    let mut engines = guarded(&format!(
+        "{GUARD}
+         BEGIN;
+         ALTER TABLE items ADD COLUMN size INT;
+         INSERT INTO items (id, tag, size) VALUES (1, 'a', 3);
+         ROLLBACK;
+         INSERT INTO items VALUES (4, 'd', NULL);
+         ALTER TABLE items ADD COLUMN size INT;
+         INSERT INTO items (id, tag, size) VALUES (5, 'e', 3);"
+    ));
+    engines.agree("INSERT INTO items VALUES (1, 'a', NULL, 7)", None);
+    engines.agree("INSERT INTO items VALUES (3, 'hidden', NULL, 7)", VIOLATION);
+}
+
+#[test]
+fn a_column_added_in_an_undone_block_beside_a_withheld_one_is_written_in_it() {
+    let mut engines = guarded(
+        "CREATE TABLE partial (id INT PRIMARY KEY, secret TEXT);
+         GRANT SELECT (id), INSERT ON partial TO app;
+         BEGIN;
+         ALTER TABLE partial ADD COLUMN size INT;
+         INSERT INTO partial (id, secret, size) VALUES (1, 'a', 3);
+         ROLLBACK;",
+    );
+    engines.agree(ROWS, None);
+    engines.agree("INSERT INTO partial (id, secret) VALUES (1, 'a')", None);
+}
+
 #[test]
 fn a_table_declared_after_a_nested_rollback_leaves_nothing() {
     let fired = agreed(

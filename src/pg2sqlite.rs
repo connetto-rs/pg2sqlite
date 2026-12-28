@@ -1979,7 +1979,7 @@ impl Pg2Sqlite {
             should_translate,
         )?;
         crate::impls::translator_impls::held_views::hold_forward_views(
-            statements,
+            (statements, &outline),
             &mut translated,
             options.get_rls_table_suffix(),
             |at, create_table| pass_through_view(&snapshots, context, at, create_table),
