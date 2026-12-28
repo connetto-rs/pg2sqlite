@@ -4423,7 +4423,14 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                 ),
             };
             let subject = left.translate_with_warnings(schema, options, emit)?;
-            return regex_glob::regex_match(left, subject, pattern, matching, schema, options);
+            return regex_glob::regex_match(
+                [left, right],
+                subject,
+                pattern,
+                matching,
+                schema,
+                options,
+            );
         }
         // Array containment (@> / <@). When both operands resolve to arrays
         // under the JSON representation, rewrite over json_each. For jsonb

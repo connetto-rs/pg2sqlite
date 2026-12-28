@@ -51,7 +51,8 @@ pub(crate) struct Matching {
     pub(crate) ignores_case: bool,
 }
 
-/// The answer of `subject ~ 'pattern'` over the `translated` subject.
+/// The answer of `subject ~ 'pattern'`, whose two sides are the `operands`,
+/// over the `translated` subject.
 ///
 /// # Errors
 ///
@@ -59,7 +60,7 @@ pub(crate) struct Matching {
 /// that may answer a different value each time where the form reads it more
 /// than once.
 pub(crate) fn regex_match<DB: sql_traits::traits::DatabaseLike>(
-    subject: &Expr,
+    operands: [&Expr; 2],
     translated: Expr,
     pattern: &str,
     matching: Matching,
@@ -74,9 +75,9 @@ pub(crate) fn regex_match<DB: sql_traits::traits::DatabaseLike>(
         spaces: ASCII_SPACES,
     };
     if pattern.contains("[:space:]") {
-        let rules = comparison_collation(&[subject], schema, options)?.rules;
+        let rules = comparison_collation(&operands, schema, options)?.rules;
         if matches!(rules.collation, Collation::Unknown | Collation::Absent) {
-            return Err(undetermined_collation(&format!("{subject} ~ '{pattern}'")));
+            return Err(undetermined_collation(&format!("{} ~ '{pattern}'", operands[0])));
         }
         if !rules.byte_order {
             parser.spaces = LOCALE_SPACES;
