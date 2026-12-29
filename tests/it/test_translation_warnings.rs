@@ -6,9 +6,11 @@
 //! discarded.
 
 use pg2sqlite::{
-    prelude::{Pg2Sqlite, Pg2SqliteOptions},
+    prelude::{Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping},
     warnings::{DeclaredObject, DowngradeLocation, TranslationWarning},
 };
+use sql_traits::structs::{SessionSetting, SettingValue};
+use sqlparser::ast::DataType;
 
 use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
@@ -400,6 +402,7 @@ fn a_downgrade_location_renders_the_place_it_names() {
             object(DeclaredObject::Trigger { table: "notes".to_owned(), name: "stamp".to_owned() }),
             "trigger stamp on notes",
         ),
+        (object(DeclaredObject::Function { name: "dated".to_owned() }), "function dated"),
         (
             expression(
                 Some(DeclaredObject::View { name: "recent".to_owned() }),
@@ -420,6 +423,55 @@ fn a_downgrade_location_renders_the_place_it_names() {
         };
         assert_eq!(warning.to_string(), format!("downgraded CAST at {rendered} from a to b: c"));
     }
+}
+
+/// A set the batch keeps is translated for its first caller alone, and a
+/// helper called by another names the object calling the outer one. A client
+/// may call both helpers, which then name themselves.
+#[test]
+fn a_downgrade_in_a_table_valued_helper_names_each_object_calling_it() {
+    let options = Pg2SqliteOptions::default()
+        .acting_as("app")
+        .with_session_variable(SessionVariableMapping::new("app.email", "app_email"))
+        .with_deployment(crate::helpers::deployment::deployment(
+            ["app"],
+            [SessionSetting::value("app.email", SettingValue::Scalar(DataType::Text))
+                .expect("a custom setting name")],
+        ));
+    let locations = locations_under(
+        "CREATE ROLE app;
+         CREATE TABLE grants (note_id INT PRIMARY KEY, email TEXT);
+         CREATE TABLE notes (id INT PRIMARY KEY);
+         CREATE TABLE tags (id INT PRIMARY KEY, note_id INT);
+         CREATE FUNCTION invited() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+         SET search_path = '' AS $$
+           SELECT g.note_id FROM public.grants g
+           WHERE g.email = lower(current_setting('app.email', true))
+         $$;
+         CREATE FUNCTION granted() RETURNS SETOF INT LANGUAGE sql STABLE SECURITY DEFINER
+         SET search_path = '' AS $$
+           SELECT g.note_id FROM public.grants g WHERE g.note_id IN (SELECT public.invited())
+         $$;
+         GRANT SELECT ON grants, notes, tags TO app;
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY notes_read ON notes FOR SELECT USING (id IN (SELECT granted()));
+         CREATE POLICY tags_read ON tags FOR SELECT USING (note_id IN (SELECT granted()));",
+        &options,
+    );
+    let policy = |table: &str, name: &str| {
+        DeclaredObject::Policy { table: table.to_owned(), name: name.to_owned() }
+    };
+    let function = |name: &str| DeclaredObject::Function { name: name.to_owned() };
+    let callers = [
+        policy("notes", "notes_read"),
+        policy("tags", "tags_read"),
+        function("invited"),
+        function("granted"),
+    ]
+    .map(|caller| expression(Some(caller), "lower(current_setting('app.email', true))"));
+    assert!(locations.iter().all(|location| callers.contains(location)), "{locations:?}");
+    assert!(callers.iter().all(|caller| locations.contains(caller)), "{locations:?}");
 }
 
 /// Foreign keys are enforced only under a connection setting, which no

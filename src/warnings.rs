@@ -231,8 +231,8 @@ pub enum DowngradeLocation {
     /// An expression translated into one that reads its operand differently.
     Expression {
         /// The declared object whose statement holds the expression, a
-        /// function body counting as its caller's, the table or view a write
-        /// changes, `None` for a query.
+        /// function body counting as its caller's, the function a client
+        /// calls, the table or view a write changes, `None` for a query.
         object: Option<DeclaredObject>,
         /// The expression as written.
         text: String,
@@ -274,6 +274,13 @@ pub enum DeclaredObject {
         /// The table or view the trigger fires on.
         table: String,
         /// The trigger.
+        name: String,
+    },
+    /// A function a client calls on the replica, which also holds the bodies
+    /// of the functions it calls.
+    Function {
+        /// The function the client calls. Overloads and functions of two
+        /// schemas share the name.
         name: String,
     },
 }
@@ -357,6 +364,7 @@ impl core::fmt::Display for DeclaredObject {
             Self::Index { table, name } => write!(f, "index {name} on {table}"),
             Self::Policy { table, name } => write!(f, "policy {name} on {table}"),
             Self::Trigger { table, name } => write!(f, "trigger {name} on {table}"),
+            Self::Function { name } => write!(f, "function {name}"),
         }
     }
 }
