@@ -7,7 +7,7 @@ use pg2sqlite::prelude::{ArrayRepresentation, Pg2SqliteOptions};
 use run_translated_helper::run_translated_with;
 
 use crate::helpers::{
-    apply_translated_ddl, case_fold_functions, catalogs::BothCatalogs, postgres::ServerDatabase,
+    apply_translated_ddl, catalogs::BothCatalogs, postgres::ServerDatabase,
     run_translated as run_translated_helper,
 };
 
@@ -50,7 +50,7 @@ fn reject_default(pg: &str) -> String {
 /// Translate a whole PostgreSQL script under JSON arrays and return the first
 /// column of its last statement, having applied the rest.
 fn run_translated(pg: &str) -> Vec<Option<String>> {
-    run_translated_with(pg, &case_fold_functions::with_functions(json_arrays()))
+    run_translated_with(pg, &json_arrays())
 }
 
 /// A table with an array column plus the seed rows every function test shares.
@@ -404,8 +404,7 @@ fn misread(table: &str, conditions: &[&str]) -> Vec<String> {
     let batch = format!("{table} CREATE VIEW answers AS {answers};");
     let mut server = ServerDatabase::empty();
     server.connection().batch_execute(&batch).expect("PostgreSQL takes the batch");
-    let mut replica =
-        apply_translated_ddl(&batch, &case_fold_functions::with_functions(json_arrays()));
+    let mut replica = apply_translated_ddl(&batch, &json_arrays());
 
     let query = answers::table.order((answers::condition, answers::id));
     let on_server: Vec<(i32, i32, Option<bool>)> =

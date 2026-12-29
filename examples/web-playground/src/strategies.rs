@@ -468,13 +468,11 @@ SELECT doc ->> 'theme' FROM settings WHERE doc = '{\"theme\": \"dark\"}';
         group: Group::Functions,
         glyph: Glyph::TextHeight,
         title: "Case folding",
-        reason: "SQLite's `lower()` folds ASCII letters only, so `Zoë` and `ZOË` would stay apart where a UTF-8 server folds them together. The replica registers functions folding as glibc does, and the translation refuses `lower`, `upper` and `ILIKE` over such text until they are named.",
-        difference: None,
-        registration: Some(
-            "let folding = CaseFoldFunctions::new(\"pg_lower\", \"pg_upper\");
-folding.register(&mut connection)?;
-let options = Pg2SqliteOptions::default().with_case_fold_functions(folding);",
+        reason: "`lower`, `upper` and `ILIKE` become SQLite's own `lower()` and `upper()`, with a warning where the text may hold more than ASCII letters.",
+        difference: Some(
+            "SQLite folds ASCII letters only, so `Zoë` matches `zoë` and `ZOË` does not.",
         ),
+        registration: None,
         sql: "CREATE TABLE users (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL

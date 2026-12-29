@@ -7,12 +7,10 @@ extern crate alloc;
 #[cfg(any(feature = "arbitrary", feature = "diesel"))]
 extern crate std;
 
-mod case_fold;
 mod helper_function;
 mod jsonb;
 pub mod statement_refusals;
 pub mod write_guard;
 
-pub use case_fold::CaseFoldFunctions;
 pub use helper_function::HelperFunction;
 pub use jsonb::JsonbFunctions;

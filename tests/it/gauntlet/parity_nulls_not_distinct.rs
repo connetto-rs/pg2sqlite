@@ -195,7 +195,7 @@ fn nulls_not_distinct_engines_agree() {
     let translated = BothCatalogs::default()
         .sql(SOURCE)
         .unwrap()
-        .translate(&helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .expect("translate the source")
         .into_vec();
     let mut sqlite = SqliteRunner { connection: establish_connection() };

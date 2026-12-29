@@ -101,9 +101,7 @@ fn eval_dt_f64(select_list: &str) -> Option<f64> {
 /// with `row` (a raw SQLite INSERT statement). Returns the first column as a
 /// string.
 fn eval_str(row: &str, select_list: &str) -> Option<String> {
-    let options =
-        crate::helpers::case_fold_functions::with_ascii_builtins(Pg2SqliteOptions::default());
-    eval_row::<String>(STR_DDL, row, select_list, "", &options)
+    eval_row::<String>(STR_DDL, row, select_list, "", &Pg2SqliteOptions::default())
 }
 
 /// Like `eval_str` but returns the first column as a 64-bit integer. Used for

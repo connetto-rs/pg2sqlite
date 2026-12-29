@@ -50,8 +50,7 @@ const ITEMS_SCHEMA: &str = "
 fn caller_update_writing_the_maintained_values_is_denied() {
     let mut conn = helpers::apply_translated_ddl(
         ITEMS_SCHEMA,
-        &helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default())
-            .with_rls_audit_table_name("rls_audit"),
+        &Pg2SqliteOptions::default().with_rls_audit_table_name("rls_audit"),
     );
     diesel::insert_into(items::table)
         .values((items::id.eq(1_i32), items::tag.eq("hello"), items::slug.eq("world")))

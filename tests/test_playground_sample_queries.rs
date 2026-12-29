@@ -221,7 +221,6 @@ fn replica_connection() -> diesel::SqliteConnection {
         )
         .expect("register acting_role");
     request::jsonb_functions().register(&mut connection).expect("register the jsonb functions");
-    request::case_fold_functions().register(&mut connection).expect("register case folding");
     connection
 }
 

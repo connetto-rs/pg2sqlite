@@ -38,9 +38,9 @@ fn expression_index() {
         CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
         CREATE INDEX idx_lower_name ON users ((lower(name)));
     ";
-    let options = helpers::case_fold_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let output = helpers::translate_sql(sql, &options).expect("translates");
-    assert!(output.contains("pg_lower(name)"), "Expected output: {output}");
+    assert!(output.contains("lower(name)"), "Expected output: {output}");
     helpers::execute_all(sql, &options);
 }
 

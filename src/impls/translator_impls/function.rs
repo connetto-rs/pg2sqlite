@@ -1351,9 +1351,6 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
         || options.get_uuid_text_to_blob_function_name().is_some_and(matches)
         || options.get_session_variables().iter().any(|m| matches(&m.sqlite_function))
         || options.get_runtime_role_function().is_some_and(matches)
-        || options
-            .get_case_fold_functions()
-            .is_some_and(|functions| matches(&functions.lower) || matches(&functions.upper))
 }
 
 /// True when `expr` already carries JSON, so `to_json` has nothing to convert.
@@ -2893,7 +2890,8 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     schema,
                     options,
                 )?;
-                let function = case_fold::fold_function(case, &func, &[&operand], schema, options)?;
+                let function =
+                    case_fold::fold_function(case, &func, &[&operand], schema, options, emit)?;
                 Ok(simple_function_expr(
                     function,
                     vec![operand.translate_with_warnings(schema, options, emit)?],

@@ -4,8 +4,7 @@
 //! `C` and `POSIX` that touches ASCII letters only, which is what SQLite's
 //! `lower` and `upper` do. Under the database default of a UTF-8 locale it
 //! folds every cased letter, so `lower('Ä')` answers `ä` where SQLite answers
-//! `Ä`, and only the functions the host registers through
-//! [`CaseFoldFunctions`] answer as the server does.
+//! `Ä`.
 
 use core::fmt::Display;
 
@@ -18,7 +17,7 @@ use crate::{
     errors::Error,
     impls::translator_impls::collation::{comparison_collation, undetermined_collation},
     options::TranslationContext,
-    traits::CaseFoldFunctions,
+    warnings::{DowngradeLocation, TranslationWarning, WarningSink},
 };
 
 /// The case a fold maps a text onto.
@@ -38,57 +37,49 @@ impl Case {
             Self::Upper => "upper",
         }
     }
-
-    /// The registered function folding as the server does.
-    fn registered(self, functions: &CaseFoldFunctions) -> &str {
-        match self {
-            Self::Lower => &functions.lower,
-            Self::Upper => &functions.upper,
-        }
-    }
 }
 
-/// The SQLite function folding `operands` to `case` as PostgreSQL does in
-/// `call`.
+/// SQLite's function folding `operands` to `case` in `call`, with a warning
+/// where PostgreSQL may fold more than the ASCII letters it folds.
 ///
-/// Every operand ASCII text, or a text collated `C` or `POSIX`, folds through
-/// SQLite's own function. Anything else folds by the server's `LC_CTYPE`,
-/// through the registered function.
+/// Every operand ASCII text, or a text collated `C` or `POSIX`, folds alike on
+/// both engines. Anything else folds by the server's `LC_CTYPE`.
 ///
 /// # Errors
 ///
-/// Refuses operands whose collation PostgreSQL cannot settle, and a fold by
-/// the server's `LC_CTYPE` without registered functions. Propagates the
+/// Refuses operands whose collation PostgreSQL cannot settle. Propagates the
 /// errors deriving the collation raises.
-pub(crate) fn fold_function<'o, DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn fold_function<DB: sql_traits::traits::DatabaseLike>(
     case: Case,
     call: &dyn Display,
     operands: &[&Expr],
     schema: &DB,
-    options: &'o TranslationContext<'_, DB>,
-) -> Result<&'o str, Error> {
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Result<&'static str, Error> {
+    let builtin = case.builtin();
     if operands.iter().all(|operand| is_ascii_text(operand)) {
-        return Ok(case.builtin());
+        return Ok(builtin);
     }
     let rules = comparison_collation(operands, schema, options)?.rules;
     if matches!(rules.collation, Collation::Unknown | Collation::Absent) {
         return Err(undetermined_collation(call));
     }
-    if rules.byte_order {
-        return Ok(case.builtin());
+    if !rules.byte_order {
+        emit(TranslationWarning::LossyDowngrade {
+            construct: "case folding".to_string(),
+            from: call.to_string(),
+            to: format!("SQLite's {builtin}"),
+            location: DowngradeLocation::Expression {
+                object: options.declared_object(),
+                text: call.to_string(),
+            },
+            reason: "SQLite folds ASCII letters only, so a letter such as Ä or ä keeps its case. \
+                     PostgreSQL folds it by the server's LC_CTYPE, unless that is C."
+                .to_string(),
+        });
     }
-    options.get_case_fold_functions().map(|functions| case.registered(functions)).ok_or_else(|| {
-        Error::forward_refusal(format!(
-            "{call} folds case by the server's LC_CTYPE, which under a UTF-8 locale folds every \
-             cased letter, and SQLite's {builtin}() folds ASCII letters only, so a letter such as \
-             Ä or ä would keep its case where PostgreSQL changes it. Register functions folding as \
-             the server does, with CaseFoldFunctions::register under the diesel feature for a \
-             glibc UTF-8 LC_CTYPE, and name them with \
-             with_case_fold_functions(CaseFoldFunctions::new(\"pg_lower\", \"pg_upper\")), or \
-             with CaseFoldFunctions::new(\"lower\", \"upper\") when the server's LC_CTYPE is C.",
-            builtin = case.builtin()
-        ))
-    })
+    Ok(builtin)
 }
 
 /// True for an ASCII literal, or for `encode`, whose `hex`, `base64` and

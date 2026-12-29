@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use pg2sqlite::prelude::{CaseFoldFunctions, JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions};
+use pg2sqlite::prelude::{JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions};
 use sql_traits::{
     errors::DeploymentError,
     structs::{Deployment, SessionSetting},
@@ -59,12 +59,7 @@ pub fn jsonb_functions() -> JsonbFunctions {
     JsonbFunctions::new("pg_jsonb", "pg_jsonb_text", "pg_jsonb")
 }
 
-/// The case folding functions the playground's replica registers.
-pub fn case_fold_functions() -> CaseFoldFunctions {
-    CaseFoldFunctions::new("pg_lower", "pg_upper")
-}
-
 /// `options` naming every function the playground's replica registers.
 pub fn with_replica_functions(options: Pg2SqliteOptions) -> Pg2SqliteOptions {
-    options.with_jsonb_functions(jsonb_functions()).with_case_fold_functions(case_fold_functions())
+    options.with_jsonb_functions(jsonb_functions())
 }

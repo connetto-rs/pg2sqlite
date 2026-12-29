@@ -10,7 +10,7 @@ A Rust library that translates PostgreSQL SQL into runnable SQLite. Every return
 
 Beyond types it translates row-level security and grants into views and triggers, GIN `to_tsvector` indexes into FTS5, pgvector into [sqlite-vec](https://github.com/asg017/sqlite-vec), PostGIS into [SQLiteGIS](https://github.com/connetto-rs/sqlitegis) and PL/pgSQL trigger bodies into SQLite triggers, and it translates SQLite DML back to PostgreSQL. It is `no_std + alloc`, and the [playground](https://pg2sqlite.luca.phd) runs it as WebAssembly in the browser.
 
-The functions and collation a replica registers for `jsonb`, case folding and SQL helpers, and `guard_refusal`, which classifies a write guard's refusal, live in [pg2sqlite-runtime](https://github.com/connetto-rs/pg2sqlite/tree/main/runtime), which pg2sqlite re-exports, so a replica uses them without compiling the translator.
+The functions and collation a replica registers for `jsonb` and SQL helpers, and `guard_refusal`, which classifies a write guard's refusal, live in [pg2sqlite-runtime](https://github.com/connetto-rs/pg2sqlite/tree/main/runtime), which pg2sqlite re-exports, so a replica uses them without compiling the translator.
 
 ## Quick start
 
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 What the engines still answer differently.
 
 - **Connection state.** The `setup` part (`foreign_keys`, `case_sensitive_like`) has to run on every connection, `Script::connect` recreates `TEMP` objects on a connection to an existing file, and every connection registers the `functions` part, table-valued functions holding the bodies of the SQL helpers the schema calls, as `Script::register_functions` does under the `diesel` feature.
-- **Case and collation.** SQLite compares ASCII byte-wise and its `lower` and `upper` fold ASCII only. `lower`, `upper` and `ILIKE` over anything but ASCII text or a `C`-collated text are refused unless `with_case_fold_functions` names functions folding as the server's `LC_CTYPE` does, which `CaseFoldFunctions::register` registers under the `diesel` feature for a glibc UTF-8 `LC_CTYPE`.
+- **Case and collation.** SQLite compares ASCII byte-wise and its `lower` and `upper` fold ASCII only. `lower`, `upper` and `ILIKE` use them, with a warning over anything but ASCII text or a `C`-collated text, since PostgreSQL folds other letters by the server's `LC_CTYPE`.
 - **Quiet answers.** Division by zero, a bad `CAST`, integer overflow, out-of-range dates, interval overflow and arithmetic PostgreSQL refuses over an infinite date or timestamp give `NULL` or a float where PostgreSQL raises. `NUMERIC(p,s)` is the exception and fails on overflow.
 - **Enums.** A column of an enum type stores its label as `TEXT`, held to the declared labels, and compares, sorts and takes `min` or `max` in declaration order. A cast of a value that is no label gives `NULL` where PostgreSQL raises. Refused are an ordered `ANY`, `ALL` or row comparison over an enum, a two-bound `enum_range`, an `ORDER BY` after a set operation or grouping set that names an enum output whose name cannot be determined or, beside an enum, an expression no output names, an enum ordering over a compound select mixing `*` with an unaliased expression other than a column reference, `ALTER TYPE ... RENAME VALUE` and `DROP TYPE ... CASCADE` while a column uses the type.
 - **Stored representations.** `translation_manifest` reports how each column is stored when that differs from what PostgreSQL returns.

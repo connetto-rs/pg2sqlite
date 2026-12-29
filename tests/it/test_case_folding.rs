@@ -4,16 +4,16 @@
 //! PostgreSQL folds by the `LC_CTYPE` of the text's collation, which for the
 //! database default under a UTF-8 locale covers the whole of Unicode, while
 //! SQLite's `lower` and `upper` fold ASCII only. A fold over anything but
-//! ASCII text or a text collated `C` or `POSIX` therefore calls the functions
-//! `with_case_fold_functions` names, and is refused without them. Every other
-//! collation is refused outright. Every PostgreSQL answer named below was read
-//! off PostgreSQL 17 under `en_US.utf8`.
+//! ASCII text or a text collated `C` or `POSIX` therefore warns. A collation
+//! other than the default, `C` and `POSIX` is refused. Every PostgreSQL answer
+//! named below was read off PostgreSQL 17 under `en_US.utf8`.
 
-use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
-
-use crate::helpers::{
-    case_fold_functions, catalogs::BothCatalogs, run_translated::run_translated_with,
+use pg2sqlite::{
+    prelude::{Pg2Sqlite, Pg2SqliteOptions},
+    warnings::TranslationWarning,
 };
+
+use crate::helpers::{catalogs::BothCatalogs, run_translated::run_translated_with};
 
 /// The last statement of a translation under `options`, which is the probe.
 fn probe(pg: &str, options: &Pg2SqliteOptions) -> String {
@@ -25,22 +25,6 @@ fn probe(pg: &str, options: &Pg2SqliteOptions) -> String {
         .into_vec()
         .pop()
         .expect("a probe statement")
-}
-
-/// The refusal `pg` earns without fold functions.
-fn refusal(pg: &str) -> String {
-    Pg2Sqlite::default()
-        .sql(pg)
-        .expect("parse")
-        .translate(&Pg2SqliteOptions::default())
-        .expect_err("a fold by the server's LC_CTYPE must refuse without fold functions")
-        .to_string()
-}
-
-/// The first column of each row `pg` answers on a replica registering the
-/// harness's fold functions.
-fn answer(pg: &str) -> Vec<Option<String>> {
-    run_translated_with(pg, &case_fold_functions::with_functions(Pg2SqliteOptions::default()))
 }
 
 /// The shape the README shows, on ASCII literals, which every collation folds
@@ -58,62 +42,70 @@ fn an_ascii_literal_ilike_folds_through_the_builtin() {
     );
 }
 
-/// PostgreSQL answers `ä@example.com` for the first, so the builtin's
-/// `Ä@example.com` is refused rather than emitted, naming the call and the
-/// option.
+/// PostgreSQL folds `Ä` by the server's `LC_CTYPE`, so each fold over text
+/// that may hold more than ASCII is reported.
 #[test]
-fn a_fold_by_the_server_locale_is_refused_without_fold_functions() {
-    for (pg, call) in [
-        ("SELECT lower('Ä@example.com');", "lower('Ä@example.com')"),
-        ("SELECT upper('äbc');", "upper('äbc')"),
-        ("SELECT 'ÄBC' ILIKE 'äbc';", "'ÄBC' ILIKE 'äbc'"),
-        ("CREATE TABLE t (email text); SELECT lower(email) FROM t;", "lower(email)"),
-        ("CREATE TABLE t (email text); SELECT upper($1) FROM t;", "upper($1)"),
+fn case_folds_use_the_builtins_and_warn_beyond_ascii() {
+    let translated = |statement: &str| {
+        let report = Pg2Sqlite::default()
+            .sql(&format!("CREATE TABLE docs (id INTEGER PRIMARY KEY, kind TEXT); {statement}"))
+            .expect("parse")
+            .translate_with_report(&Pg2SqliteOptions::default())
+            .expect("translate");
+        let warnings = report
+            .warnings
+            .iter()
+            .filter(|warning| {
+                matches!(warning, TranslationWarning::LossyDowngrade { construct, .. }
+                    if construct == "case folding")
+            })
+            .count();
+        let emitted = report.script.map(|statement| statement.to_string()).into_vec().pop();
+        (emitted.expect("a statement"), warnings)
+    };
+    for (statement, sql) in [
+        ("SELECT lower(kind) FROM docs;", "SELECT lower(kind) FROM docs"),
+        ("SELECT upper('äbc');", "SELECT upper('äbc')"),
+        (
+            "SELECT kind ILIKE 'a%' FROM docs;",
+            "SELECT lower(kind) LIKE lower('a%') ESCAPE '\\' FROM docs",
+        ),
     ] {
-        let error = refusal(pg);
-        assert!(error.contains("with_case_fold_functions"), "{pg}: {error}");
-        assert!(error.contains(call), "{pg}: {error}");
+        assert_eq!(translated(statement), (sql.to_string(), 1), "{statement}");
     }
-}
-
-/// The registered folds answer what PostgreSQL answers under glibc.
-#[test]
-fn fold_functions_answer_as_the_server_does() {
-    assert_eq!(answer("SELECT lower('ÄBC');"), vec![Some("äbc".to_string())]);
-    assert_eq!(answer("SELECT upper('äbc');"), vec![Some("ÄBC".to_string())]);
-    assert_eq!(answer("SELECT lower('ΣΙΓΜΑ');"), vec![Some("σιγμα".to_string())]);
-    assert_eq!(answer("SELECT upper('straße');"), vec![Some("STRAßE".to_string())]);
-    assert_eq!(answer("SELECT lower('İSTANBUL');"), vec![Some("istanbul".to_string())]);
-    assert_eq!(answer("SELECT upper('ᾀᾇᾐᾗᾠᾧᾳῃῳ');"), vec![Some("ᾈᾏᾘᾟᾨᾯᾼῌῼ".to_string())]);
-    assert_eq!(answer("SELECT 'ÄBC' ILIKE 'äbc';"), vec![Some("1".to_string())]);
+    for statement in [
+        "SELECT lower('ABC');",
+        "SELECT 'ABC' ILIKE 'abc';",
+        "SELECT lower(kind COLLATE \"C\") FROM docs;",
+    ] {
+        assert_eq!(translated(statement).1, 0, "{statement}");
+    }
 }
 
 /// A text collated `C` folds ASCII only on both engines, so it keeps the
-/// builtin without fold functions, and with them too.
+/// builtin.
 #[test]
 fn a_c_collated_text_keeps_the_builtin() {
-    let functions = case_fold_functions::with_functions(Pg2SqliteOptions::default());
-    for options in [Pg2SqliteOptions::default(), functions] {
-        assert_eq!(
-            probe("CREATE TABLE t (code text COLLATE \"C\"); SELECT lower(code) FROM t;", &options),
-            "SELECT lower(code) FROM t"
-        );
-        assert_eq!(
-            probe(
-                "CREATE TABLE t (email text); SELECT upper(email COLLATE \"POSIX\") FROM t;",
-                &options
-            ),
-            "SELECT upper(email COLLATE BINARY) FROM t"
-        );
-    }
+    let options = Pg2SqliteOptions::default();
+    assert_eq!(
+        probe("CREATE TABLE t (code text COLLATE \"C\"); SELECT lower(code) FROM t;", &options),
+        "SELECT lower(code) FROM t"
+    );
+    assert_eq!(
+        probe(
+            "CREATE TABLE t (email text); SELECT upper(email COLLATE \"POSIX\") FROM t;",
+            &options
+        ),
+        "SELECT upper(email COLLATE BINARY) FROM t"
+    );
 }
 
 /// PostgreSQL 18.7 leaves no collation on the column of a `UNION ALL` or a
 /// `VALUES` list whose arms carry two different implicit ones, so the other
 /// operand of a fold decides it and a fold with no other raises. A third
 /// `VALUES` row keeps the conflict, while a further set operation over the
-/// column takes the other arm's collation, as `pg_collation_for` reads. The
-/// default folds through the registered functions and `C` through SQLite's.
+/// column takes the other arm's collation, as `pg_collation_for` reads. A fold
+/// under the default warns, and one under `C` does not.
 #[test]
 fn text_without_a_collation_folds_under_another_operands() {
     let schema = Pg2Sqlite::default()
@@ -123,18 +115,15 @@ fn text_without_a_collation_folds_under_another_operands() {
         .expect("parse the schema")
         .build_schema()
         .expect("build the schema");
-    let options = case_fold_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let translated = |pg: &str| {
         Pg2Sqlite::default()
             .sql(pg)
             .expect("parse the query")
             .translate_with_report_and_schema(&schema, &options)
-            .map(|report| {
-                report.script.map(|statement| statement.to_string()).into_vec().join("\n")
-            })
             .map_err(|error| error.to_string())
     };
-    for (pg, registered) in [
+    for (pg, warned) in [
         ("SELECT x ILIKE 'a' FROM (SELECT a AS x FROM t UNION ALL SELECT u FROM t) s;", true),
         ("SELECT x ILIKE 'a' FROM (VALUES ((SELECT a FROM t)), ((SELECT u FROM t))) s (x);", true),
         (
@@ -150,9 +139,14 @@ fn text_without_a_collation_folds_under_another_operands() {
             false,
         ),
     ] {
-        let script =
+        let report =
             translated(pg).unwrap_or_else(|message| panic!("PostgreSQL answers {pg}: {message}"));
-        assert_eq!(script.contains("pg_lower("), registered, "{pg}: {script}");
+        let warnings = report.warnings;
+        let warns = warnings.iter().any(|warning| {
+            matches!(warning, TranslationWarning::LossyDowngrade { construct, .. }
+                if construct == "case folding")
+        });
+        assert_eq!(warns, warned, "{pg}: {warnings:?}");
     }
     for pg in [
         "SELECT x ILIKE y FROM (SELECT a AS x, a AS y FROM t UNION ALL SELECT u, u FROM t) s;",

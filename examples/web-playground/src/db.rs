@@ -82,9 +82,9 @@ pub enum OpenError {
 /// answering [`request::PLAYGROUND_ROLE`] as the acting role, and
 /// `session_var_funcs` the ones pg2sqlite emits for `current_setting`
 /// references, each a no-arg stub returning `SESSION_VAR_VALUE`. With
-/// `replica_functions` it registers the `jsonb` and case folding
-/// functions of [`request::with_replica_functions`], and then every SQL
-/// function in `helpers`.
+/// `replica_functions` it registers the `jsonb` functions of
+/// [`request::with_replica_functions`], and then every SQL function in
+/// `helpers`.
 pub fn open(
     role_function: Option<&str>,
     session_var_funcs: &[String],
@@ -110,10 +110,7 @@ pub fn open(
         .map_err(|source| OpenError::SessionFunction { name: name.clone(), source })?;
     }
     if replica_functions {
-        request::jsonb_functions()
-            .register(&mut conn)
-            .and_then(|()| request::case_fold_functions().register(&mut conn))
-            .map_err(OpenError::ReplicaFunctions)?;
+        request::jsonb_functions().register(&mut conn).map_err(OpenError::ReplicaFunctions)?;
     }
     for helper in helpers {
         helper

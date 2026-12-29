@@ -1,7 +1,6 @@
 //! Shared test helpers for pg2sqlite integration tests.
 
 pub mod acting;
-pub mod case_fold_functions;
 pub mod catalogs;
 pub mod deployment;
 pub mod emitted_corpus;
@@ -382,7 +381,6 @@ pub fn establish_connection() -> SqliteConnection {
     current_app_department_utils::register_impl(&mut connection, current_app_department_impl)
         .expect("Failed to register current_app_department");
     jsonb_functions::register(&mut connection);
-    case_fold_functions::register(&mut connection);
 
     connection
 }
@@ -624,24 +622,19 @@ pub fn apply_default_parserdb(pg: &str) -> Result<SqliteConnection, Box<dyn std:
 /// Translates `pg` with the `rls_audit` audit table name and returns the
 /// emitted statements joined with newlines.
 pub fn translate_rls_sql(pg: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let options = case_fold_functions::with_functions(jsonb_functions::with_functions(
-        Pg2SqliteOptions::default(),
-    ))
-    .with_rls_audit_table_name("rls_audit");
+    let options = jsonb_functions::with_functions(Pg2SqliteOptions::default())
+        .with_rls_audit_table_name("rls_audit");
     Ok(translate_pg(pg, &options)?.join("\n"))
 }
 
 /// Translates `pg` with the `rls_audit` audit table name and applies every
 /// emitted statement to a fresh in-memory connection.
 pub fn apply_rls_sql(pg: &str) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
-    let options = case_fold_functions::with_functions(jsonb_functions::with_functions(
-        Pg2SqliteOptions::default(),
-    ))
-    .with_rls_audit_table_name("rls_audit");
+    let options = jsonb_functions::with_functions(Pg2SqliteOptions::default())
+        .with_rls_audit_table_name("rls_audit");
     let script = translate_script(pg, &options)?;
     let mut conn = SqliteConnection::establish(":memory:")?;
     jsonb_functions::register(&mut conn);
-    case_fold_functions::register(&mut conn);
     script.register_functions(&mut conn)?;
     for stmt in script.iter() {
         // Emitted DDL is not expressible via the typed DSL.
@@ -848,7 +841,6 @@ fn apply_options_script(
 ) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
     let mut conn = SqliteConnection::establish(":memory:")?;
     jsonb_functions::register(&mut conn);
-    case_fold_functions::register(&mut conn);
     script.register_functions(&mut conn)?;
     for statement in script.iter() {
         // Emitted DDL is not expressible via the typed DSL.

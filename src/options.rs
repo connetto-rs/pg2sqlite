@@ -29,10 +29,7 @@ use crate::{
             withheld::Withheld,
         },
     },
-    traits::{
-        ArrayRepresentation, CaseFoldFunctions, JsonbFunctions, SessionVariableMapping,
-        UuidRepresentation,
-    },
+    traits::{ArrayRepresentation, JsonbFunctions, SessionVariableMapping, UuidRepresentation},
     warnings::DeclaredObject,
 };
 
@@ -105,10 +102,6 @@ pub struct Pg2SqliteOptions {
     /// read as text and compare `jsonb`. `None` refuses what needs any of
     /// them. Set via `with_jsonb_functions`.
     jsonb_functions: Option<JsonbFunctions>,
-    /// The host-registered SQLite functions that fold case as the server
-    /// does. `None` refuses a fold SQLite's own `lower` and `upper` cannot
-    /// answer. Set via `with_case_fold_functions`.
-    case_fold_functions: Option<CaseFoldFunctions>,
     /// Names of host-registered functions the destination SQLite provides,
     /// stored lower-cased because SQLite resolves function names without
     /// regard to case. A name here passes through instead of being refused as
@@ -187,7 +180,6 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             uuid_v7_function_name: Option::<String>::arbitrary(u)?,
             uuid_text_to_blob_function_name: Option::<String>::arbitrary(u)?,
             jsonb_functions: Option::<JsonbFunctions>::arbitrary(u)?,
-            case_fold_functions: Option::<CaseFoldFunctions>::arbitrary(u)?,
             array_representation: Option::<ArrayRepresentation>::arbitrary(u)?,
             rls_table_suffix: String::arbitrary(u)?,
             readonly_deny_trigger_suffix: String::arbitrary(u)?,
@@ -224,7 +216,6 @@ impl Default for Pg2SqliteOptions {
             uuid_v7_function_name: None,
             uuid_text_to_blob_function_name: None,
             jsonb_functions: None,
-            case_fold_functions: None,
             array_representation: None,
             rls_table_suffix: "_rls".to_string(),
             readonly_deny_trigger_suffix: "__readonly".to_string(),
@@ -566,6 +557,8 @@ pub(crate) enum Declaration<'a, DB: sql_traits::traits::DatabaseLike> {
     /// A row level security policy, whose expressions are translated under
     /// whichever statement builds its table's view and triggers.
     Policy(&'a DB::Policy),
+    /// A function a client calls on the replica, by its name as written.
+    Function(&'a str),
 }
 
 #[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
@@ -586,6 +579,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Declaration<'_, DB> {
                 DeclaredObject::of_statement(statement, schema)
             }
             Self::Policy(policy) => Some(DeclaredObject::of_policy(policy)),
+            Self::Function(name) => Some(DeclaredObject::Function { name: name.to_owned() }),
         }
     }
 }
@@ -963,12 +957,12 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
                         | Statement::CreateIndex(_)
                 )
             }
-            None => false,
+            Some(Declaration::Function(_)) | None => false,
         }
     }
 
-    /// The object whose expressions are being translated or the table or
-    /// view written, `None` for a query.
+    /// The object whose expressions are being translated, the function a
+    /// client calls or the table or view written, `None` for a query.
     pub(crate) fn declared_object(&self) -> Option<DeclaredObject> {
         self.declaration.and_then(Declaration::object)
     }
@@ -2370,27 +2364,6 @@ impl Pg2SqliteOptions {
     /// Returns the configured UUID text to blob function name.
     pub fn get_uuid_text_to_blob_function_name(&self) -> Option<&str> {
         self.uuid_text_to_blob_function_name.as_deref()
-    }
-
-    #[must_use]
-    /// Names the SQLite functions the replica registers to fold case as the
-    /// server does.
-    ///
-    /// A `lower` or `upper` call, an `ILIKE`, and a policy reading a setting
-    /// through `lower`, over anything but ASCII text or a text collated `C`
-    /// or `POSIX`, folds by the server's `LC_CTYPE`, which SQLite's own
-    /// `lower` and `upper` answer only for ASCII letters. Each such fold calls
-    /// these functions, and is refused without them. [`CaseFoldFunctions`]
-    /// states what each one answers.
-    pub fn with_case_fold_functions(mut self, functions: CaseFoldFunctions) -> Self {
-        self.case_fold_functions = Some(functions);
-        self
-    }
-
-    #[must_use]
-    /// Returns the configured case fold functions.
-    pub fn get_case_fold_functions(&self) -> Option<&CaseFoldFunctions> {
-        self.case_fold_functions.as_ref()
     }
 
     #[must_use]

@@ -28,7 +28,7 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 sqlparser-expr-eval = { git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main", default-features = false }
 # Reads, prints and computes PostgreSQL intervals, timestamps and time zones the way PostgreSQL 18 does.
 sql-values = { version = "0.9", default-features = false, features = ["tzdb"] }
-# The `jsonb` and case fold functions a replica registers, which the options name.
+# The `jsonb` functions a replica registers, which the options name.
 pg2sqlite-runtime = { version = "0.1", path = "runtime" }
 # The SQLSTATE a replica refusal reports, the type diesel reads PostgreSQL's
 # error codes as.
@@ -93,7 +93,7 @@ default-features = false
 features = ["postgres-18"]
 optional = true
 
-# Registers the replica's `jsonb` and case fold functions on a native or WebAssembly diesel connection.
+# Registers the replica's `jsonb` functions on a native or WebAssembly diesel connection.
 [dependencies.diesel]
 version = "2.4"
 default-features = false
@@ -122,7 +122,7 @@ sqlitegis = [
 ]
 # Derives `Arbitrary` on `Pg2SqliteOptions` and the types it holds, for the fuzz harnesses.
 arbitrary = ["dep:arbitrary", "pg2sqlite-runtime/arbitrary"]
-# `JsonbFunctions::register`, `CaseFoldFunctions::register` and `Script::register_functions` on a diesel `SqliteConnection`.
+# `JsonbFunctions::register` and `Script::register_functions` on a diesel `SqliteConnection`.
 diesel = ["dep:diesel", "pg2sqlite-runtime/diesel"]
 # `parity::replay`, answering rls-parity's row-level security cases, which
 # sql-traits ships behind `parity-fixtures`, on the SQLite replica translated
