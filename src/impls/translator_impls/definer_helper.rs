@@ -73,7 +73,7 @@ use crate::{
     },
     options::{InlinedBody, TranslationContext},
     traits::TranslatorWithContext,
-    warnings::{TranslationWarning, WarningSink},
+    warnings::{DowngradeLocation, TranslationWarning, WarningSink},
 };
 
 /// The SQLite query answering `subquery`, when `subquery` is `SELECT f(...)`
@@ -432,7 +432,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
     let reads_the_written_table = options.reads_written(&lowered);
     if reads_the_written_table && options.shared_sets().is_none() {
         let in_place = lower(&set, name, &declared, names, schema, body, &mut |_| {})?;
-        raise(warnings, emit);
+        raise(warnings, caller, emit);
         return Ok(in_place);
     }
     let mut columns = returned_columns(helper, schema);
@@ -444,7 +444,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
         if let Some(call) = call {
             shared.queries.borrow_mut().keep(call, &query, &warnings);
         }
-        raise(warnings, emit);
+        raise(warnings, caller, emit);
         return Ok(query);
     }
     let query = sql_helper::helper_call(helper, &columns, names, Vec::new(), lowered, options);
@@ -454,7 +454,7 @@ fn helper_query<DB: sql_traits::traits::DatabaseLike>(
             cache.helper_queries.keep(call, &query, &warnings);
         }
     }
-    raise(warnings, emit);
+    raise(warnings, caller, emit);
     Ok(query)
 }
 
@@ -544,9 +544,7 @@ fn kept_query<DB: sql_traits::traits::DatabaseLike>(
     emit: WarningSink<'_>,
 ) -> Option<Query> {
     let mut answer = |kept: &TranslatedSet| {
-        for warning in &kept.warnings {
-            emit(warning.clone());
-        }
+        raise(kept.warnings.iter().cloned(), caller, emit);
         copied(&kept.query, kept.nesting)
     };
     if let Some(shared) = caller.shared_sets()
@@ -630,9 +628,22 @@ pub(crate) fn with_item(
     }
 }
 
-/// Raises `warnings` through `emit`.
-fn raise(warnings: Vec<TranslationWarning>, emit: WarningSink<'_>) {
-    for warning in warnings {
+/// Raises `warnings`, collected translating the body of a helper, through
+/// `emit`, an expression of the body counting as one of the object `caller`
+/// translates.
+fn raise<DB: sql_traits::traits::DatabaseLike>(
+    warnings: impl IntoIterator<Item = TranslationWarning>,
+    caller: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) {
+    for mut warning in warnings {
+        if let TranslationWarning::LossyDowngrade {
+            location: DowngradeLocation::Expression { object: object @ None, .. },
+            ..
+        } = &mut warning
+        {
+            *object = caller.declared_object();
+        }
         emit(warning);
     }
 }

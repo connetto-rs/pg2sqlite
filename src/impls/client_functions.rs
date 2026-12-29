@@ -251,8 +251,7 @@ fn client_function<DB: sql_traits::traits::DatabaseLike>(
         .collect();
     let typed = context.with_parameter_types(&parameter_types);
     let written = typed.with_written_schema(schema);
-    let written =
-        written.with_declaration(Declaration::Statement { statement: &statement, schema });
+    let written = written.with_declaration(Declaration::Function(target.name()));
     let translated = column_access::resolve_columns(&statement, schema, &written)?
         .translated(statement.translate_with_warnings(schema, &written, emit), &written)?;
     let [body @ Statement::Query(_)] = <[Statement; 1]>::try_from(translated).map_err(|_| {

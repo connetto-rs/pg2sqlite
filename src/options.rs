@@ -553,6 +553,8 @@ pub(crate) enum Declaration<'a, DB: sql_traits::traits::DatabaseLike> {
     /// A row level security policy, whose expressions are translated under
     /// whichever statement builds its table's view and triggers.
     Policy(&'a DB::Policy),
+    /// A function a client calls on the replica, by its name as written.
+    Function(&'a str),
 }
 
 #[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
@@ -573,6 +575,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Declaration<'_, DB> {
                 DeclaredObject::of_statement(statement, schema)
             }
             Self::Policy(policy) => Some(DeclaredObject::of_policy(policy)),
+            Self::Function(name) => Some(DeclaredObject::Function { name: name.to_owned() }),
         }
     }
 }
@@ -937,12 +940,12 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
                         | Statement::CreateIndex(_)
                 )
             }
-            None => false,
+            Some(Declaration::Function(_)) | None => false,
         }
     }
 
-    /// The object whose expressions are being translated or the table or
-    /// view written, `None` for a query.
+    /// The object whose expressions are being translated, the function a
+    /// client calls or the table or view written, `None` for a query.
     pub(crate) fn declared_object(&self) -> Option<DeclaredObject> {
         self.declaration.and_then(Declaration::object)
     }
