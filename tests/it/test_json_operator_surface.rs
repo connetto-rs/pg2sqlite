@@ -20,30 +20,24 @@ const DOCUMENT: &str = "CREATE TABLE jd (d jsonb);
 fn answer(expression: &str) -> Vec<Option<String>> {
     run_translated_with(
         &format!("{DOCUMENT} SELECT {expression} FROM jd;"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+        &Pg2SqliteOptions::default(),
     )
 }
 
 fn answer_parserdb(expression: &str) -> Vec<Option<String>> {
     crate::helpers::run_translated::run_translated_with_parserdb(
         &format!("{DOCUMENT} SELECT {expression} FROM jd;"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+        &Pg2SqliteOptions::default(),
     )
 }
 
 /// The rows of a whole script's last statement.
 fn script(pg: &str) -> Vec<Option<String>> {
-    run_translated_with(
-        pg,
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    )
+    run_translated_with(pg, &Pg2SqliteOptions::default())
 }
 
 fn script_parserdb(pg: &str) -> Vec<Option<String>> {
-    crate::helpers::run_translated::run_translated_with_parserdb(
-        pg,
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    )
+    crate::helpers::run_translated::run_translated_with_parserdb(pg, &Pg2SqliteOptions::default())
 }
 
 /// The refusal `pg` earns.
@@ -51,7 +45,7 @@ fn refusal(pg: &str) -> String {
     BothCatalogs::default()
         .sql(pg)
         .expect("fixture parses")
-        .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .expect_err("expected a refusal")
         .to_string()
 }
@@ -60,7 +54,7 @@ fn refusal_parserdb(pg: &str) -> String {
     Pg2Sqlite::default()
         .sql(pg)
         .expect("fixture parses")
-        .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .expect_err("expected a refusal")
         .to_string()
 }

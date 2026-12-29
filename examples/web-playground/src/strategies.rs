@@ -446,13 +446,11 @@ SELECT id FROM jobs WHERE state = 'queued' LIMIT 1 FOR UPDATE SKIP LOCKED;
         group: Group::Functions,
         glyph: Glyph::Code,
         title: "jsonb",
-        reason: "A `jsonb` column stores the text PostgreSQL prints, so `'1.0'::jsonb = '1'::jsonb` holds through a collation comparing by value, and `->>` reads the text PostgreSQL extracts through a function. The replica registers both from `pg2sqlite-runtime`, and the translation refuses `jsonb` until they are named.",
-        difference: Some("Strings inside a document order bytewise."),
-        registration: Some(
-            "let jsonb = JsonbFunctions::new(\"pg_jsonb\", \"pg_jsonb_text\", \"pg_jsonb\");
-jsonb.register(&mut connection)?;
-let options = Pg2SqliteOptions::default().with_jsonb_functions(jsonb);",
+        reason: "A `jsonb` column stores text. A literal is written as PostgreSQL prints it, two documents compare as the text SQLite's `json()` answers for each, and `->>` reads its text through `json_type()`. An order over `jsonb` is refused.",
+        difference: Some(
+            "`1.0` and `1` compare unequal, and a nested document read as text has no space after a comma or a colon.",
         ),
+        registration: None,
         sql: "CREATE TABLE settings (
     id INTEGER PRIMARY KEY,
     doc JSONB NOT NULL

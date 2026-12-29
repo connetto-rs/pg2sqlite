@@ -5,14 +5,10 @@
 
 use pg2sqlite::prelude::{Pg2SqliteOptions, UuidRepresentation};
 
-use crate::helpers::{
-    catalogs::BothCatalogs, jsonb_functions, run_translated::run_translated_with,
-};
+use crate::helpers::{catalogs::BothCatalogs, run_translated::run_translated_with};
 
 fn options() -> Pg2SqliteOptions {
-    jsonb_functions::with_functions(
-        Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text),
-    )
+    Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Text)
 }
 
 /// A script whose trigger on `r` runs `body` for `event`, ending with `tail`.

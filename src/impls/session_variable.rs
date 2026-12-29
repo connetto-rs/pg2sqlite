@@ -725,12 +725,13 @@ pub(crate) fn translate_expr_read<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if let Some(read) = session_read(expr) {
         return translate_session_read(&read, schema, options).map(Some);
     }
     match json_read(expr, schema, options)? {
-        Some(read) => translate_json_read(&read, None, schema, options).map(Some),
+        Some(read) => translate_json_read(&read, None, schema, options, emit).map(Some),
         None => Ok(None),
     }
 }
@@ -742,10 +743,11 @@ pub(crate) fn translate_cast<DB: sql_traits::traits::DatabaseLike>(
     inner: &Expr,
     data_type: &DataType,
     schema: &DB,
-    options: &Pg2SqliteOptions,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Option<Expr>, Error> {
     if let Some(read) = json_read(inner, schema, options)? {
-        return translate_json_read(&read, Some(data_type), schema, options).map(Some);
+        return translate_json_read(&read, Some(data_type), schema, options, emit).map(Some);
     }
     let Some((name, empty_is_null)) = setting_text(inner, schema, options)? else {
         return Ok(None);
@@ -1010,7 +1012,8 @@ pub(crate) fn translate_json_read<DB: sql_traits::traits::DatabaseLike>(
     read: &JsonRead,
     cast: Option<&DataType>,
     schema: &DB,
-    options: &Pg2SqliteOptions,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, Error> {
     let setting = setting(&read.name, options)?;
     let field = declared_field(setting, &read.path)?;
@@ -1027,7 +1030,10 @@ pub(crate) fn translate_json_read<DB: sql_traits::traits::DatabaseLike>(
         BinaryOperator::Arrow,
         &sqlite_json_path(&pattern, &read.path)?,
     );
-    let text = crate::impls::jsonb::extracted_text(json, options, &pattern)?;
+    // A nested document casts to no type but text.
+    let nested_documents = crate::impls::jsonb::is_text_type(declared, schema);
+    let text =
+        crate::impls::jsonb::extracted_text(&pattern, json, nested_documents, options, emit)?;
     typed_reading(&pattern, declared, cast, text, schema, options)
 }
 

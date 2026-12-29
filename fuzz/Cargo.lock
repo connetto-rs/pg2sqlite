@@ -848,10 +848,8 @@ dependencies = [
 name = "pg2sqlite-runtime"
 version = "0.1.0"
 dependencies = [
- "arbitrary",
  "diesel",
  "diesel-dynamic-schema",
- "sql-values",
 ]
 
 [[package]]

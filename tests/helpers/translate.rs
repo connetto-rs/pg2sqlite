@@ -16,7 +16,7 @@ pub fn assert_refused(pg: &str, needle: &str) {
     let error = BothCatalogs::default()
         .sql(pg)
         .expect("parse")
-        .translate_to_sql(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate_to_sql(&Pg2SqliteOptions::default())
         .expect_err("should be refused at translation time");
     assert!(error.to_string().contains(needle), "refusal {error} should name {needle}");
 }
@@ -25,7 +25,7 @@ pub fn assert_refused_parserdb(pg: &str, needle: &str) {
     let error = Pg2Sqlite::default()
         .sql(pg)
         .expect("parse")
-        .translate_to_sql(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate_to_sql(&Pg2SqliteOptions::default())
         .expect_err("should be refused at translation time");
     assert!(error.to_string().contains(needle), "refusal {error} should name {needle}");
 }
@@ -39,7 +39,7 @@ pub fn translate_default(sql: &str) -> String {
     BothCatalogs::default()
         .sql(sql)
         .unwrap()
-        .translate(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .unwrap()
         .into_vec()
         .iter()
@@ -55,7 +55,7 @@ pub fn translate_default(sql: &str) -> String {
 ///
 /// Returns the error parsing or translating `sql` raises.
 pub fn translate_default_on_server(sql: &str) -> Result<Vec<String>, pg2sqlite::errors::Error> {
-    translate_on_server(sql, &super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+    translate_on_server(sql, &Pg2SqliteOptions::default())
         .map(|script| script.iter().map(ToString::to_string).collect())
 }
 
@@ -63,7 +63,7 @@ pub fn translate_default_parserdb(sql: &str) -> String {
     Pg2Sqlite::default()
         .sql(sql)
         .unwrap()
-        .translate(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .unwrap()
         .into_vec()
         .iter()
@@ -78,7 +78,7 @@ pub fn translate_default_err(sql: &str) -> String {
     BothCatalogs::default()
         .sql(sql)
         .unwrap()
-        .translate(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .unwrap_err()
         .to_string()
 }
@@ -87,7 +87,7 @@ pub fn translate_default_err_parserdb(sql: &str) -> String {
     Pg2Sqlite::default()
         .sql(sql)
         .unwrap()
-        .translate(&super::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .unwrap_err()
         .to_string()
 }
@@ -137,17 +137,11 @@ pub fn translate_statements_and_first_query_parserdb(
 
 /// [`translate_statements_and_first_query`] with default options.
 pub fn translate_default_statements_and_first_query(sql: &str) -> (Vec<String>, String) {
-    translate_statements_and_first_query(
-        sql,
-        &super::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    )
+    translate_statements_and_first_query(sql, &Pg2SqliteOptions::default())
 }
 
 pub fn translate_default_statements_and_first_query_parserdb(sql: &str) -> (Vec<String>, String) {
-    translate_statements_and_first_query_parserdb(
-        sql,
-        &super::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    )
+    translate_statements_and_first_query_parserdb(sql, &Pg2SqliteOptions::default())
 }
 
 /// [`translate_statements_and_first_query`] for a request whose `TimeZone` is

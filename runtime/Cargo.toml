@@ -4,21 +4,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "The SQLite functions and collation a pg2sqlite replica registers so jsonb and SQL helpers answer as PostgreSQL does."
+description = "The translated SQL helpers a pg2sqlite replica registers, and the reader of its refusals."
 homepage = "https://pg2sqlite.luca.phd"
 repository = "https://github.com/connetto-rs/pg2sqlite"
 documentation = "https://docs.rs/pg2sqlite-runtime"
 readme = "README.md"
-keywords = ["postgresql", "sqlite", "jsonb", "collation", "diesel"]
+keywords = ["postgresql", "sqlite", "replica", "triggers", "diesel"]
 categories = ["database", "no-std"]
 
-[dependencies]
-# Reads, prints and compares jsonb the way PostgreSQL 18 does.
-sql-values = { version = "0.9", default-features = false }
-# Derives `Arbitrary` on `JsonbFunctions` for pg2sqlite's fuzz harnesses.
-arbitrary = { version = "1", features = ["derive"], optional = true }
-
-# Registers the functions and collation on a native or WebAssembly diesel connection.
+# Registers the helpers on a native or WebAssembly diesel connection.
 [dependencies.diesel]
 version = "2.4"
 default-features = false
@@ -34,7 +28,7 @@ optional = true
 
 [dev-dependencies]
 diesel = { version = "2.4", features = ["sqlite"] }
-# The doctests and tests register the functions through `diesel`.
+# The doctests load the statement refusals through `diesel`.
 pg2sqlite-runtime = { path = ".", features = ["diesel"] }
 
 # Diesel leaves the WebAssembly SQLite build to the application, and the tests choose the bundled one.
@@ -42,9 +36,7 @@ pg2sqlite-runtime = { path = ".", features = ["diesel"] }
 sqlite-wasm-rs = "0.7"
 
 [features]
-# Derives `Arbitrary` on `JsonbFunctions`.
-arbitrary = ["dep:arbitrary"]
-# The `register` of `JsonbFunctions` and `HelperFunction` on a diesel `SqliteConnection`.
+# The `register` of `HelperFunction` and the authorizer of the statement refusals on a diesel `SqliteConnection`.
 diesel = ["dep:diesel", "dep:diesel-dynamic-schema"]
 
 [lints]

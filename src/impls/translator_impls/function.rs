@@ -1353,6 +1353,26 @@ fn declares_function_by_option(name: &str, options: &Pg2SqliteOptions) -> bool {
         || options.get_runtime_role_function().is_some_and(matches)
 }
 
+/// Puts the key and value `pairs` of an object in the order `jsonb` holds its
+/// keys, by length and then by bytes. Answers `false`, the pairs as they were,
+/// when a key is no string literal, alone or cast to text, or is written
+/// twice.
+fn order_jsonb_keys(pairs: &mut [[Expr; 2]]) -> bool {
+    fn rank([key, _]: &[Expr; 2]) -> Option<(usize, &str)> {
+        let key = match key {
+            Expr::Cast { expr, data_type: DataType::Text, .. } => expr,
+            other => other,
+        };
+        single_quoted_literal(key).map(|key| (key.len(), key))
+    }
+    let mut keys = alloc::collections::BTreeSet::new();
+    if !pairs.iter().all(|pair| rank(pair).is_some_and(|rank| keys.insert(rank))) {
+        return false;
+    }
+    pairs.sort_by(|left, right| rank(left).cmp(&rank(right)));
+    true
+}
+
 /// True when `expr` already carries JSON, so `to_json` has nothing to convert.
 ///
 /// Recognised syntactically, so a column's document is found by `json_value`
@@ -2426,14 +2446,25 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                             .to_string(),
                     ));
                 }
-                let mut arguments = Vec::with_capacity(exprs.len());
-                for [key, value] in exprs.as_chunks::<2>().0 {
-                    arguments.push(json_key(key, "json_build_object", schema, options, emit)?);
-                    arguments.push(json_value(value, "json_build_object", schema, options, emit)?);
+                let mut pairs = exprs
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[key, value]| {
+                        Ok([
+                            json_key(key, "json_build_object", schema, options, emit)?,
+                            json_value(value, "json_build_object", schema, options, emit)?,
+                        ])
+                    })
+                    .collect::<Result<Vec<_>, crate::errors::Error>>()?;
+                if crate::impls::function_helpers::is_function_named(&func, "jsonb_build_object")
+                    && !order_jsonb_keys(&mut pairs)
+                {
+                    crate::impls::jsonb::warn_of_unseen_value(&func, options, emit);
                 }
                 Ok(simple_function_expr(
                     "json_object",
-                    arguments,
+                    pairs.into_iter().flatten().collect(),
                     translate_window_type(func.over.as_ref(), schema, options, emit)?,
                 ))
             }

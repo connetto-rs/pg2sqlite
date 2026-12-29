@@ -9,10 +9,7 @@ use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, SqlState, postgres_erro
 use sqlstate::pg;
 
 use crate::{
-    helpers::{
-        jsonb_functions::with_functions,
-        postgres::{ServerDatabase, apply, fresh_database},
-    },
+    helpers::postgres::{ServerDatabase, apply, fresh_database},
     test_runtime_role::{act_as, batch, deliver, options, replica, replica_with},
 };
 
@@ -128,7 +125,7 @@ fn both(schema: &str) -> (ServerDatabase, SqliteConnection) {
     );
     let mut postgres = fresh_database();
     apply(postgres.connection(), &schema).expect("PostgreSQL takes the schema");
-    let options = with_functions(options()).with_array_representation(ArrayRepresentation::Json);
+    let options = options().with_array_representation(ArrayRepresentation::Json);
     let mut sqlite = replica_with(&schema, &options);
     act_as(Some("alice"));
     let row = (tags::id.eq(1), tags::label.eq(r#"{"a":[1]}"#), tags::scalar.eq("1"));

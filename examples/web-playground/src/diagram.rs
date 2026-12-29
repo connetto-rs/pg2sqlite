@@ -191,7 +191,6 @@ fn built(
     let mut connection = db::open(
         settings.role_function(),
         &session_functions,
-        settings.replica_functions,
         &script.functions,
     )?;
     let sql: String = script.iter().map(|statement| format!("{statement};\n")).collect();

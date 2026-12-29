@@ -23,9 +23,7 @@ use sql_traits::structs::{Deployment, JsonField, SessionSetting, SetPacking, Set
 use sqlparser::ast::DataType;
 
 use super::harness::apply_with_seed;
-use crate::helpers::{
-    acting::ActingAs, catalogs::BothCatalogs, jsonb_functions, postgres as postgres_harness,
-};
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs, postgres as postgres_harness};
 
 const SCHEMA: &str = "
 CREATE TABLE docs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, team INTEGER NOT NULL);
@@ -378,7 +376,7 @@ fn postgres(predicate: &str, acting: &str) -> postgres_harness::ServerDatabase {
 }
 
 fn options(acting: &str) -> Pg2SqliteOptions {
-    jsonb_functions::with_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
         .with_rls_audit_table_name("rls_audit")
         .with_deployment(deployment())
         .acting_as(acting)
@@ -406,7 +404,6 @@ fn sqlite(predicate: &str, acting: &str) -> SqliteConnection {
     app_team_ids_utils::register_impl(&mut connection, current_value)
         .expect("register app_team_ids");
     jwt_claims_utils::register_impl(&mut connection, current_value).expect("register jwt_claims");
-    jsonb_functions::register(&mut connection);
     apply_with_seed(&mut connection, &translated.into_vec(), |connection| {
         seed!(connection, docs_rls);
     });

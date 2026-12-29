@@ -110,8 +110,7 @@ fn mapped(options: Pg2SqliteOptions) -> Pg2SqliteOptions {
 
 /// Options storing UUIDs as blobs, which the table's `id` needs.
 fn base() -> Pg2SqliteOptions {
-    crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_uuid_representation(UuidRepresentation::Blob)
+    Pg2SqliteOptions::default().with_uuid_representation(UuidRepresentation::Blob)
 }
 
 fn options() -> Pg2SqliteOptions {
@@ -565,7 +564,9 @@ fn an_uncast_field_read_answers_the_field_text() {
     )
     .expect("translates");
     assert!(
-        translated.ends_with(r#"WHERE owner = pg_jsonb_text(request_jwt_claims() -> '$."sub"')"#),
+        translated.ends_with(
+            r#"WHERE owner = (SELECT CASE json_type(pg2sqlite_operand_0) WHEN 'text' THEN pg2sqlite_operand_0 ->> '$' ELSE NULLIF(pg2sqlite_operand_0, 'null') END FROM (SELECT request_jwt_claims() -> '$."sub"' AS pg2sqlite_operand_0))"#
+        ),
         "{translated}"
     );
 }
@@ -617,24 +618,6 @@ fn a_json_setting_is_read_field_by_field() {
         &options(),
     );
     assert!(jsonb.to_string().contains("->>"), "asks for the text read: {jsonb}");
-}
-
-/// A field crosses through the registered `jsonb` text function, so a
-/// translation that names none is refused with the instructions.
-#[test]
-fn a_field_read_without_jsonb_functions_is_refused() {
-    let options = mapped(
-        Pg2SqliteOptions::default()
-            .with_uuid_representation(UuidRepresentation::Blob)
-            .with_deployment(deployment()),
-    )
-    .acting_as("alice");
-    let error = refusal_parserdb(
-        "SELECT id FROM t WHERE owner = (current_setting('request.jwt.claims')::jsonb -> 'app' ->> 'role');",
-        &options,
-    );
-    assert!(error.to_string().contains("with_jsonb_functions"), "{error}");
-    assert!(error.to_string().contains("JsonbFunctions::register"), "{error}");
 }
 
 /// Coming back, the deployment says whether a request may leave the setting

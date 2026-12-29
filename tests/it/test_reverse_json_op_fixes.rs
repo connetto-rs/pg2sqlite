@@ -36,7 +36,7 @@ fn assert_rejected_with(sqlite_sql: &str, want: &str) {
 /// The PostgreSQL the reverse direction answers for what the forward direction
 /// emits for `select`, parsed as PostgreSQL.
 fn round_trip(select: &str) -> String {
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default());
+    let options = Pg2SqliteOptions::default();
     let sql = format!("{SCHEMA}\n{select};");
     let tr = Pg2Sqlite::default().sql(&sql).expect("forward parse");
     let stmts = tr.clone().translate(&options).expect("forward translate").into_vec();
@@ -54,8 +54,7 @@ fn round_trip(select: &str) -> String {
     pg
 }
 
-/// The forward direction's collations exist only on the replica, so the
-/// PostgreSQL it reverses to carries none.
+/// PostgreSQL takes no collation on `jsonb`, so the round trip writes none.
 #[test]
 fn jsonb_collations_do_not_reach_postgres() {
     for select in [
@@ -68,8 +67,6 @@ fn jsonb_collations_do_not_reach_postgres() {
         let pg = round_trip(select);
         assert!(!pg.to_uppercase().contains("COLLATE"), "{select} reversed to {pg}");
     }
-    let pg = rev("SELECT payload COLLATE PG_JSONB_ORDER FROM t").expect("reverse");
-    assert!(!pg.to_uppercase().contains("COLLATE"), "{pg}");
     assert_rejected_with("SELECT CAST(id AS TEXT) COLLATE BINARY FROM t", "SQLite-only");
 }
 

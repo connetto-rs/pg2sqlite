@@ -68,8 +68,6 @@ pub enum OpenError {
         #[source]
         source: diesel::result::Error,
     },
-    #[error("could not register the replica functions: {0}")]
-    ReplicaFunctions(#[source] diesel::result::Error),
     #[error("could not register the SQL function '{name}': {source}")]
     Helper {
         name: String,
@@ -81,14 +79,11 @@ pub enum OpenError {
 /// Opens a fresh in-memory connection. `role_function` names the function
 /// answering [`request::PLAYGROUND_ROLE`] as the acting role, and
 /// `session_var_funcs` the ones pg2sqlite emits for `current_setting`
-/// references, each a no-arg stub returning `SESSION_VAR_VALUE`. With
-/// `replica_functions` it registers the `jsonb` functions of
-/// [`request::with_replica_functions`], and then every SQL function in
-/// `helpers`.
+/// references, each a no-arg stub returning `SESSION_VAR_VALUE`. It then
+/// registers every SQL function in `helpers`.
 pub fn open(
     role_function: Option<&str>,
     session_var_funcs: &[String],
-    replica_functions: bool,
     helpers: &[HelperFunction],
 ) -> Result<SqliteConnection, OpenError> {
     ensure_auto_extensions();
@@ -109,9 +104,6 @@ pub fn open(
         )
         .map_err(|source| OpenError::SessionFunction { name: name.clone(), source })?;
     }
-    if replica_functions {
-        request::jsonb_functions().register(&mut conn).map_err(OpenError::ReplicaFunctions)?;
-    }
     for helper in helpers {
         helper
             .register(&mut conn)
@@ -124,11 +116,9 @@ pub fn open(
 pub fn reopen(
     role_function: Option<&str>,
     session_var_funcs: &[String],
-    replica_functions: bool,
     helpers: &[HelperFunction],
 ) -> Result<(), String> {
-    let conn = open(role_function, session_var_funcs, replica_functions, helpers)
-        .map_err(|e| e.to_string())?;
+    let conn = open(role_function, session_var_funcs, helpers).map_err(|e| e.to_string())?;
     CONN.with(|cell| *cell.borrow_mut() = Some(conn));
     Ok(())
 }

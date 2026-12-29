@@ -1,11 +1,9 @@
 //! Parity for `jsonb` values against PostgreSQL 18: the text a value is stored
-//! as, and its equality, `UNIQUE`, `DISTINCT`, `GROUP BY` and `ORDER BY`,
-//! whether the value is written as a literal, bound as a parameter, or
-//! computed in SQL.
+//! as, its equality, the text read out of it, and its path writes.
 //!
-//! PostgreSQL stores `jsonb` as a normalised document, prints it with its keys
-//! in `jsonb` order, and compares numbers by value, so `1.0` equals `1` while
-//! each prints as written.
+//! PostgreSQL stores `jsonb` as a normalised document and prints it with its
+//! keys in `jsonb` order. The replica holds a literal as that text, and a
+//! computed value as the text SQLite's JSON functions write.
 
 use diesel::{
     prelude::*,
@@ -13,10 +11,11 @@ use diesel::{
     sqlite::SqliteConnection,
 };
 use pg2sqlite::prelude::Pg2SqliteOptions;
+use sql_values::postgres::PgJsonb;
 
 use crate::helpers::{
     catalogs::BothCatalogs,
-    establish_connection, jsonb_functions,
+    establish_connection,
     postgres::{self as postgres_harness, Outcome},
 };
 
@@ -33,10 +32,6 @@ enum Step {
 struct Row {
     #[diesel(sql_type = Nullable<Text>)]
     value: Option<String>,
-}
-
-fn options() -> Pg2SqliteOptions {
-    jsonb_functions::with_functions(Pg2SqliteOptions::default())
 }
 
 /// What PostgreSQL does with `steps` over `schema`, and the rows `queries`
@@ -98,7 +93,7 @@ fn sqlite(
     steps: &[Step],
     queries: &[&str],
 ) -> (Vec<Outcome>, Vec<Vec<String>>) {
-    let options = options();
+    let options = Pg2SqliteOptions::default();
     let mut connection: SqliteConnection = establish_connection();
     for statement in translated(parserdb_only, "", schema, &options)
         .unwrap_or_else(|error| panic!("pg2sqlite refused the schema: {error}"))
@@ -151,19 +146,28 @@ fn read(rows: QueryResult<Vec<Row>>, query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Runs `steps` and `queries` on both engines, asserts they agree, and
-/// answers PostgreSQL's rows.
+/// `row` as PostgreSQL prints it when it is a `jsonb` document, whose
+/// whitespace and place of an added key the replica leaves as SQLite writes
+/// them.
+fn as_document(row: &str) -> String {
+    PgJsonb::parse(row).map_or_else(|_| row.to_owned(), |document| document.to_string())
+}
+
+/// Runs `steps` and `queries` on both engines, asserts they agree once `read`
+/// is applied to the replica's rows, and answers PostgreSQL's rows.
 fn assert_parity(
     parserdb_only: bool,
     schema: &str,
     steps: &[Step],
     queries: &[&str],
+    read: fn(&str) -> String,
 ) -> Vec<Vec<String>> {
     let (source_outcomes, source_rows) = postgres(schema, steps, queries);
     let (replica_outcomes, replica_rows) = sqlite(parserdb_only, schema, steps, queries);
     assert_eq!(replica_outcomes, source_outcomes, "the writes' outcomes differ");
     for ((query, replica), source) in queries.iter().zip(&replica_rows).zip(&source_rows) {
-        assert_eq!(replica, source, "{query}");
+        let replica: Vec<String> = replica.iter().map(|row| read(row)).collect();
+        assert_eq!(&replica, source, "{query}");
     }
     source_rows
 }
@@ -191,6 +195,7 @@ fn literals_are_stored_as_postgresql_prints_them() {
             Step::Sql(r#"INSERT INTO docs (id, body) VALUES (11, '"\u0000"')"#),
         ],
         &["SELECT body::text AS value FROM docs ORDER BY id"],
+        str::to_owned,
     );
     assert_eq!(rows[0][0], r#"{"a": 3, "b": 2}"#);
     assert_eq!(rows[0][1], r#"[1, {"a": [true, false], "bb": null}]"#);
@@ -198,41 +203,50 @@ fn literals_are_stored_as_postgresql_prints_them() {
 }
 
 const VALUES: &[Step] = &[Step::Sql(
-    r#"INSERT INTO docs (id, body) VALUES (1, '1'), (2, '1.0'), (3, '1.00'), (4, '2'), (5, '"a"'), (6, '"B"'), (7, '[]'), (8, 'null'), (9, '{"a":1}'), (10, '{"a":1.0}'), (11, '[1, 2]'), (12, 'true'), (13, '[]'), (14, '{"b": 1}'), (15, '{"a": 1, "b": 2}')"#,
+    r#"INSERT INTO docs (id, body) VALUES (1, '1'), (2, '2'), (3, '2.50'), (4, '"a"'), (5, '"B"'), (6, '[]'), (7, 'null'), (8, '{"a":1}'), (9, '{ "a" : 1 }'), (10, '[1, 2]'), (11, 'true'), (12, '[]'), (13, '{"b": 1}'), (14, '{"a": 1, "b": 2}'), (15, '{"b": 2, "a": 1}'), (16, NULL)"#,
 )];
 
+/// Every number of the fixture has one spelling, since the replica compares
+/// the text of the documents.
 #[test]
-fn comparisons_follow_jsonb_equality_and_order() {
+fn comparisons_follow_jsonb_equality_and_refuse_its_order() {
     assert_parity(
         false,
         TABLE,
         VALUES,
         &[
-            "SELECT id::text AS value FROM docs WHERE body = '1.00' ORDER BY id",
-            r#"SELECT id::text AS value FROM docs WHERE body = '{"a": 1.000}' ORDER BY id"#,
-            r#"SELECT id::text AS value FROM docs WHERE body <> '{"a": 1.000}' ORDER BY id"#,
-            r#"SELECT id::text AS value FROM docs WHERE body IS DISTINCT FROM '{"a": 1.0}' ORDER BY id"#,
-            r#"SELECT id::text AS value FROM docs WHERE body IN ('2.0', '{"a": 1}') ORDER BY id"#,
-            "SELECT id::text AS value FROM docs WHERE body < '2' ORDER BY id",
-            "SELECT id::text AS value FROM docs WHERE body BETWEEN '1' AND '\"a\"' ORDER BY id",
+            "SELECT id::text AS value FROM docs WHERE body = '2.50' ORDER BY id",
+            r#"SELECT id::text AS value FROM docs WHERE body = '{"b":2,"a":1}' ORDER BY id"#,
+            r#"SELECT id::text AS value FROM docs WHERE body <> '{"a": 1}' ORDER BY id"#,
+            r#"SELECT id::text AS value FROM docs WHERE body IS DISTINCT FROM '{"a":1}' ORDER BY id"#,
+            r#"SELECT id::text AS value FROM docs WHERE body IN ('2', '{"a": 1}') ORDER BY id"#,
             "SELECT a.id::text AS value FROM docs a JOIN docs b ON a.body = b.body AND a.id < b.id \
          ORDER BY a.id, b.id",
-            "SELECT CASE body WHEN '1.0' THEN 'one' ELSE 'other' END AS value FROM docs ORDER BY id",
+            "SELECT CASE body WHEN '1' THEN 'one' ELSE 'other' END AS value FROM docs ORDER BY id",
         ],
+        str::to_owned,
     );
+    for condition in ["body < '2'", "body BETWEEN '1' AND '\"a\"'"] {
+        let query = format!("SELECT id::text AS value FROM docs WHERE {condition};");
+        let refusal =
+            translated(false, TABLE, &query, &Pg2SqliteOptions::default()).expect_err(condition);
+        assert!(refusal.contains("orders jsonb values"), "{condition}: {refusal}");
+    }
 }
 
 const COMPUTED_DEFAULTS: &str = r#"CREATE TABLE docs (id INTEGER PRIMARY KEY, j JSON, built JSONB DEFAULT json_build_object('b', 1, 'a', 2.0), converted JSONB DEFAULT '{"b":1,"a":2.50}'::json, mirrored JSONB GENERATED ALWAYS AS (j) STORED);"#;
 
-/// The function sits in defaults and generated columns, which SQLite runs only
-/// for a function registered as innocuous once the schema is untrusted.
+/// SQLite runs a default or a generated column of an untrusted schema only over
+/// functions it holds innocuous.
 #[test]
-fn the_function_runs_where_the_schema_is_untrusted() {
+fn computed_defaults_and_generated_columns_run_where_the_schema_is_untrusted() {
     let mut connection: SqliteConnection = establish_connection();
     diesel::sql_query("PRAGMA trusted_schema = OFF")
         .execute(&mut connection)
         .expect("distrust the schema");
-    for statement in translated(false, "", COMPUTED_DEFAULTS, &options()).expect("translate") {
+    for statement in
+        translated(false, "", COMPUTED_DEFAULTS, &Pg2SqliteOptions::default()).expect("translate")
+    {
         // The schema is translator output, a runtime string.
         diesel::sql_query(&statement)
             .execute(&mut connection)
@@ -274,6 +288,7 @@ fn text_extraction_answers_postgresql_text_for_every_value_kind() {
              WHERE jsonb_extract_path_text(body, 'k') = '123456789012345678901234567890' \
              ORDER BY id",
         ],
+        as_document,
     );
     assert_eq!(rows[0][0], "a\nb \"q\" é");
     assert_eq!(rows[0][3..5], ["1.50", "100"]);
@@ -282,53 +297,6 @@ fn text_extraction_answers_postgresql_text_for_every_value_kind() {
         ["true", "false", "NULL", r#"{"a": [1, 2], "b": 1}"#, r#"[1, "x"]"#, "NULL"]
     );
     assert_eq!(rows[7], ["3", "4", "5", "6", "9", "10"]);
-}
-
-/// Missing host support refuses a `JSONB` column with registration
-/// instructions.
-#[test]
-fn a_jsonb_column_without_named_functions_is_refused() {
-    let error = translated(false, "", TABLE, &Pg2SqliteOptions::default())
-        .expect_err("JSONB requires registered host support");
-    assert!(error.contains("jsonb"), "{error}");
-    assert!(error.contains("with_jsonb_functions"), "{error}");
-    assert!(error.contains("JsonbFunctions::register"), "{error}");
-}
-
-/// Reversed canonicalisation returns PostgreSQL's canonical document text.
-#[test]
-fn the_canonicalising_function_reverses_to_postgresql_text() {
-    let translator = BothCatalogs::default().sql(TABLE).expect("parse schema");
-    let reversed = translator
-        .reverse_sql(
-            r#"SELECT CAST(pg_jsonb('{"b":2,"a":1.00,"a":3}') AS TEXT) AS value"#,
-            &options(),
-        )
-        .expect("reverse canonical function");
-    let query = reversed.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-    let (_, rows) = postgres(TABLE, &[], &[&query]);
-    assert_eq!(rows, [vec![r#"{"a": 3, "b": 2}"#.to_owned()]]);
-}
-
-/// The text function reverses to the text PostgreSQL extracts, so a
-/// translated `->>` read comes back answering the same rows.
-#[test]
-fn the_text_function_reverses_to_postgresql_text() {
-    let translator = BothCatalogs::default().sql(TABLE).expect("parse schema");
-    let reversed = translator
-        .reverse_sql(
-            r#"SELECT pg_jsonb_text(body -> 'k') AS value FROM docs
-               UNION ALL SELECT pg_jsonb_text('"a\nb"') UNION ALL SELECT pg_jsonb_text('true')"#,
-            &options(),
-        )
-        .expect("reverse the text function");
-    let query = reversed.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-    let (_, rows) = postgres(
-        TABLE,
-        &[Step::Sql(r#"INSERT INTO docs (id, body) VALUES (1, '{"k": 1.50}')"#)],
-        &[&query],
-    );
-    assert_eq!(rows, [vec!["1.50".to_owned(), "a\nb".to_owned(), "true".to_owned()]]);
 }
 
 /// One document per value kind, in `body` as `jsonb` and in `j` as `json`
@@ -382,11 +350,14 @@ fn json_paths_preserve_keys_and_write_failures() {
             TABLE,
             &[KINDS],
             &[
-                "SELECT jsonb_set(body, '{\"a\\\\b\"}', '9')::text || jsonb_set(body, '{\"a\\\"b\"}', \
-             '9')::text || jsonb_set(body, '{\"a,b\"}', '9')::text || jsonb_set(body, '{\" a \"}', \
-             '9')::text AS value FROM docs WHERE id = 10",
-                "SELECT (body #- '{\"a\\\\b\"}')::text || (body #- '{\"a\\\"b\"}')::text \
-             || (body #- '{\"a.b\"}')::text || (body #- '{}')::text AS value FROM docs WHERE id = 10",
+                r#"SELECT jsonb_set(body, '{"a\\b"}', '9')::text AS value FROM docs WHERE id = 10"#,
+                r#"SELECT jsonb_set(body, '{"a\"b"}', '9')::text AS value FROM docs WHERE id = 10"#,
+                r#"SELECT jsonb_set(body, '{"a,b"}', '9')::text AS value FROM docs WHERE id = 10"#,
+                r#"SELECT jsonb_set(body, '{" a "}', '9')::text AS value FROM docs WHERE id = 10"#,
+                r#"SELECT (body #- '{"a\\b"}')::text AS value FROM docs WHERE id = 10"#,
+                r#"SELECT (body #- '{"a\"b"}')::text AS value FROM docs WHERE id = 10"#,
+                r#"SELECT (body #- '{"a.b"}')::text AS value FROM docs WHERE id = 10"#,
+                "SELECT (body #- '{}')::text AS value FROM docs WHERE id = 10",
                 "SELECT (body #> '{a,\"1\"}')::text || (body #>> '{a, \"0\"}') AS value FROM docs \
              WHERE id = 7",
             ],
@@ -417,9 +388,7 @@ fn json_paths_preserve_keys_and_write_failures() {
                 Step::Sql("UPDATE docs SET body = body #- '{a,b,x}' WHERE id IN (3, 6, 8)"),
                 Step::Sql("UPDATE docs SET body = jsonb_set(body, '{a,c,x}', '9') WHERE id = 8"),
             ],
-            &[
-                "SELECT id::text || ' ' || coalesce(body::text, 'NULL') AS value FROM docs ORDER BY id",
-            ],
+            &["SELECT coalesce(body::text, 'NULL') AS value FROM docs ORDER BY id"],
         ),
         (
             "path_writes_take_the_empty_path_and_a_null_value_as_postgresql_does",
@@ -439,7 +408,7 @@ fn json_paths_preserve_keys_and_write_failures() {
                 Step::Sql("UPDATE docs SET body = jsonb_insert(body, '{b}', NULL) WHERE id = 8"),
             ],
             &[
-                "SELECT id::text || ' ' || coalesce(body::text, 'NULL') AS value FROM docs ORDER BY id",
+                "SELECT coalesce(body::text, 'NULL') AS value FROM docs ORDER BY id",
                 "SELECT coalesce(jsonb_set(body, '{a}', NULL, false)::text, 'NULL') AS value \
              FROM docs ORDER BY id",
             ],
@@ -447,7 +416,7 @@ fn json_paths_preserve_keys_and_write_failures() {
     ];
     for (case_name, schema, steps, queries) in cases {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert_parity(false, schema, steps, queries);
+            assert_parity(false, schema, steps, queries, as_document);
         }))
         .unwrap_or_else(|_| panic!("{case_name}"));
     }

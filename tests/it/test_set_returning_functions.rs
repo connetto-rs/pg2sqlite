@@ -34,17 +34,14 @@ const FIXTURE: &str = "CREATE TABLE t (id INT PRIMARY KEY, payload JSONB);
 
 /// Runs `query` against the fixture and returns the first column of every row.
 fn rows(query: &str) -> Vec<Option<String>> {
-    run_translated_with(
-        &format!("{FIXTURE} {query};"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-    )
+    run_translated_with(&format!("{FIXTURE} {query};"), &Pg2SqliteOptions::default())
 }
 
 fn refuse(query: &str) -> String {
     BothCatalogs::default()
         .sql(&format!("{FIXTURE} {query};"))
         .expect("parse")
-        .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .expect_err("this function has no SQLite table-valued form")
         .to_string()
 }
@@ -53,7 +50,7 @@ fn refuse_parserdb(query: &str) -> String {
     Pg2Sqlite::default()
         .sql(&format!("{FIXTURE} {query};"))
         .expect("parse")
-        .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))
+        .translate(&Pg2SqliteOptions::default())
         .expect_err("this function has no SQLite table-valued form")
         .to_string()
 }
@@ -73,12 +70,12 @@ fn a_view_reads_the_columns_of_a_declared_function() {
         LANGUAGE sql STABLE AS $$ SELECT id, flag, doc FROM items $$;
         CREATE FUNCTION pair_of(OUT id INT, OUT flag BOOLEAN)
         LANGUAGE sql STABLE AS $$ SELECT 1, true $$;";
-    let options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
-        .with_user_defined_functions(["rows_of", "pair_of"]);
+    let options = Pg2SqliteOptions::default().with_user_defined_functions(["rows_of", "pair_of"]);
     for (view, expected) in [
         (
             "CREATE VIEW v AS SELECT r.id, r.doc ->> 'a' AS a FROM rows_of() AS r WHERE r.flag",
-            "CREATE VIEW v AS SELECT r.id AS id, pg_jsonb_text(r.doc -> '$.\"a\"') AS a \
+            "CREATE VIEW v AS SELECT r.id AS id, CASE json_type(r.doc -> '$.\"a\"') WHEN 'text' THEN r.doc ->> '$.\"a\"' \
+             ELSE NULLIF(r.doc -> '$.\"a\"', 'null') END AS a \
              FROM rows_of() AS r WHERE r.flag",
         ),
         (
@@ -116,7 +113,7 @@ fn each_exposes_only_key_and_value() {
                  INSERT INTO pairs SELECT * FROM json_each('{{\"a\":1}}');
                  SELECT k || '=' || v FROM pairs;"
             ),
-            &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+            &Pg2SqliteOptions::default(),
         ),
         vec![Some("a=1".to_string())]
     );

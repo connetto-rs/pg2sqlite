@@ -2262,7 +2262,6 @@ pub(crate) fn convert_value_for_column_type<DB: sql_traits::traits::DatabaseLike
             &data_type.spelled(schema).to_string(),
             kind == TypeKind::Jsonb,
             expr,
-            options,
         );
     }
     Ok(expr)
@@ -2377,8 +2376,9 @@ pub(crate) fn convert_bytea_hex_literal(expr: Expr) -> Result<Expr, Error> {
     ))
 }
 
-/// Refuses a literal a JSON column cannot hold, and brings a `jsonb` document
-/// or bound parameter to the text PostgreSQL prints for it.
+/// Refuses a literal a JSON column cannot hold, and brings a `jsonb` literal to
+/// the text PostgreSQL prints for it and a bound parameter to the text `json`
+/// answers.
 ///
 /// PostgreSQL types the value, so `INSERT INTO t (j) VALUES (1)` over a `jsonb`
 /// column answers `column "j" is of type jsonb but expression is of type
@@ -2387,7 +2387,6 @@ pub(crate) fn check_json_document_literal(
     data_type: &impl core::fmt::Display,
     jsonb: bool,
     expr: Expr,
-    options: &Pg2SqliteOptions,
 ) -> Result<Expr, Error> {
     let Expr::Value(ValueWithSpan { value, .. }) = &expr else { return Ok(expr) };
     match value {
@@ -2396,15 +2395,7 @@ pub(crate) fn check_json_document_literal(
                 &crate::impls::jsonb::canonical_text(text)?,
             ))
         }
-        Value::Placeholder(_) if jsonb => {
-            let functions =
-                crate::impls::jsonb::functions(options, &format!("the parameter {expr}"))?;
-            Ok(crate::impls::function_helpers::simple_function_expr(
-                &functions.canonical,
-                vec![expr],
-                None,
-            ))
-        }
+        Value::Placeholder(_) if jsonb => Ok(crate::impls::jsonb::document_text(expr)),
         Value::SingleQuotedString(_) | Value::Null | Value::Placeholder(_) => Ok(expr),
         other => {
             Err(Error::forward_refusal(format!(
@@ -4063,7 +4054,7 @@ pub(crate) fn translate_order_by_expr<
             crate::impls::interval::keys::position_key(
                 &order_by_expr.expr,
                 projection,
-                false,
+                crate::impls::interval::keys::Position::Order,
                 schema,
                 ctx,
                 emit,
@@ -4531,7 +4522,12 @@ pub(crate) fn translate_group_by_expr<
                         let key = D::forward_context(options)
                             .map(|ctx| {
                                 crate::impls::interval::keys::position_key(
-                                    e, projection, true, schema, ctx, emit,
+                                    e,
+                                    projection,
+                                    crate::impls::interval::keys::Position::Group,
+                                    schema,
+                                    ctx,
+                                    emit,
                                 )
                             })
                             .transpose()?;
@@ -4563,7 +4559,14 @@ fn window_partition_expr<D: TranslationDirection<DB>, DB: sql_traits::traits::Da
     let Some(ctx) = D::forward_context(options) else {
         return D::translate_expr(e, schema, options, emit);
     };
-    crate::impls::interval::keys::position_key(e, None, false, schema, ctx, emit)
+    crate::impls::interval::keys::position_key(
+        e,
+        None,
+        crate::impls::interval::keys::Position::Partition,
+        schema,
+        ctx,
+        emit,
+    )
 }
 
 pub(crate) fn translate_window_spec<

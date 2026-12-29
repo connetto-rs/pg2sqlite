@@ -96,7 +96,7 @@ fn playground_deployment(settings: Vec<SessionSetting>) -> Deployment {
 
 /// The options the playground configures by default.
 fn playground_options() -> Pg2SqliteOptions {
-    request::with_replica_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
         .with_sqlitegis_enabled()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_array_representation(ArrayRepresentation::Json)
@@ -168,7 +168,7 @@ fn run_queries_twice(
 
 /// Options for the RLS samples, whose `app.user_id` is an integer.
 fn rls_options() -> Pg2SqliteOptions {
-    request::with_replica_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
         .with_sqlitegis_enabled()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_array_representation(ArrayRepresentation::Json)
@@ -220,7 +220,6 @@ fn replica_connection() -> diesel::SqliteConnection {
             || request::PLAYGROUND_ROLE,
         )
         .expect("register acting_role");
-    request::jsonb_functions().register(&mut connection).expect("register the jsonb functions");
     connection
 }
 

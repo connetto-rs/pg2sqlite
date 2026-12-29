@@ -26,7 +26,7 @@ const DDL: &str =
 /// Options naming both storage representations, which a uuid or array column
 /// needs in either direction.
 fn options() -> Pg2SqliteOptions {
-    crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
+    Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
         .with_array_representation(ArrayRepresentation::Json)
 }
@@ -74,7 +74,7 @@ fn a_bytea_hex_literal_beside_the_column_is_decoded_too() {
 fn a_hex_blob_beside_a_uuid_column_held_as_text_is_refused() {
     // SQLite compares a blob with text and matches nothing, and no PostgreSQL
     // expression answers that.
-    let text_options = crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default())
+    let text_options = Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Text)
         .with_array_representation(ArrayRepresentation::Json);
     let message = reverse_refusal(

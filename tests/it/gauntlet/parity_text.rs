@@ -253,12 +253,12 @@ fn boolean_cast_to_text_translates_correctly() {
     );
 }
 
-/// A call to a function the options name and a walk over an array answer the
-/// same value each time, so a lowering may write them twice.
+/// A call to a builtin and a walk over an array answer the same value each
+/// time, so a lowering may write them twice.
 #[test]
-fn a_repeated_operand_may_call_configured_functions_and_walk_arrays() {
-    let options = helpers::jsonb_functions::with_functions(helpers::deployment::utc_request())
-        .with_array_representation(ArrayRepresentation::Json);
+fn a_repeated_operand_may_call_builtins_and_walk_arrays() {
+    let options =
+        helpers::deployment::utc_request().with_array_representation(ArrayRepresentation::Json);
     let translate = |expression: &str| {
         BothCatalogs::default()
             .sql(&utc_script(&format!(
@@ -345,8 +345,8 @@ fn keyword_calls_cast_to_text_without_a_request_zone() {
 /// Every operator answering a boolean prints the words PostgreSQL prints.
 #[test]
 fn boolean_operators_cast_to_text_as_words() {
-    let options = helpers::jsonb_functions::with_functions(helpers::deployment::utc_request())
-        .with_array_representation(ArrayRepresentation::Json);
+    let options =
+        helpers::deployment::utc_request().with_array_representation(ArrayRepresentation::Json);
     let mut pg = pg_conn();
     let mut sqlite = sqlite_conn();
     let mismatches: Vec<String> = [

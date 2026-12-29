@@ -3,7 +3,7 @@
 //! Both were refused outright, whatever the path, while the crate passed `->`
 //! and `->>` chains through untouched, so the refusal declined a rewrite the
 //! crate was equipped to perform. `x #> '{a,b}'` is `x -> 'a' -> 'b'`, and
-//! `#>>` reads that value through the registered `jsonb` text function.
+//! `#>>` reads the text of that value by its `json_type`.
 //!
 //! Every expectation here is a value PostgreSQL 18.4 answered, not a shape:
 //! the sharp edges are in the path literal, and a reader that fetched the
@@ -26,9 +26,7 @@ const DDL: &str = "CREATE TABLE t (id INT PRIMARY KEY, payload JSONB, arr JSONB,
 fn forward(postgres: &str) -> Result<String, pg2sqlite::errors::Error> {
     let statements = BothCatalogs::default()
         .sql(&format!("{DDL}{postgres};"))?
-        .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
-            Pg2SqliteOptions::default(),
-        ))?
+        .translate_to_sql(&Pg2SqliteOptions::default())?
         .into_vec();
     Ok(statements.last().cloned().unwrap_or_default())
 }
@@ -44,8 +42,8 @@ fn value_of(sqlite: &str) -> Option<String> {
     for statement in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT, arr TEXT, enc TEXT)",
         r#"INSERT INTO t VALUES (1,
-            pg_jsonb('{"a":{"b":2},"a,b":3,"a b":4,"0":"x","1.5":"half"}'),
-            pg_jsonb('[10,20,30]'), 'hex')"#,
+            '{"0": "x", "a": {"b": 2}, "1.5": "half", "a b": 4, "a,b": 3}',
+            '[10, 20, 30]', 'hex')"#,
     ] {
         diesel::sql_query(statement).execute(&mut connection).expect("fixture");
     }
@@ -111,11 +109,7 @@ fn the_existence_operators_survive_the_round_trip() {
     ] {
         let emitted = forward(postgres).expect("the operator lowers");
         let back = Pg2Sqlite::default()
-            .reverse_sql(
-                &emitted,
-                &schema,
-                &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
-            )
+            .reverse_sql(&emitted, &schema, &Pg2SqliteOptions::default())
             .expect("what the crate emitted, it can read back")
             .iter()
             .map(ToString::to_string)

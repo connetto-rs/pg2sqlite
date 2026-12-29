@@ -29,7 +29,7 @@ use crate::{
             withheld::Withheld,
         },
     },
-    traits::{ArrayRepresentation, JsonbFunctions, SessionVariableMapping, UuidRepresentation},
+    traits::{ArrayRepresentation, SessionVariableMapping, UuidRepresentation},
     warnings::DeclaredObject,
 };
 
@@ -98,10 +98,6 @@ pub struct Pg2SqliteOptions {
     /// `unhex(replace(literal, '-', ''))` inline" (pure SQLite, no UDF
     /// setup). Set via `with_uuid_text_to_blob_function_name`.
     uuid_text_to_blob_function_name: Option<String>,
-    /// The host-registered SQLite functions and collation that canonicalise,
-    /// read as text and compare `jsonb`. `None` refuses what needs any of
-    /// them. Set via `with_jsonb_functions`.
-    jsonb_functions: Option<JsonbFunctions>,
     /// Names of host-registered functions the destination SQLite provides,
     /// stored lower-cased because SQLite resolves function names without
     /// regard to case. A name here passes through instead of being refused as
@@ -179,7 +175,6 @@ impl<'a> arbitrary::Arbitrary<'a> for Pg2SqliteOptions {
             uuid_function_name: Option::<String>::arbitrary(u)?,
             uuid_v7_function_name: Option::<String>::arbitrary(u)?,
             uuid_text_to_blob_function_name: Option::<String>::arbitrary(u)?,
-            jsonb_functions: Option::<JsonbFunctions>::arbitrary(u)?,
             array_representation: Option::<ArrayRepresentation>::arbitrary(u)?,
             rls_table_suffix: String::arbitrary(u)?,
             readonly_deny_trigger_suffix: String::arbitrary(u)?,
@@ -215,7 +210,6 @@ impl Default for Pg2SqliteOptions {
             uuid_function_name: None,
             uuid_v7_function_name: None,
             uuid_text_to_blob_function_name: None,
-            jsonb_functions: None,
             array_representation: None,
             rls_table_suffix: "_rls".to_string(),
             readonly_deny_trigger_suffix: "__readonly".to_string(),
@@ -2364,34 +2358,6 @@ impl Pg2SqliteOptions {
     /// Returns the configured UUID text to blob function name.
     pub fn get_uuid_text_to_blob_function_name(&self) -> Option<&str> {
         self.uuid_text_to_blob_function_name.as_deref()
-    }
-
-    #[must_use]
-    /// Names the SQLite functions and collation the replica registers for
-    /// `jsonb`.
-    ///
-    /// The replica stores every `jsonb` value as the text PostgreSQL prints
-    /// for it. A literal is brought to that text during translation, while a
-    /// bound parameter, a cast from `text` or `json`, and a value computed by
-    /// a `jsonb` function or operator go through the canonicalising function
-    /// at run time. `->>`, `#>>`, `json_extract_path_text` and
-    /// `jsonb_extract_path_text`, over a column or a field of a JSON session
-    /// setting, read the value through the text function, which answers the
-    /// text PostgreSQL extracts. PostgreSQL compares `jsonb` by value, so
-    /// `'1.0'::jsonb = '1'::jsonb`, and every comparison, `UNIQUE`
-    /// constraint, index, `DISTINCT`, `GROUP BY` and `ORDER BY` over `jsonb`
-    /// names the collation. A `jsonb` column, and anything else needing any
-    /// of them, is refused without them. [`JsonbFunctions`] states what each
-    /// one answers.
-    pub fn with_jsonb_functions(mut self, functions: JsonbFunctions) -> Self {
-        self.jsonb_functions = Some(functions);
-        self
-    }
-
-    #[must_use]
-    /// Returns the configured `jsonb` functions and collation.
-    pub fn get_jsonb_functions(&self) -> Option<&JsonbFunctions> {
-        self.jsonb_functions.as_ref()
     }
 
     #[must_use]

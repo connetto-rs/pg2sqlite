@@ -19,9 +19,7 @@ fn translate_err(pg: &str) -> String {
     BothCatalogs::default()
         .sql(pg)
         .expect("parse")
-        .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
-            Pg2SqliteOptions::default(),
-        ))
+        .translate_to_sql(&Pg2SqliteOptions::default())
         .expect_err("expected a translation error")
         .to_string()
 }
@@ -33,9 +31,7 @@ fn to_json_with_the_wrong_arity_is_rejected() {
     let error = Pg2Sqlite::default()
         .sql("SELECT to_json('a', 'b');")
         .expect("parse")
-        .translate_to_sql(&crate::helpers::jsonb_functions::with_functions(
-            Pg2SqliteOptions::default(),
-        ))
+        .translate_to_sql(&Pg2SqliteOptions::default())
         .expect_err("expected a translation error")
         .to_string();
     assert!(!error.is_empty(), "expected a rejection");

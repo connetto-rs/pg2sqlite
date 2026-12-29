@@ -93,9 +93,6 @@ pub struct WebOptions {
     /// grants decide what it reads and writes. Empty translates without
     /// grants.
     pub role_function: String,
-    /// Whether the replica registers the `jsonb` functions, which the
-    /// translation then calls.
-    pub replica_functions: bool,
 }
 
 impl Default for WebOptions {
@@ -109,7 +106,6 @@ impl Default for WebOptions {
             session_variables: Vec::new(),
             time_zone: request::DEFAULT_TIME_ZONE.to_string(),
             role_function: String::new(),
-            replica_functions: true,
         }
     }
 }
@@ -146,9 +142,6 @@ impl WebOptions {
 
     pub fn to_options(&self) -> Pg2SqliteOptions {
         let mut opts = Pg2SqliteOptions::default().with_sqlitegis_enabled();
-        if self.replica_functions {
-            opts = request::with_replica_functions(opts);
-        }
         if let Some(rep) = self.uuid_representation {
             opts = opts.with_uuid_representation(rep);
         }

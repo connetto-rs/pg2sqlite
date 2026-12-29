@@ -81,9 +81,6 @@ pub enum FunctionReversal {
     ToTimestamptz,
     /// Transform json(x) to CAST(x AS JSONB)
     ToCastAsJsonb,
-    /// Transform the registered `jsonb` text function's call to
-    /// `CAST(x AS JSONB) #>> '{}'`
-    ToJsonbText,
     /// Transform json_set/json_insert to their PG equivalents with path
     /// conversion.
     ///
@@ -523,22 +520,6 @@ pub fn reverse_function<DB: sql_traits::traits::DatabaseLike>(
         // The named UUID function -> gen_random_uuid()
         name if options.get_uuid_function_name() == Some(name) => {
             FunctionReversal::Rename("gen_random_uuid".to_string())
-        }
-        // The registered jsonb canonicaliser -> CAST(x AS JSONB), which
-        // PostgreSQL brings to the same form on its own.
-        name if options
-            .get_jsonb_functions()
-            .is_some_and(|functions| functions.canonical.eq_ignore_ascii_case(name)) =>
-        {
-            FunctionReversal::ToCastAsJsonb
-        }
-        // The registered jsonb text function -> CAST(x AS JSONB) #>> '{}',
-        // the text PostgreSQL extracts from the value.
-        name if options
-            .get_jsonb_functions()
-            .is_some_and(|functions| functions.text.eq_ignore_ascii_case(name)) =>
-        {
-            FunctionReversal::ToJsonbText
         }
         // json(x) -> CAST(x AS JSONB)
         "json" => FunctionReversal::ToCastAsJsonb,
@@ -1304,24 +1285,6 @@ pub fn reverse_translate_function<DB: sql_traits::traits::DatabaseLike>(
                 ),
                 format: None,
                 kind: CastKind::Cast,
-            })
-        }
-        FunctionReversal::ToJsonbText => {
-            let exprs = extract_exactly(&func.args, 1, "the jsonb text function")?;
-            let reversed =
-                crate::prelude::ReverseTranslator::reverse_translate(exprs[0], schema, options)?;
-            Ok(Expr::BinaryOp {
-                left: Box::new(Expr::Cast {
-                    expr: Box::new(reversed),
-                    data_type: DataType::Custom(
-                        ObjectName(vec![ObjectNamePart::Identifier(Ident::new("JSONB"))]),
-                        vec![],
-                    ),
-                    format: None,
-                    kind: CastKind::Cast,
-                }),
-                op: BinaryOperator::HashLongArrow,
-                right: Box::new(string_literal("{}")),
             })
         }
         FunctionReversal::ToJsonbPathFunc(pg_func) => {

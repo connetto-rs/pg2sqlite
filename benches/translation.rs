@@ -9,7 +9,7 @@ use catalog::held_catalog;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use pg_diesel::PgDieselDatabase;
 use pg2sqlite::prelude::{
-    Error, JsonbFunctions, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
+    Error, Pg2Sqlite, Pg2SqliteOptions, SessionVariableMapping, UuidRepresentation,
 };
 
 const TABLES_CATALOG: &[u8] = include_bytes!("catalog/tables.postcard.lz4");
@@ -76,11 +76,10 @@ WHERE user_id IN (SELECT id FROM users WHERE active = false);
 "#;
 
 fn bench_schema_translation(c: &mut Criterion) {
-    // The fixtures default a key to `uuidv7()` and declare `jsonb` columns.
+    // The fixtures default a key to `uuidv7()`.
     let options = Pg2SqliteOptions::default()
         .with_uuid_representation(UuidRepresentation::Blob)
-        .with_uuid_v7_function_name("uuid7")
-        .with_jsonb_functions(JsonbFunctions::new("pg_jsonb", "pg_jsonb_text", "pg_jsonb_order"));
+        .with_uuid_v7_function_name("uuid7");
     let mut group = c.benchmark_group("schema_translation");
 
     let fixtures: &[(&str, &str)] = &[

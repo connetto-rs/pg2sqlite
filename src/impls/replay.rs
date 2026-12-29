@@ -26,7 +26,6 @@ use crate::{
         translator_impls::sql_helper::declared_helper,
     },
     options::TranslationContext,
-    prelude::Pg2SqliteOptions,
 };
 
 /// The calls that answer a different value each time they run.
@@ -169,18 +168,8 @@ impl<DB: sql_traits::traits::DatabaseLike> ReplayCheck<'_, '_, DB> {
         {
             return helper.volatility() == FunctionBehavior::Immutable;
         }
-        is_configured_pure_function(&name, self.options) || classify(&name).is_known()
+        classify(&name).is_known()
     }
-}
-
-/// Whether `name` is a function the options name whose answer depends on its
-/// arguments alone, the `jsonb` readings.
-fn is_configured_pure_function(name: &str, options: &Pg2SqliteOptions) -> bool {
-    options.get_jsonb_functions().is_some_and(|functions| {
-        [&functions.canonical, &functions.text]
-            .into_iter()
-            .any(|configured| configured.eq_ignore_ascii_case(name))
-    })
 }
 
 impl<DB: sql_traits::traits::DatabaseLike> Visitor for ReplayCheck<'_, '_, DB> {

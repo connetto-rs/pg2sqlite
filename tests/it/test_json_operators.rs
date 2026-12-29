@@ -24,10 +24,8 @@ fn test_json_access_in_trigger_body() -> Result<(), Box<dyn std::error::Error>> 
         AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION log_field();
     ";
 
-    let translated = BothCatalogs::default()
-        .sql(sql)?
-        .translate(&crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()))?
-        .into_vec();
+    let translated =
+        BothCatalogs::default().sql(sql)?.translate(&Pg2SqliteOptions::default())?.into_vec();
 
     let mut conn = crate::helpers::establish_connection();
     for stmt in &translated {

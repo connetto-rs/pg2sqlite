@@ -379,6 +379,17 @@ pub(crate) fn operand_key<DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
+/// The clause a [`position_key`] item stands in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Position {
+    /// `ORDER BY` of a query, a window or an aggregate.
+    Order,
+    /// `GROUP BY`.
+    Group,
+    /// `PARTITION BY` and `DISTINCT ON`.
+    Partition,
+}
+
 /// The comparison key of an `ORDER BY`, `GROUP BY` or `PARTITION BY` item, or
 /// `None` when the item keeps its ordinary translation. An item that settles
 /// no interval resolves against the select's own output items, `projection`,
@@ -386,20 +397,22 @@ pub(crate) fn operand_key<DB: sql_traits::traits::DatabaseLike>(
 /// interval resolves against the output names first, since PostgreSQL reads
 /// an `ORDER BY` name as an output column before it reads it as an input
 /// expression, and the resolved expression is keyed only when it is an
-/// interval. A `group_by` name that resolves to a column in the current scope
+/// interval. A `GROUP BY` name that resolves to a column in the current scope
 /// names the input column and keeps its ordinary translation.
 ///
 /// # Errors
 ///
-/// Propagates the refusal the item answers.
+/// Propagates the refusal the item answers, and refuses an `ORDER BY` item
+/// that is `jsonb`.
 pub(crate) fn position_key<DB: sql_traits::traits::DatabaseLike>(
     side: &Expr,
     projection: Option<&[SelectItem]>,
-    group_by: bool,
+    position: Position,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
     emit: WarningSink<'_>,
 ) -> Result<Expr, Error> {
+    let group_by = position == Position::Group;
     let resolved = match interval_side(side, schema, options)? {
         IntervalSide::BareLiteral(text) => {
             return literal_key(&text, IntervalTypmod::default());
@@ -416,6 +429,9 @@ pub(crate) fn position_key<DB: sql_traits::traits::DatabaseLike>(
         .unwrap_or(resolved);
     if !group_by && let Some(key) = crate::impls::enum_type::order_key(resolved, schema, options) {
         return key.translate_with_warnings(schema, options, emit);
+    }
+    if position == Position::Order {
+        crate::impls::jsonb::reject_order_by(resolved, schema, options)?;
     }
     let translated = resolved.translate_with_warnings(schema, options, emit)?;
     if is_interval_typed(resolved, schema, options) {
@@ -529,6 +545,21 @@ fn ordinal_projection_item<'a>(item: &Expr, projection: &'a [SelectItem]) -> Opt
     };
     let position = digits.parse::<usize>().ok()?;
     projection.get(position.checked_sub(1)?).and_then(projection_item_expr)
+}
+
+/// The position, from zero, of the output column an `ORDER BY` item of a set
+/// operation names, by ordinal or by the name `projection` gives it.
+pub(crate) fn output_position(item: &Expr, projection: &[SelectItem]) -> Option<usize> {
+    match item {
+        Expr::Value(ValueWithSpan { value: Value::Number(digits, ..), .. }) => {
+            digits.parse::<usize>().ok()?.checked_sub(1)
+        }
+        Expr::Identifier(name) => {
+            let name = folded_name(name);
+            projection.iter().position(|item| projection_item_name(item) == Some(name.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// The output column name a projection item answers: the alias it carries,

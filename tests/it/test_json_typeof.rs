@@ -39,7 +39,7 @@ fn postgres_answers() -> Vec<Option<String>> {
 fn jsonb_typeof_answers_the_same() {
     let rows = run_translated_with(
         &format!("{TABLE} SELECT jsonb_typeof(v) FROM t ORDER BY id;"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+        &Pg2SqliteOptions::default(),
     );
     assert_eq!(rows, postgres_answers());
 }
@@ -50,7 +50,7 @@ fn jsonb_typeof_answers_the_same() {
 fn comparing_against_a_postgres_type_name_matches() {
     let rows = crate::helpers::run_translated::run_translated_with_parserdb(
         &format!("{TABLE} SELECT count(*) FROM t WHERE json_typeof(v) = 'number';"),
-        &crate::helpers::jsonb_functions::with_functions(Pg2SqliteOptions::default()),
+        &Pg2SqliteOptions::default(),
     );
     assert_eq!(rows, vec![Some("2".to_string())], "the integer and the real are both numbers");
 }
