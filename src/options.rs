@@ -15,6 +15,7 @@ use sqlparser::ast::{CreateTable, CreateTrigger, Expr, ObjectName};
 use crate::no_std::prelude::*;
 use crate::{
     impls::{
+        padded_rows::pads,
         request_zone::{RequestZone, ZoneUnavailable},
         role_set::RoleSet,
         stored_triggers::StoredTriggers,
@@ -394,6 +395,9 @@ enum TranslationScope<'a, DB: sql_traits::traits::DatabaseLike> {
         /// The set-returning JSON functions among the query's relations, whose
         /// alias a bare name may read as a whole row.
         whole_rows: &'a [WholeRow<'a>],
+        /// The `FROM` list the query's relations are joined in, empty where
+        /// no join can pad one.
+        from: &'a [sqlparser::ast::TableWithJoins],
     },
     Definition(ColumnDefinitionScope<'a, 'a, 'a, DB>),
 }
@@ -817,7 +821,17 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         &'s self,
         scope: &'s ColumnScope<'s, 's, DB>,
     ) -> TranslationContext<'s, DB> {
-        self.query_scoped(scope, false, None, &[])
+        self.query_scoped(scope, false, None, &[], &[])
+    }
+
+    /// The same context with the scope of a statement or a `SELECT` whose
+    /// relations are joined in `from`.
+    pub(crate) fn with_joined_scope<'s>(
+        &'s self,
+        scope: &'s ColumnScope<'s, 's, DB>,
+        from: &'s [sqlparser::ast::TableWithJoins],
+    ) -> TranslationContext<'s, DB> {
+        self.query_scoped(scope, false, None, &[], from)
     }
 
     /// Retains original query identity alongside column resolution.
@@ -827,7 +841,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         query: &'s sqlparser::ast::Query,
         whole_rows: &'s [WholeRow<'s>],
     ) -> TranslationContext<'s, DB> {
-        self.query_scoped(scope, false, Some(query), whole_rows)
+        let from = query.body.as_select().map_or(&[][..], |select| &select.from);
+        self.query_scoped(scope, false, Some(query), whole_rows, from)
     }
 
     /// The same context with the scope of one `SELECT` whose relations
@@ -836,15 +851,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         &'s self,
         scope: &'s ColumnScope<'s, 's, DB>,
         whole_rows: &'s [WholeRow<'s>],
+        from: &'s [sqlparser::ast::TableWithJoins],
     ) -> TranslationContext<'s, DB> {
-        self.query_scoped(scope, false, None, whole_rows)
+        self.query_scoped(scope, false, None, whole_rows, from)
     }
 
     pub(crate) fn with_pseudo_row_scope<'s>(
         &'s self,
         scope: &'s ColumnScope<'s, 's, DB>,
     ) -> TranslationContext<'s, DB> {
-        self.query_scoped(scope, true, None, &[])
+        self.query_scoped(scope, true, None, &[], &[])
     }
 
     /// The same context inside a query whose columns `scope` resolves, with
@@ -855,9 +871,10 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         pseudo_row: bool,
         original_query: Option<&'s sqlparser::ast::Query>,
         whole_rows: &'s [WholeRow<'s>],
+        from: &'s [sqlparser::ast::TableWithJoins],
     ) -> TranslationContext<'s, DB> {
         ContextFields::borrowed(self).into_context(
-            Some(TranslationScope::Query { scope, pseudo_row, original_query, whole_rows }),
+            Some(TranslationScope::Query { scope, pseudo_row, original_query, whole_rows, from }),
             Some(self),
         )
     }
@@ -1487,6 +1504,17 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             scope.resolve_relation_binding(&qualifier)?;
             Some(whole_rows.iter().find(|row| row.is_named(name)))
         })?
+    }
+
+    /// Whether the row `reference` reads is one an outer join may fill with
+    /// `NULL`.
+    pub(crate) fn reads_padded_row(&self, reference: &Expr) -> bool {
+        let Some((level, binding)) = self.column_binding(reference) else { return false };
+        let Some((relation, _)) = binding.relation() else { return false };
+        matches!(
+            self.levels().nth(level),
+            Some(TranslationScope::Query { from, .. }) if pads(from, relation)
+        )
     }
 
     /// Borrows the recorded output scope for an original query node.
