@@ -1,9 +1,10 @@
 //! Tests for COLLATE clause translation and validation.
 
 use diesel::{RunQueryDsl, SqliteConnection, prelude::*};
-use pg2sqlite::prelude::Pg2SqliteOptions;
+use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions};
+use sqlstate::pg;
 
-use crate::{helpers, helpers::catalogs::BothCatalogs};
+use crate::helpers::catalogs::{BothCatalogs, translate_on_server};
 
 diesel::table! {
     /// Users table for testing collation.
@@ -45,48 +46,19 @@ fn pg_collation_name_causes_error() {
     );
 }
 
+/// `NOCASE` names no PostgreSQL collation, so both catalogs refuse it as
+/// PostgreSQL does.
 #[test]
-fn test_collate_semantic() -> Result<(), Box<dyn std::error::Error>> {
-    let sql = "
-        CREATE TABLE users(
-            id INTEGER PRIMARY KEY,
-            name TEXT NOT NULL
-        );
-        SELECT name FROM users ORDER BY name COLLATE NOCASE;
-    ";
-
-    let (translated, select_stmt) =
-        helpers::translate::translate_default_statements_and_first_query_parserdb(sql);
-
-    // Execute DDL
-    let mut connection = helpers::apply_ddl(&translated);
-
-    // Insert test data with mixed case
-    diesel::insert_into(users::table)
-        .values(&User { id: 1, name: "alice".to_string() })
-        .execute(&mut connection)?;
-    diesel::insert_into(users::table)
-        .values(&User { id: 2, name: "Bob".to_string() })
-        .execute(&mut connection)?;
-    diesel::insert_into(users::table)
-        .values(&User { id: 3, name: "CHARLIE".to_string() })
-        .execute(&mut connection)?;
-
-    #[derive(QueryableByName, Debug)]
-    struct NameResult {
-        #[diesel(sql_type = diesel::sql_types::Text)]
-        name: String,
+fn nocase_names_no_postgresql_collation() {
+    let sql = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+               SELECT name FROM users ORDER BY name COLLATE NOCASE;";
+    let options = Pg2SqliteOptions::default();
+    let parsed = Pg2Sqlite::default().sql(sql).unwrap().translate(&options).unwrap_err();
+    let served = translate_on_server(sql, &options).unwrap_err();
+    for error in [parsed, served] {
+        let refused = error.postgres_error().unwrap_or_else(|| panic!("no SQLSTATE in {error}"));
+        assert_eq!(refused.sqlstate(), pg::UNDEFINED_OBJECT, "{error}");
     }
-
-    let results = diesel::sql_query(&select_stmt).load::<NameResult>(&mut connection)?;
-
-    assert_eq!(results.len(), 3, "Should have 3 users");
-    // With NOCASE collation, ordering should be case-insensitive alphabetical
-    assert_eq!(results[0].name, "alice");
-    assert_eq!(results[1].name, "Bob");
-    assert_eq!(results[2].name, "CHARLIE");
-
-    Ok(())
 }
 
 /// The collation name the translator emitted in the `ORDER BY`, read from the

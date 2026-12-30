@@ -7,7 +7,7 @@ use pg2sqlite_runtime::statement_refusals::Authorizer;
 use sql_traits::structs::Deployment;
 
 use crate::{
-    helpers::{acting::ActingAs, catalogs::BothCatalogs},
+    helpers::{acting::ActingAs, catalogs::translate_on_server},
     support::apply_vec_statements,
 };
 
@@ -27,11 +27,8 @@ fn a_role_reads_no_vector_index_of_a_column_it_may_not_read() {
             )
             .acting_as(role)
             .with_rls_audit_table_name("rls_audit");
-        let script = BothCatalogs::default()
-            .sql(SCHEMA)
-            .expect("parse")
-            .translate(&options)
-            .unwrap_or_else(|error| panic!("{role}: {error}"));
+        let script =
+            translate_on_server(SCHEMA, &options).unwrap_or_else(|error| panic!("{role}: {error}"));
         let statements: Vec<String> = script.iter().map(ToString::to_string).collect();
         let mut connection = apply_vec_statements(&statements);
         let authorizer = Authorizer::load(&mut connection, role).expect("the record");

@@ -9,7 +9,7 @@ use pg_diesel::{
 };
 
 const _: () = assert!(
-    CATALOG_ROWS_FORMAT_VERSION == 12,
+    CATALOG_ROWS_FORMAT_VERSION == 13,
     "write the committed catalogs again as tests/it/test_committed_catalogs.rs says, then set their format here"
 );
 

@@ -855,7 +855,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#8b2c61f23df13808c897a74fa3c6cd06e20dedc0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "diesel",
  "pg_diesel_core",
@@ -869,7 +869,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_core"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#8b2c61f23df13808c897a74fa3c6cd06e20dedc0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -886,7 +886,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg14"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#8b2c61f23df13808c897a74fa3c6cd06e20dedc0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -897,7 +897,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg15"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#8b2c61f23df13808c897a74fa3c6cd06e20dedc0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -908,7 +908,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg16"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#8b2c61f23df13808c897a74fa3c6cd06e20dedc0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -919,7 +919,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg17"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#8b2c61f23df13808c897a74fa3c6cd06e20dedc0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -930,7 +930,7 @@ dependencies = [
 [[package]]
 name = "pg_diesel_pg18"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#8b2c61f23df13808c897a74fa3c6cd06e20dedc0"
+source = "git+https://github.com/connetto-rs/pg_diesel?branch=main#d5b6d10e6d1a73063f36df753592a4dd4b9367bf"
 dependencies = [
  "bigdecimal",
  "diesel",
@@ -1245,7 +1245,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#19b2632c0bb48d024ba5bf3943cb9d468d219b6d"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#5d26da9238d6aed0ca057b9443caafe11bc24428"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -1288,7 +1288,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a45f95a398f4b647bf90d17ddb34b0633f65e867"
 dependencies = [
  "log",
  "recursive",
@@ -1313,7 +1313,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#accf82d1e589f07e2a496e2fb2fab73a520d5c63"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#59a1a8a1c423f4bc72084ddfa6834101afeeb285"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -1359,7 +1359,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#0238f5fe6215e80e00afca51994b565d2d805f0c"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a45f95a398f4b647bf90d17ddb34b0633f65e867"
 dependencies = [
  "proc-macro2",
  "quote",
