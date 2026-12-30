@@ -320,7 +320,6 @@ fn audit_table_generated() {
 }
 
 #[test]
-#[ignore = "the server catalog stores output aliases ParserDB lacks until sqlparser-expr-eval's EE-STOREDALIASES lands, which waits on apache/datafusion-sqlparser-rs#2854"]
 fn update_check_with_subquery() {
     let sql = r#"
         CREATE ROLE authenticated;
@@ -352,7 +351,7 @@ fn update_check_with_subquery() {
     let output = translate(sql);
     assert!(output.contains("NEW.max_allowed"), "WITH CHECK must reference NEW: {output}");
     assert!(output.contains("NEW.owner_id"), "WITH CHECK must reference NEW: {output}");
-    assert!(output.contains("SELECT MAX(max_val) FROM limits"), "subquery preserved: {output}");
+    assert!(output.contains("SELECT max(max_val) FROM limits"), "subquery preserved: {output}");
     assert!(
         !update_trigger(&output).contains("COALESCE"),
         "the SET clause must assign NEW.col directly: {output}"
