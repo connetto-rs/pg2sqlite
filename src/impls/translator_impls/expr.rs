@@ -3791,6 +3791,9 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             &resolved, left, right, schema, options, emit,
         );
     }
+    if *op == BinaryOperator::Overlaps {
+        return super::overlaps::translate(left, right, schema, options, emit);
+    }
     // Interval arithmetic answers before the NUMERIC rules, which would read
     // a scaled factor beside an interval as minor units of a NUMERIC result.
     if matches!(
