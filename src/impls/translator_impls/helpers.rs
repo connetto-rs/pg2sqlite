@@ -32,9 +32,8 @@ impl<DB: sql_traits::traits::DatabaseLike> TranslationDirection<DB> for Forward 
     fn with_scope<'scope>(
         options: &'scope Self::Options<'_>,
         scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, DB>,
-        from: &'scope [sqlparser::ast::TableWithJoins],
     ) -> Self::Options<'scope> {
-        options.with_joined_scope(scope, from)
+        options.with_scope(scope)
     }
 
     fn derived_table_body<'options>(

@@ -89,12 +89,10 @@ pub(crate) trait TranslationDirection<DB: sql_traits::traits::DatabaseLike> {
     }
 
     /// The same options with `scope` attached, which is how a `SELECT` puts its
-    /// own relations, joined in `from`, in scope for the expressions inside
-    /// it.
+    /// own relations in scope for the expressions inside it.
     fn with_scope<'scope>(
         options: &'scope Self::Options<'_>,
         scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, DB>,
-        from: &'scope [sqlparser::ast::TableWithJoins],
     ) -> Self::Options<'scope>;
 
     /// The same options for the body of a derived table `item` that is not
@@ -5200,7 +5198,7 @@ pub(crate) fn translate_select_forward<DB: sql_traits::traits::DatabaseLike>(
         )?;
         let whole_rows =
             crate::impls::translator_impls::array::WholeRow::of_relations(&select.from);
-        let scoped = options.with_select_scope(&scope, &whole_rows, &select.from);
+        let scoped = options.with_select_scope(&scope, &whole_rows);
         return translate_select_with_from::<Forward, DB>(select, schema, &scoped, emit, from);
     }
     translate_select_with_from::<Forward, DB>(select, schema, options, emit, from)
@@ -5450,7 +5448,7 @@ pub(crate) fn translate_set_expr_shared<
                 schema,
                 sql_traits::structs::IdentifierCase::AsWritten,
             )?;
-            let scoped = D::with_scope(options, &scope, &select.from);
+            let scoped = D::with_scope(options, &scope);
             let translated = match D::forward_context(&scoped) {
                 Some(context) => translate_select_forward(select, schema, context, emit)?,
                 None => translate_select_shared::<D, DB>(select, schema, &scoped, emit)?,

@@ -38,7 +38,6 @@ impl<DB: sql_traits::traits::DatabaseLike> TranslationDirection<DB> for Reverse 
     fn with_scope<'scope>(
         options: &'scope Self::Options<'_>,
         scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, DB>,
-        _from: &'scope [sqlparser::ast::TableWithJoins],
     ) -> Self::Options<'scope> {
         options.with_scope(scope)
     }

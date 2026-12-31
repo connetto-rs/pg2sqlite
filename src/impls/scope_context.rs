@@ -186,9 +186,12 @@ fn within<DB: sql_traits::traits::DatabaseLike, R>(
 ) -> Result<R, Error> {
     let Some((query, inner)) = entered.split_first() else { return read(options) };
     let scope = ColumnScope::from_query(query, schema, IdentifierCase::AsWritten)?;
-    let from = query.body.as_select().map_or(&[][..], |select| &select.from);
-    let whole_rows = WholeRow::of_relations(from);
-    within(inner, schema, &options.with_select_scope(&scope, &whole_rows, from), read)
+    let whole_rows = query
+        .body
+        .as_select()
+        .map(|select| WholeRow::of_relations(&select.from))
+        .unwrap_or_default();
+    within(inner, schema, &options.with_select_scope(&scope, &whole_rows), read)
 }
 
 /// The conversion PostgreSQL applies to an argument through the nonempty
@@ -1543,7 +1546,7 @@ mod tests {
         let scope = ColumnScope::for_table(table, &schema, IdentifierCase::AsWritten);
         let options = Pg2SqliteOptions::default();
         let root = TranslationContext::new(&options);
-        let scoped = root.with_select_scope(&scope, &[], &[]);
+        let scoped = root.with_select_scope(&scope, &[]);
         read(&mut ScopeContext {
             schema: &schema,
             options: &scoped,

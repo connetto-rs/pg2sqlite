@@ -46,8 +46,7 @@ impl crate::traits::translator::TranslatorWithContext for Update {
         let scope_query = update_scope_query(self);
         let written = options.written_schema().unwrap_or(schema);
         let target_scope = Some(crate::options::query_column_scope(&scope_query, written)?);
-        let relations = scope_query.body.as_select().map_or(&[][..], |select| &select.from);
-        let scoped = target_scope.as_ref().map(|scope| options.with_joined_scope(scope, relations));
+        let scoped = target_scope.as_ref().map(|scope| options.with_scope(scope));
         let options = scoped.as_ref().unwrap_or(options);
         if let Some(
             UpdateTableFromKind::BeforeSet(tables) | UpdateTableFromKind::AfterSet(tables),
