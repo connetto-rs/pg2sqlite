@@ -270,8 +270,6 @@ fn key_tests_over_a_null_document_answer_null() {
 }
 
 /// A `CHECK` refuses a row on false alone, so a `NULL` document passes.
-///
-/// Read from PostgreSQL the keys carry a cast to `text`, which is refused.
 #[test]
 fn a_key_check_takes_a_null_document() {
     assert_parity(
