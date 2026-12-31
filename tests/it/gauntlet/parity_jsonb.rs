@@ -269,6 +269,121 @@ fn key_tests_over_a_null_document_answer_null() {
     assert_eq!(rows[0], ["yes", "yes", "no", "null"]);
 }
 
+/// Text found as a key, as an element and as the document, beside nested,
+/// numeric and escaped look-alikes.
+const HOLDING: &[Step] = &[Step::Sql(
+    r#"INSERT INTO docs (id, body) VALUES (1, '{"k": 1}'), (2, '["k"]'), (3, '"k"'), (4, '{"a\"b": 1}'), (5, '["a\"b", "k"]'), (6, '[["k"], {"k": 1}]'), (7, '{"x": "k"}'), (8, '[1, null, true]'), (9, '1'), (10, 'null'), (11, '[]'), (12, '{"a\\b": null, "": 2}'), (13, NULL)"#,
+)];
+
+#[test]
+fn key_tests_find_elements_strings_and_any_key() {
+    let tests = [
+        "body ? 'k'",
+        r#"body ? 'a"b'"#,
+        r"body ? 'a\b'",
+        "body ? ''",
+        "body ? '1'",
+        "body ? 'null'",
+        r#"body ?| ARRAY['z', 'a"b']"#,
+        r#"body ?& ARRAY['k', 'a"b']"#,
+        "(body -> 'x') ? 'k'",
+    ];
+    let mut queries: Vec<String> = tests
+        .iter()
+        .map(|test| {
+            format!(
+                "SELECT CASE WHEN ({test}) IS NULL THEN 'null' WHEN {test} THEN 'yes' ELSE 'no' \
+                 END AS value FROM docs ORDER BY id"
+            )
+        })
+        .collect();
+    queries.extend(
+        [
+            // A document named like a column of the walk.
+            "SELECT id::text AS value FROM (SELECT id, body AS value FROM docs) d \
+             WHERE value ? 'k' ORDER BY id",
+            "SELECT id::text AS value FROM (SELECT id, body AS json FROM docs) d \
+             WHERE d.json ? 'k' ORDER BY id",
+            // A document an aggregate computes.
+            "SELECT CASE WHEN jsonb_agg(body ->> 'x') ? 'k' THEN 'yes' ELSE 'no' END AS value \
+             FROM docs",
+            "SELECT (id % 2)::text AS value FROM docs GROUP BY id % 2 \
+             HAVING jsonb_agg(body ->> 'x') ? 'k' ORDER BY 1",
+        ]
+        .map(str::to_owned),
+    );
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    let rows = assert_parity(false, TABLE, HOLDING, &queries, str::to_owned);
+    assert_eq!(
+        rows[0],
+        ["yes", "yes", "yes", "no", "yes", "no", "no", "no", "no", "no", "no", "no", "null"]
+    );
+}
+
+/// The table's own columns are named like those of the walk.
+#[test]
+fn a_key_check_judges_arrays_and_strings() {
+    assert_parity(
+        true,
+        "CREATE TABLE docs (key INTEGER PRIMARY KEY, type JSONB CHECK (type ? 'k'), atom JSONB, \
+         CONSTRAINT pair CHECK (atom ?& ARRAY['a', 'b'] OR key > 100));",
+        &[
+            Step::Sql(r#"INSERT INTO docs VALUES (1, '["k"]', '["b", "a"]')"#),
+            Step::Sql(r#"INSERT INTO docs VALUES (2, '"k"', '{"a": 1, "b": 2}')"#),
+            Step::Sql(r#"INSERT INTO docs VALUES (3, '[["k"]]', NULL)"#),
+            Step::Sql(r#"INSERT INTO docs VALUES (4, NULL, '["a"]')"#),
+            Step::Sql(r#"INSERT INTO docs VALUES (101, NULL, '["a"]')"#),
+            Step::Sql(r#"UPDATE docs SET type = '["z"]' WHERE key = 1"#),
+            Step::Sql(r#"UPDATE docs SET type = '{"k": 0}' WHERE key = 2"#),
+        ],
+        &[
+            "SELECT key::text AS value FROM docs ORDER BY key",
+            "SELECT type::text AS value FROM docs ORDER BY key",
+        ],
+        str::to_owned,
+    );
+}
+
+/// The keys are written into the lookup and a document that is not a column is
+/// read into it once.
+#[test]
+fn a_key_test_over_unknown_keys_or_a_volatile_document_is_refused() {
+    for (test, reason) in [
+        ("body ? id::text", "single-quoted string literal key"),
+        ("body ?| ARRAY[id::text]", "ARRAY literal of string literals"),
+        ("body ?& ARRAY['k', id::text]", "ARRAY literal of string literals"),
+        ("(CASE WHEN random() > 0.5 THEN body END) ? 'k'", "random()"),
+    ] {
+        let query = format!("SELECT {test} FROM docs;");
+        let refusal =
+            translated(false, TABLE, &query, &Pg2SqliteOptions::default()).expect_err(test);
+        assert!(refusal.contains(reason), "{test}: {refusal}");
+    }
+}
+
+/// SQLite holds no subquery in these, so the key test has no form there.
+#[test]
+fn a_key_test_outside_a_query_is_refused() {
+    for statement in [
+        "CREATE INDEX held ON docs (id) WHERE body ? 'k';",
+        "CREATE TABLE more (body JSONB, held BOOLEAN GENERATED ALWAYS AS (body ? 'k') STORED);",
+        "ALTER TABLE docs ADD COLUMN more JSONB CHECK (more ? 'k');",
+        "CREATE DOMAIN keyed AS JSONB CHECK (VALUE ? 'k'); CREATE TABLE more (body keyed);",
+    ] {
+        let refusal =
+            translated(false, TABLE, statement, &Pg2SqliteOptions::default()).expect_err(statement);
+        assert!(refusal.contains("subquery"), "{statement}: {refusal}");
+    }
+    let refusal = translated(
+        false,
+        TABLE,
+        "SELECT (jsonb_agg(body) OVER ()) ? 'k' FROM docs;",
+        &Pg2SqliteOptions::default(),
+    )
+    .expect_err("a window function");
+    assert!(refusal.contains("derived table"), "{refusal}");
+}
+
 /// A `CHECK` refuses a row on false alone, so a `NULL` document passes.
 #[test]
 fn a_key_check_takes_a_null_document() {

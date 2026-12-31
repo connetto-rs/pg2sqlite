@@ -93,8 +93,8 @@ fn json_paths_preserve_extraction_index_and_null_semantics() {
 
 // ---------- the round trip this closes ----------
 
-/// The existence operators lower onto `json_type(x, path)`, whose reverse is
-/// `jsonb_typeof(x #> '{a}')`, which this arm is what makes translatable back.
+/// The existence operators lower onto a walk over the document, which reads
+/// back as `?`.
 #[test]
 fn the_existence_operators_survive_the_round_trip() {
     let schema = Pg2Sqlite::default()
