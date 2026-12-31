@@ -1831,9 +1831,11 @@ impl Pg2Sqlite {
                     reason: REASON_TABLE_EXISTS,
                 };
             }
-            if crate::impls::translator_impls::domain_column::drops_types(statement) {
+            if let Some(dropped) =
+                crate::impls::translator_impls::domain_column::dropped_types(statement)
+            {
                 crate::impls::translator_impls::domain_column::refuse_dropped_columns(
-                    statement,
+                    dropped,
                     &*shared_snapshot(&mut input, current)?,
                 )?;
             }

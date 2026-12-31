@@ -292,7 +292,8 @@ fn a_policy_guarded_table_keeps_the_domains_default() {
              ALTER TABLE t ENABLE ROW LEVEL SECURITY;
              CREATE POLICY p ON t
                  USING (v > 1 AND w <> 'hidden' AND EXISTS (SELECT 1 FROM o WHERE o.v = t.v))
-                 WITH CHECK (v > 1 AND w IN ('a', 'b'));"
+                 WITH CHECK (v > 1 AND w IN ('a', 'b')
+                     AND EXISTS (SELECT 1 FROM (SELECT v + 1 AS r FROM o) AS s WHERE s.r > '2.5'));"
         )
     };
     assert_translate_alike(
@@ -380,6 +381,7 @@ fn a_collated_domain_is_refused_unless_it_orders_bytes() {
     let refused = refusal(&batch("\"en_US\""));
     assert!(refused.contains("collation \"en_US\""), "{refused}");
     translate(&batch("\"C\"")).expect("byte order is SQLite's");
+    translate("CREATE DOMAIN d AS TEXT COLLATE \"en_US\";").expect("no column is of the domain");
 }
 
 #[test]

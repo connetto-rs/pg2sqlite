@@ -266,11 +266,7 @@ fn column_def<DB: sql_traits::traits::DatabaseLike>(
         let sequence_options = column
             .identity_sequence(schema)
             .map(|sequence| {
-                unlike_defaults(
-                    sequence.parameters(),
-                    crate::impls::type_kind::column_type(column, schema),
-                    schema,
-                )
+                unlike_defaults(sequence.parameters(), column.data_type(schema), schema)
             })
             .filter(|options| !options.is_empty());
         push(

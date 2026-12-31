@@ -1596,11 +1596,15 @@ mod tests {
         traits::DatabaseLike,
     };
     use sqlparser::dialect::PostgreSqlDialect;
-    use sqlparser_expr_eval::{CoercionStep, Context, Type, sql_values::postgres::BuiltinType};
+    use sqlparser_expr_eval::{
+        CoercionStep, Context, QuantifiedCoercions, Type, sql_values::postgres::BuiltinType,
+    };
 
     use super::ScopeContext;
     use crate::{
-        impls::test_fixtures::parse_expr, options::TranslationContext, prelude::Pg2SqliteOptions,
+        impls::test_fixtures::{parse_expr, parse_query},
+        options::TranslationContext,
+        prelude::Pg2SqliteOptions,
     };
 
     /// Runs `read` over the scope of `items`, whose `feeling` is an enum.
@@ -1646,6 +1650,58 @@ mod tests {
                 resolution.right.map(|coercion| coercion.steps),
                 Some(vec![CoercionStep::LiteralInput { type_name: text }])
             );
+        });
+    }
+
+    /// A column a derived table computes from a domain is of the type the
+    /// expression has, which `text = text` compares unconverted.
+    #[test]
+    fn an_operand_computed_from_a_domain_is_of_no_domain() {
+        over_items(|context| {
+            let query =
+                parse_query("SELECT loud FROM (SELECT tag || '!' AS loud FROM items) AS shouted");
+            let select = query.body.as_select().expect("the query is a SELECT");
+            assert!(context.enter_select(select).expect("the scope is read"));
+            let resolution = context
+                .operator_coercions(&parse_expr("loud = 'x'"))
+                .expect("typed")
+                .expect("resolved");
+            assert_eq!(resolution.left, None);
+        });
+    }
+
+    /// A reference no relation in scope declares is refused.
+    #[test]
+    fn an_operand_no_relation_declares_is_refused() {
+        over_items(|context| {
+            context
+                .operator_coercions(&parse_expr("gone = 'x'"))
+                .expect_err("items has no such column");
+        });
+    }
+
+    /// A list stored as an array compares a domain operand as its base. A
+    /// subquery and an array no constructor writes are left unanswered.
+    #[test]
+    fn a_domain_operand_beside_an_array_is_read_as_its_base() {
+        over_items(|context| {
+            let resolution = context
+                .quantified_coercions(&parse_expr("tag = ANY (ARRAY['x'::text, 'y'::text])"))
+                .expect("typed");
+            assert!(
+                matches!(
+                    &resolution,
+                    Some(QuantifiedCoercions::Scalar { comparison, array: None, .. })
+                        if comparison.left.as_ref().is_some_and(|coercion| {
+                            coercion.target == Type::Builtin(BuiltinType::Text)
+                        })
+                ),
+                "{resolution:?}"
+            );
+            for sql in ["tag IN (SELECT name FROM items)", "name = ANY (codes)"] {
+                let resolution = context.quantified_coercions(&parse_expr(sql)).expect("typed");
+                assert!(resolution.is_none(), "{sql} {resolution:?}");
+            }
         });
     }
 

@@ -288,35 +288,31 @@ fn column_over<DB: DatabaseLike>(
     Ok(None)
 }
 
-/// Whether `statement` drops types, domains among them.
-pub(crate) fn drops_types(statement: &Statement) -> bool {
-    matches!(
-        statement,
-        Statement::Drop { object_type: ObjectType::Type, .. } | Statement::DropDomain(_)
-    )
+/// The types `statement` drops, domains among them, and whether it drops
+/// with `CASCADE`, or `None` for a statement that drops no type.
+pub(crate) fn dropped_types(statement: &Statement) -> Option<(&[ObjectName], bool)> {
+    match statement {
+        Statement::Drop { object_type: ObjectType::Type, names, cascade, .. } => {
+            Some((names, *cascade))
+        }
+        Statement::DropDomain(dropped) => {
+            Some((&dropped.names, dropped.drop_behavior == Some(DropBehavior::Cascade)))
+        }
+        _ => None,
+    }
 }
 
-/// Refuses `statement`, one [`drops_types`] answers for, when its `CASCADE`
-/// drops a column of an enum or of a domain, which PostgreSQL drops with its
-/// type.
+/// Refuses to drop the types `names` when `cascade` drops a column of an enum
+/// or of a domain, which PostgreSQL drops with its type.
 ///
 /// # Errors
 ///
 /// Names the column, and propagates a failed schema lookup.
 pub(crate) fn refuse_dropped_columns<DB: DatabaseLike>(
-    statement: &Statement,
+    (names, cascade): (&[ObjectName], bool),
     schema: &DB,
 ) -> Result<(), Error> {
-    let (names, cascade) = match statement {
-        Statement::Drop { object_type: ObjectType::Type, names, cascade, .. } => {
-            crate::impls::enum_type::drop_type(names, *cascade, schema)?;
-            (names, *cascade)
-        }
-        Statement::DropDomain(dropped) => {
-            (&dropped.names, dropped.drop_behavior == Some(DropBehavior::Cascade))
-        }
-        _ => return Ok(()),
-    };
+    crate::impls::enum_type::drop_type(names, cascade, schema)?;
     if cascade && let Some(column) = column_over(names, schema)? {
         return Err(Error::forward_refusal(format!(
             "DROP DOMAIN ... CASCADE drops column {column}, which SQLite cannot drop alongside \
