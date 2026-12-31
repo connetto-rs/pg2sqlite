@@ -2,7 +2,8 @@
 //! table, in place of the table's own `CHECK` or `NOT NULL`.
 //!
 //! A constraint leaves the table when SQLite cannot hold it there, as a check
-//! reading the clock ([`clock_check`](super::clock_check)), when a write made
+//! reading the clock ([`clock_check`](super::clock_check)) or testing the keys
+//! of a document ([`key_test`](super::key_test)), when a write made
 //! as another role than the acting one meets a different condition
 //! ([`writer_check`](super::writer_check)), when the replica
 //! can judge it on some writes only, as a constraint reading a column that a
@@ -52,6 +53,7 @@ use crate::{
         translator_impls::{
             clock_check::{read_through_new, split_clock_checks},
             create_trigger::{firing_owners, translate_raising},
+            key_test::{split_key_checks, tests_keys},
             reentry::{marker_table, unmarked},
             replica_filled::Filled,
             rls::delivery_condition_expr,
@@ -216,13 +218,16 @@ impl<DB: sql_traits::traits::DatabaseLike> CheckedTable<'_, '_, DB> {
         options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
     ) -> Result<Expr, Error> {
-        let subquery_free = options.without_subqueries();
+        let subquery_free;
+        // A trigger takes the subquery a key test needs.
+        let options = if tests_keys(expression) {
+            options
+        } else {
+            subquery_free = options.without_subqueries();
+            &subquery_free
+        };
         let mut condition = sqlparser_expr_eval::minimal_parentheses(expression.clone())
-            .translate_with_warnings(
-                self.written,
-                &subquery_free.with_catalog_expression(),
-                emit,
-            )?;
+            .translate_with_warnings(self.written, &options.with_catalog_expression(), emit)?;
         read_through_new(&mut condition, &self.columns);
         Ok(condition)
     }
@@ -428,6 +433,9 @@ fn split_alike<'t, DB: sql_traits::traits::DatabaseLike>(
     let (table, by_writer) =
         then(table, |table| split_writer_checks(table, (stored, &mut checks), &checked, emit))?;
     constraints.extend(by_writer);
+    let (table, key_tests) =
+        then(table, |table| split_key_checks(table, (stored, &mut checks), &checked, emit))?;
+    constraints.extend(key_tests);
     let filled = Filled::of(create_table, after_policies, schema, options)?;
     for constraint in &mut constraints {
         if filled.judges_stored(&constraint.reads) {
