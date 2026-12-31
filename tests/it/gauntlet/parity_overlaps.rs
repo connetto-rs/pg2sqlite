@@ -154,12 +154,32 @@ fn overlaps_holds_where_no_subquery_may_stand() {
 
 #[test]
 fn overlaps_without_a_sqlite_form_is_refused() {
-    let table = "CREATE TABLE spans (id INTEGER PRIMARY KEY, z TIMETZ, t TEXT, d DATE);";
+    let table = "CREATE TABLE spans (id INTEGER PRIMARY KEY, z TIMETZ, d DATE);";
     for (test, reason) in [
         ("(z, z) OVERLAPS (z, z)", "own offset"),
         ("(d, d) OVERLAPS (d, clock_timestamp())", "read"),
     ] {
         let refusal = translated(&format!("{table}SELECT {test} FROM spans;")).expect_err(test);
+        assert!(refusal.contains(reason), "{test}: {refusal}");
+    }
+}
+
+/// PostgreSQL refuses these too, so only the parsed schema is asked.
+#[test]
+fn overlaps_over_ends_that_are_no_period_is_refused() {
+    let table = "CREATE TABLE spans (id INTEGER PRIMARY KEY, t TEXT, d DATE, h TIME);";
+    for (test, reason) in [
+        ("(t, t) OVERLAPS (d, d)", "the type of t"),
+        ("(d, d) OVERLAPS (h, h)", "in common"),
+        ("('a', 'b') OVERLAPS (NULL, NULL)", "in common"),
+        ("(d, d, d) OVERLAPS (d, d)", "two ends"),
+        ("d OVERLAPS (d, d)", "written as a pair"),
+    ] {
+        let refusal = BothCatalogs::default()
+            .sql(&utc_script(&format!("{table}SELECT {test} FROM spans;")))
+            .and_then(|batch| batch.batch().translate(&utc_request()))
+            .expect_err(test)
+            .to_string();
         assert!(refusal.contains(reason), "{test}: {refusal}");
     }
 }
