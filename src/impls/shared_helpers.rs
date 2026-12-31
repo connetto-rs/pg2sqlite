@@ -827,8 +827,9 @@ fn ordinality_column<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
-/// Runs `inspect` over the output scope of `query`, recorded or built from the
-/// enclosing statement, or over [`None`] when the statement records none.
+/// Runs `inspect` over the output scope of `query`, recorded, built from the
+/// enclosing statement, or built from `query` alone when the statement holds
+/// only the expression `query` was copied from.
 fn with_output_scope<R, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
     schema: &DB,
@@ -843,7 +844,38 @@ fn with_output_scope<R, DB: sql_traits::traits::DatabaseLike>(
         schema,
         sql_traits::structs::IdentifierCase::AsWritten,
     )?;
-    inspect(graph.scope_for_query(query))
+    if let Some(scope) = graph.scope_for_query(query) {
+        return inspect(Some(scope));
+    }
+    // The translation rewrote a copy of the expression holding `query`.
+    let enclosed = within_with_clauses(query, options);
+    let graph =
+        ColumnScope::from_query(&enclosed, schema, sql_traits::structs::IdentifierCase::AsWritten)?;
+    let mut copy = &enclosed;
+    while copy != query
+        && let SetExpr::Query(inner) = copy.body.as_ref()
+    {
+        copy = inner;
+    }
+    inspect(graph.scope_for_query(copy))
+}
+
+/// A copy of `query` inside each `WITH` clause `options` encloses it in.
+fn within_with_clauses<DB: sql_traits::traits::DatabaseLike>(
+    query: &Query,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Query {
+    let mut previous: Option<&With> = None;
+    options.cte_clauses().fold(query.clone(), |enclosed, with| {
+        // A context inherits the clause of the one it was derived from.
+        if previous.replace(with).is_some_and(|last| core::ptr::eq(last, with)) {
+            return enclosed;
+        }
+        crate::impls::query_builder::make_query(
+            Some(with.clone()),
+            SetExpr::Query(Box::new(enclosed)),
+        )
+    })
 }
 
 /// The first answer `read_column` or `read_expression` gives for a known
@@ -989,8 +1021,7 @@ pub(crate) fn query_output<T, DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// The declaration of a scalar query's one output column, read from the query
-/// on its own.
+/// The declaration of a scalar query's one output column.
 ///
 /// # Errors
 ///
@@ -1008,24 +1039,24 @@ pub(crate) fn scalar_query_declared<T: PartialEq, DB: sql_traits::traits::Databa
         &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
-    let graph =
-        ColumnScope::from_query(query, schema, sql_traits::structs::IdentifierCase::AsWritten)?;
-    let mut outputs = graph.scope_for_query(query).into_iter().flat_map(|root| root.outputs());
-    let (Some(QueryOutput::Column { definition, .. }), None) = (outputs.next(), outputs.next())
-    else {
-        return Err(Error::forward_refusal(format!(
-            "({query}) has to answer exactly one column to be read as a value, which PostgreSQL \
-             requires of a scalar subquery with `subquery must return only one column`."
-        )));
-    };
-    let value = evaluate_definition(
-        &definition,
-        schema,
-        options,
-        &read_column,
-        &read_expression,
-        &equal_values,
-    )?;
+    let value = with_output_scope(query, schema, options, |scope| {
+        let mut outputs = scope.iter().flat_map(ColumnQueryScope::outputs);
+        let (Some(QueryOutput::Column { definition, .. }), None) = (outputs.next(), outputs.next())
+        else {
+            return Err(Error::forward_refusal(format!(
+                "({query}) has to answer exactly one column to be read as a value, which PostgreSQL \
+                 requires of a scalar subquery with `subquery must return only one column`."
+            )));
+        };
+        evaluate_definition(
+            &definition,
+            schema,
+            options,
+            &read_column,
+            &read_expression,
+            &equal_values,
+        )
+    })?;
     match value {
         DefinitionValue::Known(value) => Ok(value),
         DefinitionValue::Opaque => {

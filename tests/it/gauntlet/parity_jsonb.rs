@@ -660,3 +660,43 @@ fn an_index_reads_a_lone_value_as_the_element_of_an_array() {
     let rows = assert_parity(false, TABLE, LONE, &queries, str::to_owned);
     assert_eq!(rows[0][..5], ["\"k\"", "1.50", "true", "null", "none"]);
 }
+
+/// A subquery keeps its type in the expressions the translation rewrites a copy
+/// of, the `WITH` queries around it included.
+#[test]
+fn a_subquery_keeps_its_type_in_a_rewritten_expression() {
+    const DOCS: &[Step] = &[Step::Sql(
+        r#"INSERT INTO docs (id, body, n) VALUES (1, '"k"', 1.50), (2, '"b"', 0.25), (3, '[7]', 12.00), (4, NULL, NULL)"#,
+    )];
+    let element = "((SELECT d.body FROM docs d WHERE d.id = docs.id) -> 0)::text";
+    let amount = "(SELECT d.n FROM docs d WHERE d.id = docs.id)";
+    let distinct = |value: &str| {
+        format!(
+            "SELECT s.value FROM (SELECT DISTINCT ON (id) id, coalesce(({value})::text, 'none') AS \
+             value FROM docs ORDER BY id) s ORDER BY s.id"
+        )
+    };
+    let queries = [
+        format!(
+            "SELECT (row_number() OVER (ORDER BY {element}, id))::text AS value FROM docs ORDER BY id"
+        ),
+        format!(
+            "SELECT (count(*) OVER (PARTITION BY {element}))::text AS value FROM docs ORDER BY id"
+        ),
+        distinct(element),
+        distinct(&format!("CASE WHEN {amount} = 1.5 THEN 'same' ELSE 'other' END")),
+        format!(
+            "WITH c AS (SELECT id, body AS held FROM docs) {}",
+            distinct("((SELECT c.held FROM c WHERE c.id = docs.id) -> 0)::text")
+        ),
+        format!(
+            "WITH docs AS (SELECT id, body::text::json AS body FROM docs) {}",
+            distinct(element)
+        ),
+    ];
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    let rows = assert_parity(false, TABLE, DOCS, &queries, str::to_owned);
+    assert_eq!(rows[1], ["1", "1", "1", "1"]);
+    assert_eq!(rows[2], ["\"k\"", "\"b\"", "7", "none"]);
+    assert_eq!(rows[5], ["none", "none", "7", "none"]);
+}
