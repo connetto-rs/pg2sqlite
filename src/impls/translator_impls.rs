@@ -45,6 +45,7 @@ pub(crate) mod locking;
 mod nulls_not_distinct;
 pub(crate) mod off_replica;
 mod order_by_expr;
+mod overlaps;
 pub(crate) mod overlay;
 pub mod plpgsql;
 pub(crate) mod policy_reads;
