@@ -1218,3 +1218,20 @@ pub(crate) fn output_names<DB: sql_traits::traits::DatabaseLike>(
         })
         .collect())
 }
+
+/// The definition of `view` without the aliases a stored body names its
+/// declared columns by, which a written body leaves to the column list, so a
+/// body reads alike on every catalog. A caller names the outputs by
+/// [`output_names`].
+///
+/// # Errors
+///
+/// Fails as [`output_names`] does.
+pub(crate) fn unaliased_definition<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+) -> Result<Query, Error> {
+    let names: Vec<String> =
+        output_names(view, schema)?.into_iter().map_while(core::convert::identity).collect();
+    Ok(sqlparser_expr_eval::view_column_aliases(view.definition().clone(), &names))
+}
