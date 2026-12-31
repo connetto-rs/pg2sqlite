@@ -34,6 +34,7 @@ use crate::{
             policy_reads::refused_locking_read,
             rls::{locking_read_rows, owner_lock_narrows},
             view_table::ViewShape,
+            view_writes::output_names,
         },
     },
     options::TranslationContext,
@@ -348,31 +349,29 @@ pub(crate) fn locked_factor<DB: sql_traits::traits::DatabaseLike>(
         |alias| alias.name.clone(),
     );
     let written = alias.map_or(&[][..], |alias| alias.columns.as_slice());
+    let names: Vec<String> =
+        output_names(view, schema)?.into_iter().map_while(core::convert::identity).collect();
+    // A stored body names a declared column by an alias, a written one by the
+    // column list, so the body keeps neither and the column list names them.
+    let definition = sqlparser_expr_eval::view_column_aliases(view.definition().clone(), &names);
     let mut columns = written.to_vec();
-    columns.extend(view.declared_column_names().iter().skip(written.len()).map(
-        |(column, quoted)| {
+    if !view.declared_column_names().is_empty() || definition != *view.definition() {
+        columns.extend(names.iter().skip(written.len()).map(|name| {
             TableAliasColumnDef {
-                name: crate::impls::object_name::written_ident(column, *quoted),
+                name: crate::impls::object_name::written_ident(name, true),
                 data_type: None,
             }
-        },
-    ));
+        }));
+    }
     let barrier = view.is_security_barrier();
     if columns.is_empty() {
-        let rows = view.definition().translate_with_warnings(schema, &body, emit)?;
+        let rows = definition.translate_with_warnings(schema, &body, emit)?;
         return Ok(Some(derived(if barrier { fenced(rows) } else { rows }, reference)));
     }
     let renamed = TableAlias { explicit: true, name: reference, columns, at: None };
     let materialized = barrier.then_some(CteAsMaterialized::Materialized);
-    renamed_derived_factor::<Forward, DB>(
-        view.definition(),
-        &renamed,
-        materialized,
-        schema,
-        &body,
-        emit,
-    )
-    .map(Some)
+    renamed_derived_factor::<Forward, DB>(&definition, &renamed, materialized, schema, &body, emit)
+        .map(Some)
 }
 
 /// `(<rows>) AS <reference>`.
