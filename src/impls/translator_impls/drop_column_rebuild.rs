@@ -225,7 +225,9 @@ fn characteristics(
     })
 }
 
-/// The declaration of `column`, a serial one as `serial`.
+/// The declaration of `column`, a serial one as `serial` and a domain by its
+/// name, whose default stays the domain's.
+#[expect(clippy::disallowed_methods, reason = "the declaration names the domain")]
 fn column_def<DB: sql_traits::traits::DatabaseLike>(
     column: &Column<DB>,
     schema: &DB,
@@ -264,7 +266,11 @@ fn column_def<DB: sql_traits::traits::DatabaseLike>(
         let sequence_options = column
             .identity_sequence(schema)
             .map(|sequence| {
-                unlike_defaults(sequence.parameters(), column.data_type(schema), schema)
+                unlike_defaults(
+                    sequence.parameters(),
+                    crate::impls::type_kind::column_type(column, schema),
+                    schema,
+                )
             })
             .filter(|options| !options.is_empty());
         push(

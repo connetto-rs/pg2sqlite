@@ -3,10 +3,7 @@
 
 use core::ops::ControlFlow;
 
-use sql_traits::{
-    traits::{ColumnLike, TableLike},
-    utils::walk::walk,
-};
+use sql_traits::{traits::TableLike, utils::walk::walk};
 use sqlparser::ast::{
     ColumnOption, CreateTable, Expr, ForeignKeyConstraint, Ident, InTarget, IndexColumn,
     ObjectName, ObjectNamePart, OrderByExpr, OrderByOptions, Statement, TableConstraint, Visitor,
@@ -140,7 +137,7 @@ pub(crate) fn companions<DB: sql_traits::traits::DatabaseLike>(
         .iter()
         .filter(|column| {
             is_interval_data_type(
-                crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+                crate::impls::type_kind::declared_column_type(&column.data_type, schema).as_ref(),
                 schema,
             )
         })
@@ -203,9 +200,9 @@ fn reject_foreign_key<DB: sql_traits::traits::DatabaseLike>(
             // sql-traits refuses a reference to a missing column before this
             // runs, so only the referenced column's type is in question.
             let referenced = foreign.column(&referenced.value, schema, COLUMN_LOOKUP_CASE)?;
-            if referenced
-                .is_some_and(|column| is_interval_data_type(column.data_type(schema), schema))
-            {
+            if referenced.is_some_and(|column| {
+                is_interval_data_type(crate::impls::type_kind::column_type(column, schema), schema)
+            }) {
                 return Err(foreign_key_refusal());
             }
         }
@@ -246,7 +243,7 @@ fn add_column_key_companions<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<(), Error> {
     for column in &table.columns {
         if !is_interval_data_type(
-            crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+            crate::impls::type_kind::declared_column_type(&column.data_type, schema).as_ref(),
             schema,
         ) {
             continue;

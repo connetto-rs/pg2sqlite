@@ -4889,7 +4889,10 @@ fn reject_unstored_vector_reference<DB: sql_traits::traits::DatabaseLike>(
     for definition in options.column_definitions(expr, pseudo_reference) {
         let Some(definition) = definition? else { continue };
         if let ColumnDefinition::Base { column, .. } = definition
-            && let Some(unstored) = UnstoredVector::declared(column.data_type(schema), schema)
+            && let Some(unstored) = UnstoredVector::declared(
+                crate::impls::type_kind::column_type(column, schema),
+                schema,
+            )
         {
             return Err(unstored.refusal());
         }

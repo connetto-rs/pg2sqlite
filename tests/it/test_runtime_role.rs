@@ -2408,6 +2408,21 @@ fn a_check_added_with_a_column_is_refused_where_a_body_writes_as_its_owner() {
 }
 
 #[test]
+fn a_domain_check_is_refused_where_a_body_writes_as_its_owner() {
+    let domain = "CREATE DOMAIN owned AS TEXT CONSTRAINT by_owner CHECK (current_user = 'own');";
+    for sql in [
+        format!("{domain} {}", drawing("who owned", LOG_THE_ID)),
+        format!(
+            "{domain} {} ALTER TABLE log ADD COLUMN extra owned;",
+            drawing("who TEXT", LOG_THE_ID)
+        ),
+    ] {
+        let refused = refusal(&sql, &options());
+        assert!(refused.contains("The check by_owner of domain owned reads the role"), "{refused}");
+    }
+}
+
+#[test]
 fn a_check_on_an_update_is_judged_as_the_role_writing() {
     let body = "UPDATE log SET who = 'own' WHERE id = NEW.id;";
     let mut connection = replica(&drawing("who TEXT CHECK (who = current_user)", body));

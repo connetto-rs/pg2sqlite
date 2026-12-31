@@ -786,7 +786,7 @@ pub(crate) fn drop_type<DB: sql_traits::traits::DatabaseLike>(
     }
     for table in schema.tables() {
         for column in table.columns(schema)? {
-            let declared = column.data_type(schema);
+            let declared = crate::impls::type_kind::column_type(column, schema);
             if let Some(dropped) = types
                 .iter()
                 .find(|data_type| same_type(data_type, declared.spelled(schema).as_ref(), schema))

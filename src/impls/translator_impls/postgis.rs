@@ -185,7 +185,7 @@ pub(crate) fn is_postgis_shaped_name(name: &str) -> bool {
 // Pg2Sqlite::translate_internal (which populates the spatial-index catalog so
 // query-time predicate rewriting can consult it).
 
-use sql_traits::traits::{ColumnLike, DataTypeLike, TableLike};
+use sql_traits::traits::{DataTypeLike, TableLike};
 use sqlparser::ast::{CreateIndex, Expr, InTarget};
 
 use crate::{
@@ -223,7 +223,7 @@ pub(crate) fn classify_gist_spatial_columns<DB: sql_traits::traits::DatabaseLike
         };
         match table
             .column(&column_name, schema, COLUMN_LOOKUP_CASE)?
-            .map(|col| col.data_type(schema))
+            .map(|col| crate::impls::type_kind::column_type(col, schema))
         {
             Some(dt) if is_spatial_data_type(&dt.name(schema)) => {
                 spatial_columns.push(column_name);

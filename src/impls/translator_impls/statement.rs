@@ -432,9 +432,13 @@ fn translate_view_definition<DB: sql_traits::traits::DatabaseLike>(
 /// Reason shared by the publish and subscribe statements.
 const REASON_PUB_SUB: &str = "SQLite has no channel to publish on or listen to.";
 
-/// Reason shared by the composite and domain definitions, whose columns are
-/// refused.
-const REASON_TYPE_DEFINITION: &str = "SQLite has no composite or domain types, and a column \
+/// Reason a domain definition is dropped.
+const REASON_DOMAIN: &str = "SQLite has no domains, so a table column of one is held as a column \
+     of its base type with the domain's default, NOT NULL and checks, and any other use of the \
+     domain is refused.";
+
+/// Reason a composite definition is dropped, whose columns are refused.
+const REASON_TYPE_DEFINITION: &str = "SQLite has no composite types, and a column \
      that uses one is refused at translation time because the crate has no storage mapping for \
      the named type. Define the column with a built-in PostgreSQL type instead.";
 
@@ -558,9 +562,14 @@ fn translate_create_table<DB: sql_traits::traits::DatabaseLike>(
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Vec<Statement>, Error> {
     let lifted = crate::impls::translator_impls::nulls_not_distinct::lift_column_keys(create_table);
-    let create_table = &*lifted;
+    let completed = super::domain_column::with_domain_columns(
+        &lifted,
+        resolve_declared_table_in(schema, options, &lifted)?,
+        schema,
+    )?;
+    let create_table = &*completed;
     for column in &create_table.columns {
-        let data_type = crate::impls::type_kind::written_type(&column.data_type, schema);
+        let data_type = crate::impls::type_kind::declared_column_type(&column.data_type, schema);
         if let Some(unstored) = crate::impls::translator_impls::vector::UnstoredVector::declared(
             data_type.as_ref(),
             schema,
@@ -1082,22 +1091,23 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
             );
             let scoped = table_scope.as_ref().map(|scope| options.with_scope(scope));
             let options = scoped.as_ref().unwrap_or(options);
-            super::writer_check::refuse_added_checks(
-                column_def,
-                &check_triggers::CheckedTable {
-                    name: &alter_table.name,
-                    columns: vec![&column_def.name],
-                    declared: resolve_translation_table(schema, &alter_table.name)?,
-                    schema,
-                    written,
-                    options,
-                },
-            )?;
+            let declared = resolve_translation_table(schema, &alter_table.name)?;
+            let checked = check_triggers::CheckedTable {
+                name: &alter_table.name,
+                columns: vec![&column_def.name],
+                declared,
+                schema,
+                written,
+                options,
+            };
+            super::writer_check::refuse_added_checks(column_def, &checked)?;
+            let completed =
+                super::domain_column::with_domain_options(column_def, declared, schema)?;
             let withheld = super::withheld::Withheld::of_named(&alter_table.name, schema, options)?;
             // No key columns, since SQLite cannot add a primary key with ALTER
             // TABLE.
             let mut added = translate_column_def(
-                &withheld.release_column(column_def),
+                &withheld.release_column(&completed),
                 &alter_table.name,
                 &[],
                 schema,
@@ -2591,12 +2601,11 @@ impl crate::traits::translator::TranslatorWithContext for Statement {
                 drop_with_warning("CREATE TYPE", REASON_TYPE_DEFINITION, emit)
             }
             Self::AlterType(_) => drop_with_warning("ALTER TYPE", REASON_TYPE_DEFINITION, emit),
-            Self::CreateDomain(_) => {
-                drop_with_warning("CREATE DOMAIN", REASON_TYPE_DEFINITION, emit)
+            Self::CreateDomain(domain) => {
+                super::domain_column::refuse_collated(domain, schema)?;
+                drop_with_warning("CREATE DOMAIN", REASON_DOMAIN, emit)
             }
-            Self::DropDomain { .. } => {
-                drop_with_warning("DROP DOMAIN", REASON_TYPE_DEFINITION, emit)
-            }
+            Self::DropDomain { .. } => drop_with_warning("DROP DOMAIN", REASON_DOMAIN, emit),
             Self::CreateCollation(_) => {
                 drop_with_warning("CREATE COLLATION", REASON_HOST_REGISTERED, emit)
             }

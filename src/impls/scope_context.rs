@@ -6,6 +6,7 @@
 //! rules. [`DecidingContext`] extends it for a condition the acting role
 //! decides.
 
+use alloc::borrow::Cow;
 use core::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
@@ -27,8 +28,8 @@ use sqlparser::{
 use sqlparser_expr_eval::{
     Builtin, CallArgument, CallCoercions, CallResolution, Callee, CalleeKind, Coercion,
     CoercionStep, Context, Evaluation, Guarantees, NullInput, NullResult, OperatorCoercions,
-    Planning, QueryEvaluation, Raises, Resolved, Rows, TextRules, Type, Volatility, builtin_type,
-    evaluate, function_volatility,
+    Planning, QuantifiedCoercions, QuantifiedElements, QueryEvaluation, Raises, Resolved, Rows,
+    TextRules, Type, Volatility, builtin_type, evaluate, function_volatility,
     sql_values::postgres::{BuiltinType, PgValue, parse_bool},
     syntax::{and_or_terms, is_reference, unnest},
 };
@@ -40,8 +41,8 @@ use crate::{
     impls::{
         expr_helpers::{is_comparison, map_expr_children},
         expression_type::{
-            UNKNOWN, argument_type_names, call_type_name, parse_type_name, query_output_type_name,
-            type_name,
+            UNKNOWN, argument_type_names, call_type_name, common_type, parse_type_name,
+            query_output_type_name, type_name,
         },
         function_helpers::{
             number_literal, plain_catalog_function_args, query_projection, string_literal,
@@ -229,6 +230,36 @@ fn domain_type<DB: sql_traits::traits::DatabaseLike>(
     modifiers.is_empty().then(|| CatalogType::new(&target))
 }
 
+/// The type name PostgreSQL's resolution reads for `operand`, a column of a
+/// domain read as the domain, whose conversion to its base type is a step of
+/// its own.
+///
+/// # Errors
+///
+/// Returns a reference's scope refusal.
+fn declared_type_name<'e, DB: sql_traits::traits::DatabaseLike>(
+    operand: &'e Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<Cow<'e, str>>, Error> {
+    let domain = match unnest(operand) {
+        reference @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
+            declared_in_scope(
+                reference,
+                schema,
+                options,
+                |column| column.domain().map(|domain| domain.spelled(schema).to_string()),
+                |_, _, _| Ok(None),
+            )?
+        }
+        _ => None,
+    };
+    match domain {
+        Some(domain) => Ok(Some(Cow::Owned(domain))),
+        None => type_name(operand, schema, options),
+    }
+}
+
 /// The operand type PostgreSQL's operator resolution reads for an operand
 /// whose type is `name`, an untyped literal for a bare string or `NULL`.
 fn operand_type(name: Option<&str>) -> OperandType<'_> {
@@ -237,6 +268,37 @@ fn operand_type(name: Option<&str>) -> OperandType<'_> {
         Some(UNKNOWN) => OperandType::UntypedLiteral,
         Some(name) => OperandType::Known { type_name: TargetName::new(name, false), typmod: None },
     }
+}
+
+/// The operator PostgreSQL selects for `operator` between operands of the types
+/// `left` and `right`, with the conversion of each.
+///
+/// An operand passed as it is takes no conversion, and one whose steps name a
+/// catalog type leaves the operator unanswered.
+fn operator_between<'s, DB: sql_traits::traits::DatabaseLike>(
+    operator: &BinaryOperator,
+    left: Option<&str>,
+    right: Option<&str>,
+    schema: &'s DB,
+) -> Option<OperatorCoercions<OperatorHandle<'s, DB>, CastHandle<'s, DB>, CatalogType>> {
+    let resolution = schema.resolve_operator(
+        TargetName::new(&operator.to_string(), false),
+        Some(operand_type(left)),
+        operand_type(right),
+        IdentifierCase::AsWritten,
+    );
+    let OperatorResolution::Selected(selected) = resolution else { return None };
+    let coercion = |evidence: &OperandEvidence<'s, DB>| {
+        match evidence.conversion() {
+            [] => Some(None),
+            steps => argument_coercion(steps, schema).map(Some),
+        }
+    };
+    Some(OperatorCoercions {
+        operator: OperatorHandle::new(selected.operator()),
+        left: coercion(selected.left()?)?,
+        right: coercion(selected.right())?,
+    })
 }
 
 /// The type PostgreSQL gives `expr`, as far as the statement settles it.
@@ -1381,8 +1443,9 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'s, '_, 
         let Expr::Function(call) = expression else { return Ok(None) };
         let schema = self.schema;
         self.scoped(None, |options| {
-            let argument_types =
-                argument_type_names(call, |argument| type_name(argument, schema, options))?;
+            let argument_types = argument_type_names(call, |argument| {
+                declared_type_name(argument, schema, options)
+            })?;
             let argument_types = argument_types.iter().map(Option::as_deref).collect::<Vec<_>>();
             let resolution =
                 schema.resolve_call(call, &argument_types, IdentifierCase::AsWritten)?;
@@ -1432,29 +1495,39 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'s, '_, 
         let Expr::BinaryOp { left, op, right } = expression else { return Ok(None) };
         let schema = self.schema;
         self.scoped(None, |options| {
-            let left = type_name(left, schema, options)?;
-            let right = type_name(right, schema, options)?;
-            let resolution = schema.resolve_operator(
-                TargetName::new(&op.to_string(), false),
-                Some(operand_type(left.as_deref())),
-                operand_type(right.as_deref()),
-                IdentifierCase::AsWritten,
-            );
-            let OperatorResolution::Selected(selected) = resolution else { return Ok(None) };
-            // An operand passed as it is takes no coercion, and one whose
-            // steps name a catalog type leaves the operator unanswered.
-            let coercion = |evidence: &OperandEvidence<'s, DB>| {
-                match evidence.conversion() {
-                    [] => Some(None),
-                    steps => argument_coercion(steps, schema).map(Some),
+            let left = declared_type_name(left, schema, options)?;
+            let right = declared_type_name(right, schema, options)?;
+            Ok(operator_between(op, left.as_deref(), right.as_deref(), schema))
+        })
+    }
+
+    fn quantified_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<
+        Option<QuantifiedCoercions<OperatorHandle<'s, DB>, CastHandle<'s, DB>, CatalogType>>,
+        Error,
+    > {
+        let (Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right }) =
+            expression
+        else {
+            return Ok(None);
+        };
+        let Expr::Array(array) = unnest(right) else { return Ok(None) };
+        let schema = self.schema;
+        self.scoped(None, |options| {
+            let left = declared_type_name(left, schema, options)?;
+            let element = common_type(&array.elem, schema, options)?;
+            let comparison =
+                operator_between(compare_op, left.as_deref(), element.as_deref(), schema);
+            // Elements the operator converts would need that conversion
+            // spelled over the array.
+            Ok(comparison.filter(|comparison| comparison.right.is_none()).map(|comparison| {
+                QuantifiedCoercions::Scalar {
+                    comparison,
+                    elements: QuantifiedElements::Whole,
+                    array: None,
                 }
-            };
-            let left = selected.left().and_then(coercion);
-            let Some((left, right)) = left.zip(coercion(selected.right())) else { return Ok(None) };
-            Ok(Some(OperatorCoercions {
-                operator: OperatorHandle::new(selected.operator()),
-                left,
-                right,
             }))
         })
     }
