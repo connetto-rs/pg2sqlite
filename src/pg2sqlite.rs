@@ -1831,11 +1831,11 @@ impl Pg2Sqlite {
                     reason: REASON_TABLE_EXISTS,
                 };
             }
-            if let Statement::Drop { object_type: ObjectType::Type, names, cascade, .. } = statement
+            if let Some(dropped) =
+                crate::impls::translator_impls::domain_column::dropped_types(statement)
             {
-                crate::impls::enum_type::drop_type(
-                    names,
-                    *cascade,
+                crate::impls::translator_impls::domain_column::refuse_dropped_columns(
+                    dropped,
                     &*shared_snapshot(&mut input, current)?,
                 )?;
             }
@@ -2734,7 +2734,7 @@ impl Pg2Sqlite {
                     Ok(ColumnManifestEntry {
                         name: column.column_name().to_string(),
                         storage: crate::impls::shared_helpers::column_storage(
-                            column.data_type(schema),
+                            crate::impls::type_kind::column_type(column, schema),
                             schema,
                             options,
                         )?,

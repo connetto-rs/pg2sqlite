@@ -644,7 +644,10 @@ fn rewrite_conflict_interval_columns<DB: sql_traits::traits::DatabaseLike>(
         .map(|column| {
             let is_interval =
                 table.column(&column.value, schema, COLUMN_LOOKUP_CASE)?.is_some_and(|found| {
-                    crate::impls::interval::is_interval_data_type(found.data_type(schema), schema)
+                    crate::impls::interval::is_interval_data_type(
+                        crate::impls::type_kind::column_type(found, schema),
+                        schema,
+                    )
                 });
             if !is_interval {
                 return Ok(column.clone());
@@ -1108,7 +1111,7 @@ fn is_generated_primary_key<DB: sql_traits::traits::DatabaseLike>(
     // the column a rowid alias.
     Ok(matches!(
         crate::impls::translator_impls::data_type::translate_data_type(
-            only.data_type(schema),
+            crate::impls::type_kind::column_type(only, schema),
             schema,
             options
         )?,
@@ -1213,7 +1216,7 @@ fn apply_column_type_conversions<DB: sql_traits::traits::DatabaseLike>(
     let Some(source) = insert.source.as_deref_mut() else { return Ok(()) };
     let col_types: Vec<(&str, &DB::DataType)> = table
         .columns(schema)?
-        .map(|column| (column.column_name(), column.data_type(schema)))
+        .map(|column| (column.column_name(), crate::impls::type_kind::column_type(column, schema)))
         .collect();
     for_each_insert_position(source.body.as_mut(), &column_names, &mut |col_name, expr| {
         if let Some((_, data_type)) =
@@ -1705,7 +1708,7 @@ fn database_filled_column<DB: sql_traits::traits::DatabaseLike>(
             continue;
         };
         let filled = column.generation_expression().is_some()
-            || ((column.default_expression().is_some()
+            || ((crate::impls::type_kind::column_default(column, schema).is_some()
                 || is_generated_primary_key(table, &name, schema, options, emit)?)
                 && !writes_every_row(inserts, &name, table, schema)?);
         if filled {

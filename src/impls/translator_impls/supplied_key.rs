@@ -72,7 +72,7 @@ pub(crate) fn supplied_keys<DB: sql_traits::traits::DatabaseLike>(
         }
         for column in table.primary_key_columns(schema)? {
             let name = column.column_name();
-            if column.default_expression().is_some()
+            if crate::impls::type_kind::column_default(column, schema).is_some()
                 || column.generation_expression().is_some()
                 || column.is_generated(schema)
                 || supplied.iter().any(|held| held.column == name)
@@ -84,7 +84,7 @@ pub(crate) fn supplied_keys<DB: sql_traits::traits::DatabaseLike>(
                 supplied.push(SuppliedKey {
                     column: name.to_owned(),
                     placeholder: placeholder(
-                        &TypeKind::of(column.data_type(schema), schema),
+                        &TypeKind::of(crate::impls::type_kind::column_type(column, schema), schema),
                         options,
                     ),
                 });

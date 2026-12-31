@@ -27,6 +27,7 @@ pub(crate) mod definer;
 pub(crate) mod definer_helper;
 pub(crate) use definer_helper::{HelperQueries, check_lateral_calls};
 pub(crate) mod delete;
+pub(crate) mod domain_column;
 pub(crate) mod expr;
 pub(crate) mod function;
 pub(crate) mod generated_update;

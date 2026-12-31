@@ -413,6 +413,7 @@ fn split_alike<'t, DB: sql_traits::traits::DatabaseLike>(
         written,
         options,
     };
+    super::domain_column::refuse_writer_checks(&create_table.columns, &checked)?;
     let (table, mut constraints) = server_filled::split(
         create_table,
         (stored, relation),

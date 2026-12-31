@@ -24,6 +24,7 @@ use sqlstate::{SqlState, pg};
 use crate::no_std::prelude::*;
 use crate::{
     impls::{
+        bind_once::read_again,
         datetime_helpers::{
             canonical_timestamptz_text, extract_field_of, is_offset_less_timestamp_call,
             local_timestamp_text, reads_offset,
@@ -379,8 +380,9 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     // searched column for the role to be held to them.
     let tested = if matches!(refused, RefusedToSearch::Nothing) {
         let mut nullable = nullable_columns(&columns, table, schema)?;
-        // Every column of a padded row is NULL, so one of them tells it.
-        if nullable.is_empty() && options.reads_padded_row(&references[0]) {
+        // An outer join may fill the row with NULL, here or in what `FROM`
+        // reads. That leaves every column NULL, so testing one is enough.
+        if nullable.is_empty() {
             nullable.extend(columns.into_iter().next());
         }
         nullable
@@ -4505,7 +4507,8 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                     .to_string(),
             ));
         }
-        // doc ? 'k' -> json_type(doc, '$."k"') IS NOT NULL
+        // doc ? 'k' -> json_type(doc, '$."k"') IS NOT NULL, for a doc that is
+        // set
         BinaryOperator::Question => {
             return rebuild(|| {
                 let translated_doc = left.translate_with_warnings(schema, options, emit)?;
@@ -4521,17 +4524,14 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                         ));
                     }
                 };
-                let path = format!("$.\"{}\"", key);
-                let call = simple_function_expr(
-                    "json_type",
-                    vec![translated_doc, string_literal(&path)],
-                    None,
-                );
-                Ok(is_not_null(call))
+                read_again(&"?", translated_doc, options, |doc| {
+                    case_when(is_not_null(doc.clone()), holds_key(doc, &key), None)
+                })
             });
         }
         // doc ?| ARRAY[...] -> OR chain of json_type IS NOT NULL
-        // doc ?& ARRAY[...] -> AND chain of json_type IS NOT NULL
+        // doc ?& ARRAY[...] -> AND chain of json_type IS NOT NULL, for a doc
+        // that is set
         BinaryOperator::QuestionPipe | BinaryOperator::QuestionAnd => {
             return rebuild(|| {
                 let keys = extract_string_array_keys(right).ok_or_else(|| {
@@ -4541,25 +4541,14 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                 })?;
                 let operator_name =
                     if matches!(op, BinaryOperator::QuestionAnd) { "?&" } else { "?|" };
-                if keys.len() >= 2 && !is_replayable(left, options) {
-                    return Err(reject_duplicated_operand(operator_name, left));
-                }
                 let translated_doc = left.translate_with_warnings(schema, options, emit)?;
                 let is_all = matches!(op, BinaryOperator::QuestionAnd);
-                let predicates: Vec<Expr> = keys
-                    .iter()
-                    .map(|k| {
-                        let path = format!("$.\"{}\"", k);
-                        let call = simple_function_expr(
-                            "json_type",
-                            vec![translated_doc.clone(), string_literal(&path)],
-                            None,
-                        );
-                        is_not_null(call)
-                    })
-                    .collect();
                 let fold_op = if is_all { BinaryOperator::And } else { BinaryOperator::Or };
-                Ok(fold_predicates(predicates, &fold_op, is_all))
+                read_again(&operator_name, translated_doc, options, |doc| {
+                    let held = keys.iter().map(|key| holds_key(doc, key)).collect();
+                    let held = fold_predicates(held, &fold_op, is_all);
+                    case_when(is_not_null(doc.clone()), held, None)
+                })
             });
         }
         BinaryOperator::HashMinus => {
@@ -4903,7 +4892,10 @@ fn reject_unstored_vector_reference<DB: sql_traits::traits::DatabaseLike>(
     for definition in options.column_definitions(expr, pseudo_reference) {
         let Some(definition) = definition? else { continue };
         if let ColumnDefinition::Base { column, .. } = definition
-            && let Some(unstored) = UnstoredVector::declared(column.data_type(schema), schema)
+            && let Some(unstored) = UnstoredVector::declared(
+                crate::impls::type_kind::column_type(column, schema),
+                schema,
+            )
         {
             return Err(unstored.refusal());
         }
@@ -6168,12 +6160,55 @@ pub(crate) fn sqlite_collation(collation: &ObjectName) -> Result<ObjectName, cra
     }
 }
 
+/// `json_type(<document>, '$."<key>"') IS NOT NULL`, whether `document` holds
+/// `key`. False for a `NULL` document.
+fn holds_key(document: &Expr, key: &str) -> Expr {
+    let path = string_literal(&format!("$.\"{key}\""));
+    is_not_null(simple_function_expr("json_type", vec![document.clone(), path], None))
+}
+
+/// `CASE <condition> WHEN true THEN <held> WHEN false THEN false END`, `NULL`
+/// where `condition` is.
+fn case_of_boolean(condition: Expr, held: Expr) -> Expr {
+    let arm = |answer, result| CaseWhen { condition: boolean_literal(answer), result };
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: Some(Box::new(condition)),
+        conditions: vec![arm(true, held), arm(false, boolean_literal(false))],
+        else_result: None,
+    }
+}
+
+/// Whether the document `text` holds is of `shape`, as `json_type` names it.
+fn is_of_shape(text: Expr, shape: JsonPredicateType) -> Expr {
+    let type_of = simple_function_expr("json_type", vec![text], None);
+    let name = match shape {
+        JsonPredicateType::Array => "array",
+        JsonPredicateType::Object => "object",
+        // Anything that is neither a container nor absent is a scalar.
+        JsonPredicateType::Scalar | JsonPredicateType::Value => {
+            return Expr::In {
+                expr: Box::new(type_of),
+                target: InTarget::List(vec![string_literal("array"), string_literal("object")]),
+                negated: true,
+                global: false,
+            };
+        }
+    };
+    Expr::BinaryOp {
+        left: Box::new(type_of),
+        op: BinaryOperator::Eq,
+        right: Box::new(string_literal(name)),
+    }
+}
+
 /// Translate `<expr> IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT]` onto json1.
 ///
 /// `json_valid` answers the unqualified and `VALUE` forms directly. The shape
 /// predicates need `json_type`, which raises on malformed input, so the
 /// `json_valid` guard has to be a `CASE` rather than an `AND`: SQLite does not
-/// promise to short-circuit `AND`.
+/// promise to short-circuit `AND`. A `NULL` text answers `NULL` in every form.
 ///
 /// `WITH`/`WITHOUT UNIQUE KEYS` has no json1 equivalent. json1 keeps the last
 /// of a set of duplicate keys with no way to observe that it did, so the
@@ -6196,37 +6231,15 @@ fn translate_is_json<DB: sql_traits::traits::DatabaseLike>(
     }
 
     let translated = expr.translate_with_warnings(schema, options, emit)?;
-    let is_valid = simple_function_expr("json_valid", vec![translated.clone()], None);
+    let is_valid = |text: Expr| simple_function_expr("json_valid", vec![text], None);
 
     let predicate = match kind {
         // `IS JSON` and `IS JSON VALUE` both ask whether the text parses.
-        None | Some(JsonPredicateType::Value) => is_valid,
+        None | Some(JsonPredicateType::Value) => is_valid(translated),
         Some(shape) => {
-            let type_of = simple_function_expr("json_type", vec![translated], None);
-            let shape_test = match shape {
-                JsonPredicateType::Array | JsonPredicateType::Object => {
-                    let name = if shape == JsonPredicateType::Array { "array" } else { "object" };
-                    Expr::BinaryOp {
-                        left: Box::new(type_of),
-                        op: BinaryOperator::Eq,
-                        right: Box::new(string_literal(name)),
-                    }
-                }
-                // Anything that is neither a container nor absent is a scalar.
-                JsonPredicateType::Scalar => {
-                    Expr::In {
-                        expr: Box::new(type_of),
-                        target: InTarget::List(vec![
-                            string_literal("array"),
-                            string_literal("object"),
-                        ]),
-                        negated: true,
-                        global: false,
-                    }
-                }
-                JsonPredicateType::Value => unreachable!("handled above"),
-            };
-            case_when(is_valid, shape_test, Some(boolean_literal(false)))
+            read_again(&format_args!("IS JSON {shape}"), translated, options, |text| {
+                case_of_boolean(is_valid(text.clone()), is_of_shape(text.clone(), shape))
+            })?
         }
     };
 

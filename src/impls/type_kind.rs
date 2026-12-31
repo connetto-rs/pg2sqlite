@@ -5,10 +5,13 @@
 use alloc::borrow::Cow;
 
 use sql_traits::{
-    traits::{CharacterLengthUnit, DataTypeLike, DatabaseLike, EnumerationKind, VectorType},
+    traits::{
+        CharacterLengthUnit, ColumnLike, DataTypeLike, DatabaseLike, DomainLike, EnumerationKind,
+        VectorType,
+    },
     utils::normalize_postgres_type,
 };
-use sqlparser::ast::DataType;
+use sqlparser::ast::{DataType, Expr};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -185,6 +188,61 @@ pub(crate) fn written_type<'a, DB: DatabaseLike>(
 ) -> Cow<'a, DB::DataType> {
     let search_path: Vec<(&str, bool)> = schema.search_path().collect();
     schema.written_data_type(written, &search_path)
+}
+
+/// The type a column written with `written` stores in `schema`, a domain read
+/// as its innermost base type.
+pub(crate) fn declared_column_type<'a, DB: DatabaseLike>(
+    written: &'a DataType,
+    schema: &'a DB,
+) -> Cow<'a, DB::DataType> {
+    let declared = written_type(written, schema);
+    let base = declared.base_type(schema).cloned();
+    base.map_or(declared, Cow::Owned)
+}
+
+/// The type `column` stores, a domain read as its innermost base type.
+#[expect(clippy::disallowed_methods, reason = "every other reader takes the type from here")]
+pub(crate) fn column_type<'a, DB: DatabaseLike>(
+    column: &'a DB::Column,
+    schema: &'a DB,
+) -> &'a DB::DataType {
+    let declared = column.data_type(schema);
+    declared.base_type(schema).unwrap_or(declared)
+}
+
+/// The domains `data_type` goes through, outermost first, none for a type
+/// that is no domain.
+pub(crate) fn domains<'a, DB: DatabaseLike>(
+    data_type: &'a DB::DataType,
+    schema: &'a DB,
+) -> impl Iterator<Item = &'a DB::Domain> {
+    core::iter::successors(data_type.domain(schema), |&domain: &&'a DB::Domain| {
+        domain.data_type(schema).domain(schema)
+    })
+}
+
+/// The default a column of type `data_type` takes when it declares none.
+pub(crate) fn domain_default<'a, DB: DatabaseLike>(
+    data_type: &'a DB::DataType,
+    schema: &'a DB,
+) -> Option<&'a Expr> {
+    domains(data_type, schema).find_map(DomainLike::default_expression)
+}
+
+/// The default `column` takes, its own or its domain's.
+#[expect(clippy::disallowed_methods, reason = "every other reader takes the default from here")]
+pub(crate) fn column_default<'a, DB: DatabaseLike>(
+    column: &'a DB::Column,
+    schema: &'a DB,
+) -> Option<&'a Expr> {
+    column.default_expression().or_else(|| {
+        if column.generation_expression().is_some() || column.is_generated(schema) {
+            None
+        } else {
+            domain_default(column.data_type(schema), schema)
+        }
+    })
 }
 
 impl<'t, DB: DatabaseLike> TypeKind<'t, DB> {

@@ -89,12 +89,10 @@ pub(crate) trait TranslationDirection<DB: sql_traits::traits::DatabaseLike> {
     }
 
     /// The same options with `scope` attached, which is how a `SELECT` puts its
-    /// own relations, joined in `from`, in scope for the expressions inside
-    /// it.
+    /// own relations in scope for the expressions inside it.
     fn with_scope<'scope>(
         options: &'scope Self::Options<'_>,
         scope: &'scope sql_traits::structs::ColumnScope<'scope, 'scope, DB>,
-        from: &'scope [sqlparser::ast::TableWithJoins],
     ) -> Self::Options<'scope>;
 
     /// The same options for the body of a derived table `item` that is not
@@ -371,6 +369,8 @@ pub(crate) fn variable_declaration<'o, DB: sql_traits::traits::DatabaseLike>(
 /// collation comes from, as the readers of a declared column read it.
 pub(crate) struct ColumnDeclaration<'d, DB: sql_traits::traits::DatabaseLike> {
     data_type: Cow<'d, DB::DataType>,
+    /// The domain the column declares, `None` where it declares none.
+    domain: Option<Cow<'d, DB::DataType>>,
     collation: DeclaredCollation<'d, DB>,
 }
 
@@ -392,10 +392,35 @@ impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
     /// A column of `data_type` under its type's default collation, which no
     /// statement declares.
     fn implied(data_type: DB::DataType) -> Self {
-        Self { data_type: Cow::Owned(data_type), collation: DeclaredCollation::TypeDefault }
+        Self {
+            data_type: Cow::Owned(data_type),
+            domain: None,
+            collation: DeclaredCollation::TypeDefault,
+        }
     }
 
-    /// The type the column declares.
+    /// A column declaring `declared`, a domain or not.
+    fn of(
+        declared: Cow<'d, DB::DataType>,
+        collation: DeclaredCollation<'d, DB>,
+        schema: &'d DB,
+    ) -> Self {
+        let base = match &declared {
+            Cow::Borrowed(declared) => declared.base_type(schema).map(Cow::Borrowed),
+            Cow::Owned(declared) => declared.base_type(schema).cloned().map(Cow::Owned),
+        };
+        match base {
+            Some(data_type) => Self { data_type, domain: Some(declared), collation },
+            None => Self { data_type: declared, domain: None, collation },
+        }
+    }
+
+    /// The domain the column declares, `None` where it declares none.
+    pub(crate) fn domain(&self) -> Option<&DB::DataType> {
+        self.domain.as_deref()
+    }
+
+    /// The type the column stores, a domain read as its innermost base type.
     pub(crate) fn data_type(&self) -> &DB::DataType {
         &self.data_type
     }
@@ -408,6 +433,7 @@ impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
 
 impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
     /// Reads the catalog column's type and collation.
+    #[expect(clippy::disallowed_methods, reason = "the declaration keeps the domain")]
     fn stored(column: &'d <DB as DatabaseLike>::Column, schema: &'d DB) -> Result<Self, Error> {
         let collation = match column.collation(schema)? {
             ColumnCollation::DatabaseDefault => DeclaredCollation::TypeDefault,
@@ -416,7 +442,7 @@ impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
             }
             ColumnCollation::Unknown | ColumnCollation::Absent => DeclaredCollation::Unnamed,
         };
-        Ok(Self { data_type: Cow::Borrowed(column.data_type(schema)), collation })
+        Ok(Self::of(Cow::Borrowed(column.data_type(schema)), collation, schema))
     }
 }
 
@@ -434,10 +460,11 @@ impl<'d, DB: sql_traits::traits::DatabaseLike> ColumnDeclaration<'d, DB> {
                 }
             })
             .unwrap_or(DeclaredCollation::TypeDefault);
-        Self {
-            data_type: crate::impls::type_kind::written_type(&column.data_type, schema),
+        Self::of(
+            crate::impls::type_kind::written_type(&column.data_type, schema),
             collation,
-        }
+            schema,
+        )
     }
 }
 
@@ -461,16 +488,14 @@ fn function_result_declaration<'d, DB: sql_traits::traits::DatabaseLike>(
     };
     Some(FunctionResultDeclaration::Column(match data_type {
         FunctionResultType::Signature(name) => {
-            ColumnDeclaration {
-                data_type: declared(name)?,
-                collation: DeclaredCollation::TypeDefault,
-            }
+            ColumnDeclaration::of(declared(name)?, DeclaredCollation::TypeDefault, schema)
         }
         FunctionResultType::Scalar { name, arguments, scope } => {
-            ColumnDeclaration {
-                data_type: declared(name)?,
-                collation: DeclaredCollation::Call { arguments, scope: *scope },
-            }
+            ColumnDeclaration::of(
+                declared(name)?,
+                DeclaredCollation::Call { arguments, scope: *scope },
+                schema,
+            )
         }
         FunctionResultType::Attribute { field, .. } => {
             let collation = match field.collation() {
@@ -480,13 +505,14 @@ fn function_result_declaration<'d, DB: sql_traits::traits::DatabaseLike>(
                 }
                 ColumnCollation::Unknown | ColumnCollation::Absent => DeclaredCollation::Unnamed,
             };
-            ColumnDeclaration { data_type: Cow::Borrowed(field.data_type()), collation }
+            ColumnDeclaration::of(Cow::Borrowed(field.data_type()), collation, schema)
         }
         FunctionResultType::DefinitionList(data_type) => {
-            ColumnDeclaration {
-                data_type: crate::impls::type_kind::written_type(data_type, schema),
-                collation: DeclaredCollation::TypeDefault,
-            }
+            ColumnDeclaration::of(
+                crate::impls::type_kind::written_type(data_type, schema),
+                DeclaredCollation::TypeDefault,
+                schema,
+            )
         }
         FunctionResultType::RowType(column) => {
             return Some(FunctionResultDeclaration::Row(column.definition()));
@@ -1687,7 +1713,7 @@ pub(crate) fn numeric_minor_unit_scales_of_table<DB: sql_traits::traits::Databas
     let Ok(columns) = table.columns(schema) else { return Vec::new() };
     columns
         .filter_map(|column| {
-            minor_unit_scale(column.data_type(schema), schema)
+            minor_unit_scale(crate::impls::type_kind::column_type(column, schema), schema)
                 .map(|scale| (column.column_name().to_string(), scale))
         })
         .collect()
@@ -1727,8 +1753,11 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
                     .columns(schema)
                     .into_iter()
                     .flatten()
-                    .filter(|col| {
-                        matches!(TypeKind::of(col.data_type(schema), schema), TypeKind::Array(_))
+                    .filter(|&col| {
+                        matches!(
+                            TypeKind::of(crate::impls::type_kind::column_type(col, schema), schema),
+                            TypeKind::Array(_)
+                        )
                     })
                     .map(|col| col.column_name().to_string())
                     .collect()
@@ -1739,8 +1768,15 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
             .columns(schema)
             .into_iter()
             .flatten()
-            .filter(|col| literal_checks_apply(col.data_type(schema), schema))
-            .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
+            .filter(|&col| {
+                literal_checks_apply(crate::impls::type_kind::column_type(col, schema), schema)
+            })
+            .map(|col| {
+                (
+                    col.column_name().to_string(),
+                    crate::impls::type_kind::column_type(col, schema).clone(),
+                )
+            })
             .collect();
         Self {
             vector_cols: vector_columns_of_table(table, schema).unwrap_or_default(),
@@ -1756,15 +1792,30 @@ impl<DB: sql_traits::traits::DatabaseLike> ColumnRewrites<DB> {
                 .columns(schema)
                 .into_iter()
                 .flatten()
-                .filter(|col| reads_typed_text(col.data_type(schema), schema))
-                .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
+                .filter(|&col| {
+                    reads_typed_text(crate::impls::type_kind::column_type(col, schema), schema)
+                })
+                .map(|col| {
+                    (
+                        col.column_name().to_string(),
+                        crate::impls::type_kind::column_type(col, schema).clone(),
+                    )
+                })
                 .collect(),
             number_cols: table
                 .columns(schema)
                 .into_iter()
                 .flatten()
-                .filter(|col| number_target(col.data_type(schema), schema).is_some())
-                .map(|col| (col.column_name().to_string(), col.data_type(schema).clone()))
+                .filter(|&col| {
+                    number_target(crate::impls::type_kind::column_type(col, schema), schema)
+                        .is_some()
+                })
+                .map(|col| {
+                    (
+                        col.column_name().to_string(),
+                        crate::impls::type_kind::column_type(col, schema).clone(),
+                    )
+                })
                 .collect(),
         }
     }
@@ -5200,7 +5251,7 @@ pub(crate) fn translate_select_forward<DB: sql_traits::traits::DatabaseLike>(
         )?;
         let whole_rows =
             crate::impls::translator_impls::array::WholeRow::of_relations(&select.from);
-        let scoped = options.with_select_scope(&scope, &whole_rows, &select.from);
+        let scoped = options.with_select_scope(&scope, &whole_rows);
         return translate_select_with_from::<Forward, DB>(select, schema, &scoped, emit, from);
     }
     translate_select_with_from::<Forward, DB>(select, schema, options, emit, from)
@@ -5450,7 +5501,7 @@ pub(crate) fn translate_set_expr_shared<
                 schema,
                 sql_traits::structs::IdentifierCase::AsWritten,
             )?;
-            let scoped = D::with_scope(options, &scope, &select.from);
+            let scoped = D::with_scope(options, &scope);
             let translated = match D::forward_context(&scoped) {
                 Some(context) => translate_select_forward(select, schema, context, emit)?,
                 None => translate_select_shared::<D, DB>(select, schema, &scoped, emit)?,

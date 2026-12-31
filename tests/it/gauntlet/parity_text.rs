@@ -186,6 +186,29 @@ fn trim_without_direction_agrees() {
     }
 }
 
+/// `chr` answers `NULL` for `NULL` and a character for any code point.
+#[test]
+fn chr_of_null_answers_null() {
+    let mut pg = pg_conn();
+    let mut sqlite = sqlite_conn();
+    for query in [
+        "SELECT chr(NULLIF(id, 2) + 64) AS val FROM text_parity ORDER BY id",
+        "SELECT chr(CASE WHEN n IS NOT NULL THEN 8364 END) AS val FROM text_parity ORDER BY id",
+        "SELECT chr(NULL) AS val",
+        "SELECT chr(65) AS val",
+        "SELECT chr(1 + (random() * 0)::int) AS val",
+        "SELECT CAST(id AS TEXT) AS val FROM text_parity \
+         WHERE NOT (chr(NULLIF(id, 2) + 64) = 'A') ORDER BY id",
+        "SELECT chr(max(id) + 64) AS val FROM text_parity",
+    ] {
+        assert_eq!(
+            sqlite_rows(&mut sqlite, &translate_select(query)),
+            pg_rows(pg.connection(), query),
+            "{query}"
+        );
+    }
+}
+
 /// PG-specific string functions produce correct results after translation.
 #[test]
 fn pg_string_functions_translate_correctly() {

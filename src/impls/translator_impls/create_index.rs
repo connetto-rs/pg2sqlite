@@ -334,7 +334,9 @@ impl<'db> FtsKey<'db> {
                     table = table.table_name(),
                 )))
             }
-            [column] if is_rowid_type(column.data_type(schema), schema) => {
+            [column]
+                if is_rowid_type(crate::impls::type_kind::column_type(column, schema), schema) =>
+            {
                 Ok(Self::Rowid(column.column_name()))
             }
             _ => {

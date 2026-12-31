@@ -13,6 +13,8 @@ CREATE TABLE k (area TEXT, id INT, a TEXT NOT NULL, PRIMARY KEY (area, id));
 CREATE TABLE e (id INT PRIMARY KEY, found INT NOT NULL);
 CREATE INDEX d_s ON d USING GIN (to_tsvector('simple', a));
 CREATE INDEX k_s ON k USING GIN (to_tsvector('simple', a));
+CREATE VIEW padded_d AS SELECT e.id AS eid, s.* FROM e LEFT JOIN d s ON s.id = e.id;
+CREATE VIEW padded_k AS SELECT e.id AS eid, s.* FROM e LEFT JOIN k s ON s.id = e.id;
 ";
 
 diesel::table! {
@@ -123,6 +125,23 @@ fn queries(table: &str) -> Vec<String> {
                  {qualified}) ORDER BY 1"
             ),
         ]);
+        let padded = format!("SELECT e.id AS eid, s.* FROM e LEFT JOIN {table} s ON s.id = e.id");
+        for (with, from) in [
+            (String::new(), format!("({padded}) s")),
+            (format!("WITH c AS ({padded}) "), "c s".to_owned()),
+            // A name of the searched table that reads something else.
+            (format!("WITH {table} AS ({padded}) "), format!("{table} s")),
+            (String::new(), format!("padded_{table} s")),
+            (String::new(), format!("(SELECT * FROM padded_{table}) s")),
+        ] {
+            queries.extend([
+                format!("{with}SELECT s.eid AS id FROM {from} WHERE NOT {qualified} ORDER BY 1"),
+                format!("{with}SELECT s.eid AS id FROM {from} WHERE {qualified} ORDER BY 1"),
+                format!(
+                    "{with}SELECT s.eid AS id FROM {from} WHERE {qualified} IS NULL ORDER BY 1"
+                ),
+            ]);
+        }
     }
     queries
 }

@@ -62,7 +62,9 @@ pub(crate) fn uuid_columns_of_table<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Vec<String>, LookupError> {
     Ok(table
         .columns(schema)?
-        .filter(|column| is_uuid_data_type(column.data_type(schema), schema))
+        .filter(|&column| {
+            is_uuid_data_type(crate::impls::type_kind::column_type(column, schema), schema)
+        })
         .map(|column| column.column_name().to_string())
         .collect())
 }

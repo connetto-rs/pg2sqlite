@@ -195,7 +195,8 @@ enum FunctionTranslation {
     /// [`ascii_code_point`](crate::impls::idioms::ascii_code_point) shape.
     AsciiCodePoint,
     /// `chr`, whose code point 0 PostgreSQL refuses while SQLite's `char`
-    /// answers a one-byte NUL string that `length` then reads as empty.
+    /// answers a one-byte NUL string that `length` then reads as empty. `char`
+    /// answers that string for NULL as well, where PostgreSQL answers NULL.
     Chr,
     /// `json_build_array`, whose arguments are converted by type.
     JsonBuildArray,
@@ -2411,7 +2412,8 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             }
             FunctionTranslation::Chr => {
                 let exprs = extract_exactly(&func.args, 1, "chr")?;
-                if crate::impls::function_helpers::integer_literal_value(exprs[0]) == Some(0) {
+                let code_point = crate::impls::function_helpers::integer_literal_value(exprs[0]);
+                if code_point == Some(0) {
                     return Err(crate::errors::Error::forward_refusal(
                         "chr(0) has no answer: PostgreSQL refuses it with `null character not \
                          permitted`, since a NUL cannot live in a text value there, while \
@@ -2420,11 +2422,22 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                             .to_string(),
                     ));
                 }
-                Ok(simple_function_expr(
+                let character = simple_function_expr(
                     "char",
                     vec![exprs[0].translate_with_warnings(schema, options, emit)?],
                     translate_window_type(func.over.as_ref(), schema, options, emit)?,
-                ))
+                );
+                if code_point.is_some() {
+                    return Ok(character);
+                }
+                // SQLite's char answers a character for NULL, the one no other
+                // code point PostgreSQL takes answers.
+                let of_null = simple_function_expr(
+                    "char",
+                    vec![Expr::Value(ValueWithSpan::from(Value::Null))],
+                    None,
+                );
+                Ok(simple_function_expr("NULLIF", vec![character, of_null], None))
             }
             FunctionTranslation::JsonBuildArray => {
                 let arguments = function_argument_exprs(&func.args)

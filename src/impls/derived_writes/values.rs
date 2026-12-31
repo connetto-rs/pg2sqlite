@@ -15,7 +15,6 @@ use sqlparser::ast::{
 
 use crate::impls::{
     object_name::last_ident,
-    padded_rows::padded_sides,
     translator_impls::{
         plpgsql::{fold, relations_read},
         query::is_aggregate_or_window_expression,
@@ -245,7 +244,12 @@ impl<DB: DatabaseLike> Altering<'_, DB> {
     fn joined(&mut self, table: &TableWithJoins, harm: Harm) {
         self.factor(&table.relation, harm);
         for (position, join) in table.joins.iter().enumerate() {
-            let (pads_left, pads_right) = padded_sides(&join.join_operator);
+            let (pads_left, pads_right) = match &join.join_operator {
+                JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => (false, true),
+                JoinOperator::Right(_) | JoinOperator::RightOuter(_) => (true, false),
+                JoinOperator::FullOuter(_) => (true, true),
+                _ => (false, false),
+            };
             if pads_left {
                 self.all(&table.relation);
                 for earlier in &table.joins[..position] {

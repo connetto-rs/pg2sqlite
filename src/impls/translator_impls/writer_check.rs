@@ -22,6 +22,7 @@ use crate::{
             check_triggers::{CheckedTable, TriggerConstraint, check_slots, without},
             clock_check::judged_as_written,
             definer::ActionOwner,
+            domain_column::{refuse_writer_checks, stored_domain_checks},
             withheld::binding_readers,
         },
     },
@@ -61,11 +62,15 @@ pub(crate) fn owner_differs<DB: sql_traits::traits::DatabaseLike>(
         }
     };
     let roles = served_roles(schema, options)?;
-    for check in table.check_constraints(schema)? {
-        if !check.is_enforced() {
-            continue;
-        }
-        let expression = check.expression(schema);
+    let mut domain_checks = Vec::new();
+    for column in table.columns(schema)? {
+        domain_checks.extend(stored_domain_checks(column, schema)?);
+    }
+    let enforced = table.check_constraints(schema)?.filter(|check| check.is_enforced());
+    let expressions = enforced
+        .map(|check| check.expression(schema))
+        .chain(domain_checks.iter().map(|check| &check.condition));
+    for expression in expressions {
         let Some(as_owner) = evaluated(expression, owner) else { continue };
         if roles.iter().copied().filter(|role| role.name() != owner.name()).any(|role| {
             evaluated(expression, ActionOwner::Declared(role)).is_some_and(|read| read != as_owner)
@@ -101,7 +106,7 @@ pub(crate) fn refuse_added_checks<DB: sql_traits::traits::DatabaseLike>(
             )));
         }
     }
-    Ok(())
+    refuse_writer_checks(core::slice::from_ref(column), checked)
 }
 
 /// Takes the checks the roles writing the table evaluate differently out of
