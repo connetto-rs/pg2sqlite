@@ -94,9 +94,9 @@ fn json_paths_preserve_extraction_index_and_null_semantics() {
 // ---------- the round trip this closes ----------
 
 /// The existence operators lower onto a walk over the document, which reads
-/// back as `?`.
+/// back as `?`, and an index onto a document read as an array.
 #[test]
-fn the_existence_operators_survive_the_round_trip() {
+fn the_existence_operators_and_an_index_survive_the_round_trip() {
     let schema = Pg2Sqlite::default()
         .sql(DDL)
         .expect("fixture parses")
@@ -106,6 +106,8 @@ fn the_existence_operators_survive_the_round_trip() {
         "SELECT payload ? 'a' FROM t",
         "SELECT payload ?| ARRAY['a', 'zz'] FROM t",
         "SELECT payload ?& ARRAY['a', '0'] FROM t",
+        "SELECT payload -> 'a' -> 'b' -> 0 FROM t",
+        "SELECT arr ->> 0 FROM t",
     ] {
         let emitted = forward(postgres).expect("the operator lowers");
         let back = Pg2Sqlite::default()

@@ -405,6 +405,10 @@ impl ReverseTranslator for Expr {
             });
         }
 
+        if let Some(document) = crate::impls::jsonb::indexed_document(self) {
+            return document.reverse_translate(schema, options);
+        }
+
         if let Some((document, key)) = crate::impls::translator_impls::key_test::key_lookup(self) {
             return Ok(Expr::BinaryOp {
                 left: Box::new(document.reverse_translate(schema, options)?),

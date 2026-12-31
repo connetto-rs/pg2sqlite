@@ -1867,6 +1867,8 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             .as_ref()
             .map(|f| f.translate_with_warnings(schema, options, emit).map(Box::new))
             .transpose()?;
+        // The arguments are read from `self`, whose subqueries are the ones the
+        // statement records a scope for.
         let func = Function { filter: translated_filter, ..self.clone() };
         let numeric_scale = is_scale_preserving_call(self)
             .then(|| scale_of(&Expr::Function(self.clone()), schema, options))
@@ -1923,7 +1925,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             && let Some(name) = last_ident(&func.name)
             && let Some(routed) = postgis::geography_measure_name(
                 &name.value,
-                function_argument_exprs(&func.args).first().copied(),
+                function_argument_exprs(&self.args).first().copied(),
                 schema,
                 options,
             )?
@@ -1931,7 +1933,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             return Ok(Expr::Function(Function {
                 name: ObjectName::from(vec![Ident::new(routed)]),
                 args: translate_function_arguments::<Forward, DB>(
-                    &func.args, schema, options, emit,
+                    &self.args, schema, options, emit,
                 )?,
                 ..func
             }));
@@ -1945,7 +1947,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             && let Some(fname) = last_ident(&func.name)
             && let Some(msg) = postgis::geography_buffer_refusal(
                 &fname.value,
-                function_argument_exprs(&func.args).first().copied(),
+                function_argument_exprs(&self.args).first().copied(),
                 schema,
                 options,
             )?
@@ -1956,7 +1958,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
         match translate_function(&func, schema, options) {
             FunctionTranslation::Rename(new_name) => {
                 let args = translate_function_arguments_with::<Forward, DB>(
-                    &func.args,
+                    &self.args,
                     schema,
                     options,
                     emit,
@@ -1980,7 +1982,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 // CONCAT(a, b, c) -> COALESCE(a, '') || COALESCE(b, '') ||
                 // COALESCE(c, '') PostgreSQL's CONCAT ignores
                 // NULLs; SQLite's || propagates them.
-                let exprs: Vec<Expr> = function_argument_exprs(&func.args)
+                let exprs: Vec<Expr> = function_argument_exprs(&self.args)
                     .into_iter()
                     .map(|e| concatenated_operand(e, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?
@@ -1997,7 +1999,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 // CONCAT_WS(sep, a, b, c) skips NULL value args and only
                 // inserts the separator between non-NULL
                 // values.
-                let mut exprs: Vec<Expr> = function_argument_exprs(&func.args)
+                let mut exprs: Vec<Expr> = function_argument_exprs(&self.args)
                     .into_iter()
                     .map(|e| concatenated_operand(e, schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?;
@@ -2170,7 +2172,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(crate::impls::idioms::random_uuid(options.get_uuid_representation()))
             }
             FunctionTranslation::ToSubstrLeft => {
-                let exprs = extract_exactly(&func.args, 2, "left")?;
+                let exprs = extract_exactly(&self.args, 2, "left")?;
                 let s = exprs[0].translate_with_warnings(schema, options, emit)?;
                 let n = exprs[1].translate_with_warnings(schema, options, emit)?;
                 if !is_replayable(&n, options) {
@@ -2182,7 +2184,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(left_closed_form(s, n))
             }
             FunctionTranslation::ToSubstrRight => {
-                let exprs = extract_exactly(&func.args, 2, "right")?;
+                let exprs = extract_exactly(&self.args, 2, "right")?;
                 let s = exprs[0].translate_with_warnings(schema, options, emit)?;
                 let n = exprs[1].translate_with_warnings(schema, options, emit)?;
                 if !is_replayable(&n, options) {
@@ -2194,7 +2196,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(right_closed_form(s, n))
             }
             FunctionTranslation::ToTimestampEpoch => {
-                let exprs = extract_exactly(&func.args, 1, "to_timestamp")?;
+                let exprs = extract_exactly(&self.args, 1, "to_timestamp")?;
                 subsecond_timestamp_from_epoch(
                     exprs[0],
                     exprs[0].translate_with_warnings(schema, options, emit)?,
@@ -2206,7 +2208,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 // mod(a, b) → (a % b), with a plain operand brought onto the
                 // other's minor-unit scale: mod(1.50, 2) is 1.50 in
                 // PostgreSQL, and `150 % 2` answered 0.
-                let exprs = extract_exactly(&func.args, 2, "mod")?;
+                let exprs = extract_exactly(&self.args, 2, "mod")?;
                 let (left, right) =
                     aligned_minor_unit_operands(exprs[0], exprs[1], schema, options, emit)?;
                 Ok(Expr::Nested(Box::new(Expr::BinaryOp {
@@ -2219,7 +2221,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 // div(a, b) → CAST(a / b AS INTEGER), on operands at one
                 // scale: div(1.50, 2) is 0 in PostgreSQL, and `CAST(150 / 2)`
                 // answered 75, which reads as 0.75.
-                let exprs = extract_exactly(&func.args, 2, "div")?;
+                let exprs = extract_exactly(&self.args, 2, "div")?;
                 let (left, right) =
                     aligned_minor_unit_operands(exprs[0], exprs[1], schema, options, emit)?;
                 Ok(Expr::Cast {
@@ -2234,7 +2236,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 })
             }
             FunctionTranslation::ToTrunc => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 match exprs.len() {
                     1 => {
                         let operand = exprs[0];
@@ -2331,7 +2333,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 func_label,
                 fractional_seconds,
             } => {
-                let exprs = extract_exactly(&func.args, arg_count, func_label)?;
+                let exprs = extract_exactly(&self.args, arg_count, func_label)?;
                 let translated = exprs
                     .iter()
                     .map(|e| e.translate_with_warnings(schema, options, emit))
@@ -2344,7 +2346,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(make_closed_form(format, &translated, fractional_seconds))
             }
             FunctionTranslation::JsonExtractPath { function, text } => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 let Some((document, path)) =
                     exprs.split_first().filter(|(_, path)| !path.is_empty())
                 else {
@@ -2366,7 +2368,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 )
             }
             FunctionTranslation::JsonSet { insert } => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 let label = if insert { "jsonb_insert" } else { "jsonb_set" };
                 let ([target, path, value] | [target, path, value, _]) = exprs.as_slice() else {
                     return Err(crate::errors::Error::forward_refusal(format!(
@@ -2411,7 +2413,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(if strict { case_when(is_not_null(value), written, None) } else { written })
             }
             FunctionTranslation::Chr => {
-                let exprs = extract_exactly(&func.args, 1, "chr")?;
+                let exprs = extract_exactly(&self.args, 1, "chr")?;
                 let code_point = crate::impls::function_helpers::integer_literal_value(exprs[0]);
                 if code_point == Some(0) {
                     return Err(crate::errors::Error::forward_refusal(
@@ -2425,7 +2427,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 let character = simple_function_expr(
                     "char",
                     vec![exprs[0].translate_with_warnings(schema, options, emit)?],
-                    translate_window_type(func.over.as_ref(), schema, options, emit)?,
+                    translate_window_type(self.over.as_ref(), schema, options, emit)?,
                 );
                 if code_point.is_some() {
                     return Ok(character);
@@ -2440,18 +2442,18 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(simple_function_expr("NULLIF", vec![character, of_null], None))
             }
             FunctionTranslation::JsonBuildArray => {
-                let arguments = function_argument_exprs(&func.args)
+                let arguments = function_argument_exprs(&self.args)
                     .into_iter()
                     .map(|argument| json_value(argument, "json_build_array", schema, options, emit))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(simple_function_expr(
                     "json_array",
                     arguments,
-                    translate_window_type(func.over.as_ref(), schema, options, emit)?,
+                    translate_window_type(self.over.as_ref(), schema, options, emit)?,
                 ))
             }
             FunctionTranslation::JsonBuildObject => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 if !exprs.len().is_multiple_of(2) {
                     return Err(crate::errors::Error::forward_refusal(
                         "json_build_object takes an even number of arguments, a key and a value \
@@ -2478,7 +2480,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(simple_function_expr(
                     "json_object",
                     pairs.into_iter().flatten().collect(),
-                    translate_window_type(func.over.as_ref(), schema, options, emit)?,
+                    translate_window_type(self.over.as_ref(), schema, options, emit)?,
                 ))
             }
             FunctionTranslation::JsonArrayLength => {
@@ -2486,7 +2488,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 // where SQLite's json_array_length answers 0. SQLite cannot
                 // raise inside an expression, so the guard answers NULL,
                 // which is the shape division by zero already takes.
-                let exprs = extract_exactly(&func.args, 1, "json_array_length")?;
+                let exprs = extract_exactly(&self.args, 1, "json_array_length")?;
                 let translated = exprs[0].translate_with_warnings(schema, options, emit)?;
                 if !is_replayable(&translated, options) {
                     return Err(reject_duplicated_operand("json_array_length", &translated));
@@ -2507,7 +2509,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 ))
             }
             FunctionTranslation::ToJson { whole_row } => {
-                let exprs = extract_exactly(&func.args, 1, "to_json")?;
+                let exprs = extract_exactly(&self.args, 1, "to_json")?;
                 let argument = exprs[0];
                 if let Some(row) = options.trigger_row(argument) {
                     return row
@@ -2536,7 +2538,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(json_argument(argument, "to_json", schema, options, emit)?.into_to_json())
             }
             FunctionTranslation::RowToJson => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 let row = match exprs.as_slice() {
                     [argument] => options.trigger_row(argument),
                     _ => None,
@@ -2552,7 +2554,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     .translate_with_warnings(schema, options, emit)
             }
             FunctionTranslation::Extremum { greatest } => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 let arguments = exprs
                     .iter()
                     .map(|expr| numeric_argument(expr, emit))
@@ -2569,7 +2571,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             }
             FunctionTranslation::NumericNullIf => {
                 reject_over_on_scalar(&func)?;
-                let arguments = extract_exactly(&func.args, 2, "nullif")?;
+                let arguments = extract_exactly(&self.args, 2, "nullif")?;
                 // Two temporal types are compared in the wider one, and the
                 // answer stays in the first operand's own.
                 if let [Some(first), Some(second)] =
@@ -2641,7 +2643,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 })
             }
             FunctionTranslation::NumericRound => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 // `round(x)` and `round(x, n)` over anything that is not minor
                 // units are SQLite's own round, which already agrees with
                 // PostgreSQL on a float.
@@ -2661,7 +2663,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                             .iter()
                             .map(|arg| arg.translate_with_warnings(schema, options, emit))
                             .collect::<Result<Vec<_>, _>>()?,
-                        translate_window_type(func.over.as_ref(), schema, options, emit)?,
+                        translate_window_type(self.over.as_ref(), schema, options, emit)?,
                     ));
                 };
                 // `round(x, -k)` over a plain number rounds to a multiple of
@@ -2682,7 +2684,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                             value.translate_with_warnings(schema, options, emit)?,
                             places.translate_with_warnings(schema, options, emit)?,
                         ],
-                        translate_window_type(func.over.as_ref(), schema, options, emit)?,
+                        translate_window_type(self.over.as_ref(), schema, options, emit)?,
                     ));
                 };
                 let Some(written) = integer_literal_value(places) else {
@@ -2714,7 +2716,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             }
             FunctionTranslation::StringAgg => {
                 let mut args =
-                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&self.args, schema, options, emit)?;
                 if let FunctionArguments::List(list) = &mut args
                     && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
                     && list.args.len() == 2
@@ -2753,7 +2755,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 )?)
             }
             FunctionTranslation::CharLength { label } => {
-                let exprs = extract_exactly(&func.args, 1, label)?;
+                let exprs = extract_exactly(&self.args, 1, label)?;
                 let argument = exprs[0];
                 // PostgreSQL has no char_length over anything but text:
                 // `char_length(u)` on a uuid column answers `function
@@ -2771,12 +2773,12 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(simple_function_expr(
                     "length",
                     vec![argument.translate_with_warnings(schema, options, emit)?],
-                    translate_window_type(func.over.as_ref(), schema, options, emit)?,
+                    translate_window_type(self.over.as_ref(), schema, options, emit)?,
                 ))
             }
             FunctionTranslation::Quote { nullable } => {
                 let label = if nullable { "quote_nullable" } else { "quote_literal" };
-                let exprs = extract_exactly(&func.args, 1, label)?;
+                let exprs = extract_exactly(&self.args, 1, label)?;
                 // PostgreSQL casts to text before quoting, so
                 // `quote_literal(42)` is the four characters
                 // `'42'`. SQLite's `quote` renders a
@@ -2803,12 +2805,12 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(simple_function_expr("NULLIF", vec![quoted, string_literal("NULL")], None))
             }
             FunctionTranslation::JsonTypeof => {
-                let exprs = extract_exactly(&func.args, 1, "json_typeof")?;
+                let exprs = extract_exactly(&self.args, 1, "json_typeof")?;
                 let document = exprs[0].translate_with_warnings(schema, options, emit)?;
                 Ok(postgres_json_type_name(simple_function_expr("json_type", vec![document], None)))
             }
             FunctionTranslation::JsonAgg => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 let [argument] = exprs.as_slice() else {
                     return Err(crate::errors::Error::forward_refusal(
                         "json_agg takes exactly one argument".to_string(),
@@ -2816,7 +2818,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 };
                 let element = json_value(argument, "json_agg", schema, options, emit)?;
                 let mut args =
-                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&self.args, schema, options, emit)?;
                 replace_argument(&mut args, 0, element);
                 let filter = func.filter.clone();
                 let aggregate = rebuilt_function(
@@ -2835,7 +2837,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(crate::impls::idioms::nullif_empty_json_array(aggregate))
             }
             FunctionTranslation::JsonObjectAgg => {
-                let exprs = function_argument_exprs(&func.args);
+                let exprs = function_argument_exprs(&self.args);
                 let [key, value] = exprs.as_slice() else {
                     return Err(crate::errors::Error::forward_refusal(
                         "json_object_agg takes exactly two arguments, a key and a value"
@@ -2845,7 +2847,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 let key = json_key(key, "json_object_agg", schema, options, emit)?;
                 let value = json_value(value, "json_object_agg", schema, options, emit)?;
                 let mut args =
-                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&self.args, schema, options, emit)?;
                 replace_argument(&mut args, 0, key);
                 replace_argument(&mut args, 1, value);
                 let filter = func.filter.clone();
@@ -2870,12 +2872,12 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 // scalar values, not JSON documents. The filter
                 // is kept natively (3.47 floor).
                 array::refuse_blob_element(
-                    extract_exactly(&func.args, 1, "array_agg")?[0],
+                    extract_exactly(&self.args, 1, "array_agg")?[0],
                     schema,
                     options,
                 )?;
                 let translated_args_list =
-                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&self.args, schema, options, emit)?;
                 let filter = func.filter.clone();
                 let aggregate = rebuilt_function(
                     ObjectName::from(vec![Ident::new("json_group_array")]),
@@ -2894,9 +2896,9 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 Ok(crate::impls::idioms::nullif_empty_json_array(aggregate))
             }
             FunctionTranslation::BooleanAggregate { conjunction } => {
-                extract_exactly(&func.args, 1, &func.name.to_string())?;
+                extract_exactly(&self.args, 1, &func.name.to_string())?;
                 let mut args =
-                    translate_function_arguments::<Forward, DB>(&func.args, schema, options, emit)?;
+                    translate_function_arguments::<Forward, DB>(&self.args, schema, options, emit)?;
                 if let FunctionArguments::List(list) = &mut args
                     && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(operand))) =
                         list.args.first_mut()
@@ -2917,7 +2919,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 )
             }
             FunctionTranslation::AsciiCodePoint => {
-                let exprs = extract_exactly(&func.args, 1, "ascii")?;
+                let exprs = extract_exactly(&self.args, 1, "ascii")?;
                 if !is_replayable(exprs[0], options) {
                     return Err(reject_duplicated_operand("ascii", exprs[0]));
                 }
@@ -2926,16 +2928,22 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 ))
             }
             FunctionTranslation::CaseFold(case) => {
-                let expressions = extract_exactly(&func.args, 1, &func.name.to_string())?;
+                let expressions = extract_exactly(&self.args, 1, &func.name.to_string())?;
                 reject_over_on_scalar(&func)?;
-                let operand = crate::impls::scope_context::bare_literals(
-                    expressions[0].clone(),
-                    Some(&sqlparser::ast::DataType::Text),
-                    schema,
-                    options,
-                )?;
+                let bare = super::expr::cast_in_query_free_expression(expressions[0])
+                    .is_some()
+                    .then(|| {
+                        crate::impls::scope_context::bare_literals(
+                            expressions[0].clone(),
+                            Some(&sqlparser::ast::DataType::Text),
+                            schema,
+                            options,
+                        )
+                    })
+                    .transpose()?;
+                let operand = bare.as_ref().unwrap_or(expressions[0]);
                 let function =
-                    case_fold::fold_function(case, &func, &[&operand], schema, options, emit)?;
+                    case_fold::fold_function(case, &func, &[operand], schema, options, emit)?;
                 Ok(simple_function_expr(
                     function,
                     vec![operand.translate_with_warnings(schema, options, emit)?],
@@ -2943,7 +2951,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 ))
             }
             FunctionTranslation::NumericCeil => {
-                let exprs = extract_exactly(&func.args, 1, "ceiling")?;
+                let exprs = extract_exactly(&self.args, 1, "ceiling")?;
                 reject_over_on_scalar(&func)?;
                 let operand = exprs[0];
                 match scale_of(operand, schema, options) {
@@ -2964,7 +2972,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 }
             }
             FunctionTranslation::ToCbrt => {
-                let exprs = extract_exactly(&func.args, 1, "cbrt")?;
+                let exprs = extract_exactly(&self.args, 1, "cbrt")?;
                 let x = exprs[0].translate_with_warnings(schema, options, emit)?;
                 if !is_replayable(&x, options) {
                     return Err(reject_duplicated_operand("cbrt", &x));
@@ -2973,7 +2981,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             }
             FunctionTranslation::IsFinite => {
                 reject_over_on_scalar(&func)?;
-                let exprs = extract_exactly(&func.args, 1, "isfinite")?;
+                let exprs = extract_exactly(&self.args, 1, "isfinite")?;
                 let untyped = single_quoted_literal(exprs[0]).is_some()
                     || matches!(exprs[0], Expr::Value(ValueWithSpan { value: Value::Null, .. }));
                 if untyped {
@@ -3000,11 +3008,11 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 // The clock holds whole seconds, so a precision narrows
                 // nothing.
                 let name = which.name();
-                let precision_form = match &func.args {
+                let precision_form = match &self.args {
                     FunctionArguments::None => None,
                     FunctionArguments::List(_) => {
                         Some(matches!(
-                            function_argument_exprs(&func.args).as_slice(),
+                            function_argument_exprs(&self.args).as_slice(),
                             [
                                 Expr::Value(ValueWithSpan {
                                     value: Value::Number(digits, ..),
@@ -3031,7 +3039,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 crate::impls::zone_clock::local_clock_clock(which, schema, options)
             }
             FunctionTranslation::ToLowerHex => {
-                let exprs = extract_exactly(&func.args, 2, "encode")?;
+                let exprs = extract_exactly(&self.args, 2, "encode")?;
                 crate::impls::translator_impls::blob_operator::lower_hex(
                     "encode",
                     exprs[0],
@@ -3040,7 +3048,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 )
             }
             FunctionTranslation::ToUnhex => {
-                let exprs = extract_exactly(&func.args, 2, "decode")?;
+                let exprs = extract_exactly(&self.args, 2, "decode")?;
                 Ok(simple_function_expr(
                     "unhex",
                     vec![exprs[0].translate_with_warnings(schema, options, emit)?],
@@ -3048,7 +3056,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 ))
             }
             FunctionTranslation::Array(kind) => {
-                array::translate_array_function(kind, &func.args, schema, options, emit)
+                array::translate_array_function(kind, &self.args, schema, options, emit)
             }
             FunctionTranslation::Unsupported(msg) => {
                 Err(crate::errors::Error::forward_refusal(msg))
@@ -3059,12 +3067,12 @@ impl crate::traits::translator::TranslatorWithContext for Function {
             FunctionTranslation::PassThrough => {
                 if last_ident(&func.name)
                     .is_some_and(|name| name.value.eq_ignore_ascii_case("coalesce"))
-                    && let [argument] = function_argument_exprs(&func.args).as_slice()
+                    && let [argument] = function_argument_exprs(&self.args).as_slice()
                 {
                     return numeric_argument(argument, emit);
                 }
                 let translated_args = translate_function_arguments_with::<Forward, DB>(
-                    &func.args,
+                    &self.args,
                     schema,
                     options,
                     emit,
