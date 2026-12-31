@@ -6160,12 +6160,48 @@ fn holds_key(document: &Expr, key: &str) -> Expr {
     is_not_null(simple_function_expr("json_type", vec![document.clone(), path], None))
 }
 
+/// `CASE <condition> WHEN true THEN <held> WHEN false THEN false END`, `NULL`
+/// where `condition` is.
+fn case_of_boolean(condition: Expr, held: Expr) -> Expr {
+    let arm = |answer, result| CaseWhen { condition: boolean_literal(answer), result };
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: Some(Box::new(condition)),
+        conditions: vec![arm(true, held), arm(false, boolean_literal(false))],
+        else_result: None,
+    }
+}
+
+/// Whether the document `text` holds is of `shape`, as `json_type` names it.
+fn is_of_shape(text: Expr, shape: JsonPredicateType) -> Expr {
+    let type_of = simple_function_expr("json_type", vec![text], None);
+    let name = match shape {
+        JsonPredicateType::Array => "array",
+        JsonPredicateType::Object => "object",
+        // Anything that is neither a container nor absent is a scalar.
+        JsonPredicateType::Scalar | JsonPredicateType::Value => {
+            return Expr::In {
+                expr: Box::new(type_of),
+                target: InTarget::List(vec![string_literal("array"), string_literal("object")]),
+                negated: true,
+                global: false,
+            };
+        }
+    };
+    Expr::BinaryOp {
+        left: Box::new(type_of),
+        op: BinaryOperator::Eq,
+        right: Box::new(string_literal(name)),
+    }
+}
+
 /// Translate `<expr> IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT]` onto json1.
 ///
 /// `json_valid` answers the unqualified and `VALUE` forms directly. The shape
 /// predicates need `json_type`, which raises on malformed input, so the
 /// `json_valid` guard has to be a `CASE` rather than an `AND`: SQLite does not
-/// promise to short-circuit `AND`.
+/// promise to short-circuit `AND`. A `NULL` text answers `NULL` in every form.
 ///
 /// `WITH`/`WITHOUT UNIQUE KEYS` has no json1 equivalent. json1 keeps the last
 /// of a set of duplicate keys with no way to observe that it did, so the
@@ -6188,37 +6224,15 @@ fn translate_is_json<DB: sql_traits::traits::DatabaseLike>(
     }
 
     let translated = expr.translate_with_warnings(schema, options, emit)?;
-    let is_valid = simple_function_expr("json_valid", vec![translated.clone()], None);
+    let is_valid = |text: Expr| simple_function_expr("json_valid", vec![text], None);
 
     let predicate = match kind {
         // `IS JSON` and `IS JSON VALUE` both ask whether the text parses.
-        None | Some(JsonPredicateType::Value) => is_valid,
+        None | Some(JsonPredicateType::Value) => is_valid(translated),
         Some(shape) => {
-            let type_of = simple_function_expr("json_type", vec![translated], None);
-            let shape_test = match shape {
-                JsonPredicateType::Array | JsonPredicateType::Object => {
-                    let name = if shape == JsonPredicateType::Array { "array" } else { "object" };
-                    Expr::BinaryOp {
-                        left: Box::new(type_of),
-                        op: BinaryOperator::Eq,
-                        right: Box::new(string_literal(name)),
-                    }
-                }
-                // Anything that is neither a container nor absent is a scalar.
-                JsonPredicateType::Scalar => {
-                    Expr::In {
-                        expr: Box::new(type_of),
-                        target: InTarget::List(vec![
-                            string_literal("array"),
-                            string_literal("object"),
-                        ]),
-                        negated: true,
-                        global: false,
-                    }
-                }
-                JsonPredicateType::Value => unreachable!("handled above"),
-            };
-            case_when(is_valid, shape_test, Some(boolean_literal(false)))
+            read_again(&format_args!("IS JSON {shape}"), translated, options, |text| {
+                case_of_boolean(is_valid(text.clone()), is_of_shape(text.clone(), shape))
+            })?
         }
     };
 
