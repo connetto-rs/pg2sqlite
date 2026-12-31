@@ -294,8 +294,8 @@ fn same_declarations<DB: sql_traits::traits::DatabaseLike>(
         let Some(other) = other else { return Ok(false) };
         for (first, other) in first.iter().zip(&other) {
             if !session_variable::same_postgres_type(
-                first.data_type(schema),
-                other.data_type(schema),
+                crate::impls::type_kind::column_type(*first, schema),
+                crate::impls::type_kind::column_type(*other, schema),
                 schema,
             ) || collation(*first, schema)? != collation(*other, schema)?
             {

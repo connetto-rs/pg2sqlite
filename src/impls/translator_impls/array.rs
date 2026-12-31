@@ -1731,7 +1731,7 @@ fn aliased(expr: Expr, name: &str) -> SelectItem {
 /// bodies, so a correlated `unnest` operand cannot slip through as a
 /// non-correlated one.
 #[must_use]
-fn references_a_column(expr: &Expr) -> bool {
+pub(super) fn references_a_column(expr: &Expr) -> bool {
     walk_expressions(expr, |inner| {
         if matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             ControlFlow::Break(())

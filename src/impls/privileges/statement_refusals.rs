@@ -288,9 +288,10 @@ impl<'a> Companion<'a> {
             companions.append(&mut Self::of_index(index, table, schema)?);
         }
         for column in table.columns(schema)? {
-            let indexed = column.data_type(schema).vector(schema).is_some_and(|vector| {
-                vector.kind() == VectorKind::Vector && vector.dimensions().is_some()
-            });
+            let indexed =
+                crate::impls::type_kind::column_type(column, schema).vector(schema).is_some_and(
+                    |vector| vector.kind() == VectorKind::Vector && vector.dimensions().is_some(),
+                );
             if indexed {
                 let name = vector_table_name(base, column.column_name());
                 let columns = table

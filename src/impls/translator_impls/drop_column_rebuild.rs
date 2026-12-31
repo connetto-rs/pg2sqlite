@@ -225,7 +225,9 @@ fn characteristics(
     })
 }
 
-/// The declaration of `column`, a serial one as `serial`.
+/// The declaration of `column`, a serial one as `serial` and a domain by its
+/// name, whose default stays the domain's.
+#[expect(clippy::disallowed_methods, reason = "the declaration names the domain")]
 fn column_def<DB: sql_traits::traits::DatabaseLike>(
     column: &Column<DB>,
     schema: &DB,

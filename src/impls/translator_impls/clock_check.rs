@@ -38,6 +38,7 @@ use crate::{
                 CheckedTable, Enforced, Judged, TriggerConstraint, check_slots, without,
             },
             column_option::warn_no_inherit_dropped,
+            key_test::is_json_each,
             statement::negate,
         },
     },
@@ -199,7 +200,8 @@ fn is_clock_call(function: &Function) -> bool {
 ///
 /// A check reads only its own table, since PostgreSQL refuses a subquery
 /// there, so a reference is a column of the table whether it is bare or
-/// qualified by the table. SQLite resolves a column name without ASCII case.
+/// qualified by the table, except for the elements of a document its
+/// translation walks. SQLite resolves a column name without ASCII case.
 pub(crate) fn read_through_new(condition: &mut Expr, columns: &[&Ident]) {
     let column = |ident: &Ident| {
         columns.iter().any(|column| column.value.eq_ignore_ascii_case(&ident.value))
@@ -209,7 +211,11 @@ pub(crate) fn read_through_new(condition: &mut Expr, columns: &[&Ident]) {
             Expr::Identifier(ident) if column(ident) => {
                 Some(core::mem::replace(ident, Ident::new("")))
             }
-            Expr::CompoundIdentifier(parts) if parts.last().is_some_and(column) => parts.pop(),
+            Expr::CompoundIdentifier(parts)
+                if parts.last().is_some_and(column) && !parts.first().is_some_and(is_json_each) =>
+            {
+                parts.pop()
+            }
             _ => None,
         };
         if let Some(ident) = read {

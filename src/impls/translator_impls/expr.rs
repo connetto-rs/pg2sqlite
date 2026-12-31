@@ -79,6 +79,7 @@ use crate::{
             definer_helper::{helper_membership, helper_value},
             function::cube_root_closed_form,
             helpers::Forward,
+            key_test::key_test,
             regex_glob,
             text_search::{Configuration, marks_column_ends},
             tsquery,
@@ -2686,7 +2687,11 @@ fn collected_containment<DB: sql_traits::traits::DatabaseLike>(
     )))
 }
 
-fn fold_predicates(predicates: Vec<Expr>, op: &BinaryOperator, empty_value: bool) -> Expr {
+pub(super) fn fold_predicates(
+    predicates: Vec<Expr>,
+    op: &BinaryOperator,
+    empty_value: bool,
+) -> Expr {
     let mut iter = predicates.into_iter();
     let Some(first) = iter.next() else {
         return boolean_literal(empty_value);
@@ -3791,6 +3796,9 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
             &resolved, left, right, schema, options, emit,
         );
     }
+    if *op == BinaryOperator::Overlaps {
+        return super::overlaps::translate(left, right, schema, options, emit);
+    }
     // Interval arithmetic answers before the NUMERIC rules, which would read
     // a scaled factor beside an interval as minor units of a NUMERIC result.
     if matches!(
@@ -4504,48 +4512,27 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                     .to_string(),
             ));
         }
-        // doc ? 'k' -> json_type(doc, '$."k"') IS NOT NULL, for a doc that is
-        // set
-        BinaryOperator::Question => {
+        BinaryOperator::Question | BinaryOperator::QuestionPipe | BinaryOperator::QuestionAnd => {
             return rebuild(|| {
-                let translated_doc = left.translate_with_warnings(schema, options, emit)?;
-                let key = match right {
-                    Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => {
-                        s.clone()
-                    }
-                    _ => {
-                        return Err(crate::errors::Error::forward_refusal(
+                let keys = if matches!(op, BinaryOperator::Question) {
+                    single_quoted_literal(right).map(|key| vec![key]).ok_or_else(|| {
+                        crate::errors::Error::forward_refusal(
                             "? (key-exists) requires a single-quoted string literal key on the \
-                                             right-hand side."
+                             right-hand side."
                                 .to_string(),
-                        ));
-                    }
-                };
-                read_again(&"?", translated_doc, options, |doc| {
-                    case_when(is_not_null(doc.clone()), holds_key(doc, &key), None)
-                })
-            });
-        }
-        // doc ?| ARRAY[...] -> OR chain of json_type IS NOT NULL
-        // doc ?& ARRAY[...] -> AND chain of json_type IS NOT NULL, for a doc
-        // that is set
-        BinaryOperator::QuestionPipe | BinaryOperator::QuestionAnd => {
-            return rebuild(|| {
-                let keys = extract_string_array_keys(right).ok_or_else(|| {
-                    crate::errors::Error::forward_refusal("?| / ?& require an ARRAY literal of string literals on the right-hand side; \
-                     the key list must be known at translation time to build json_type() paths."
-                        .to_string())
-                })?;
-                let operator_name =
-                    if matches!(op, BinaryOperator::QuestionAnd) { "?&" } else { "?|" };
-                let translated_doc = left.translate_with_warnings(schema, options, emit)?;
-                let is_all = matches!(op, BinaryOperator::QuestionAnd);
-                let fold_op = if is_all { BinaryOperator::And } else { BinaryOperator::Or };
-                read_again(&operator_name, translated_doc, options, |doc| {
-                    let held = keys.iter().map(|key| holds_key(doc, key)).collect();
-                    let held = fold_predicates(held, &fold_op, is_all);
-                    case_when(is_not_null(doc.clone()), held, None)
-                })
+                        )
+                    })
+                } else {
+                    extract_string_array_keys(right).ok_or_else(|| {
+                        crate::errors::Error::forward_refusal(
+                            "?| / ?& require an ARRAY literal of string literals on the \
+                             right-hand side; the key list must be known at translation time."
+                                .to_string(),
+                        )
+                    })
+                }?;
+                let document = left.translate_with_warnings(schema, options, emit)?;
+                key_test(op, document, &keys, options)
             });
         }
         BinaryOperator::HashMinus => {
@@ -4889,7 +4876,10 @@ fn reject_unstored_vector_reference<DB: sql_traits::traits::DatabaseLike>(
     for definition in options.column_definitions(expr, pseudo_reference) {
         let Some(definition) = definition? else { continue };
         if let ColumnDefinition::Base { column, .. } = definition
-            && let Some(unstored) = UnstoredVector::declared(column.data_type(schema), schema)
+            && let Some(unstored) = UnstoredVector::declared(
+                crate::impls::type_kind::column_type(column, schema),
+                schema,
+            )
         {
             return Err(unstored.refusal());
         }
@@ -6152,13 +6142,6 @@ pub(crate) fn sqlite_collation(collation: &ObjectName) -> Result<ObjectName, cra
             )))
         }
     }
-}
-
-/// `json_type(<document>, '$."<key>"') IS NOT NULL`, whether `document` holds
-/// `key`. False for a `NULL` document.
-fn holds_key(document: &Expr, key: &str) -> Expr {
-    let path = string_literal(&format!("$.\"{key}\""));
-    is_not_null(simple_function_expr("json_type", vec![document.clone(), path], None))
 }
 
 /// `CASE <condition> WHEN true THEN <held> WHEN false THEN false END`, `NULL`

@@ -37,7 +37,7 @@ use crate::{
 
 /// The columns SQLite's `json_each` answers, the hidden `json` and `root`
 /// included.
-const JSON_EACH_COLUMNS: [&str; 10] =
+pub(crate) const JSON_EACH_COLUMNS: [&str; 10] =
     ["key", "value", "type", "atom", "id", "parent", "fullkey", "path", "json", "root"];
 
 /// The rows a select walks through `json_each` over a paired set of rows.

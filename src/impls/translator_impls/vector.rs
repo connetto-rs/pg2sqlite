@@ -137,7 +137,7 @@ pub fn has_vector_columns<DB: sql_traits::traits::DatabaseLike>(
 ) -> bool {
     create_table.columns.iter().any(|col| {
         is_vector_data_type(
-            crate::impls::type_kind::written_type(&col.data_type, schema).as_ref(),
+            crate::impls::type_kind::declared_column_type(&col.data_type, schema).as_ref(),
             schema,
         )
     })
@@ -154,7 +154,7 @@ pub fn extract_vector_columns<DB: sql_traits::traits::DatabaseLike>(
         .columns
         .iter()
         .filter_map(|col| {
-            let declared = crate::impls::type_kind::written_type(&col.data_type, schema);
+            let declared = crate::impls::type_kind::declared_column_type(&col.data_type, schema);
             let vector = declared.vector(schema)?;
             (vector.kind() == VectorKind::Vector).then(|| {
                 VectorColumnInfo {
@@ -405,7 +405,7 @@ pub(crate) fn vector_columns_of_table<DB: sql_traits::traits::DatabaseLike>(
     Ok(table
         .columns(schema)?
         .filter_map(|col| {
-            let vector = col.data_type(schema).vector(schema)?;
+            let vector = crate::impls::type_kind::column_type(col, schema).vector(schema)?;
             Some((col.column_name().to_string(), vector.kind()))
         })
         .collect())

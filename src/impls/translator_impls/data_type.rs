@@ -496,8 +496,8 @@ fn translate_named_type(name: &str) -> Result<DataType, crate::errors::Error> {
         )))
     } else {
         Err(crate::errors::Error::forward_refusal(format!(
-            "{name} has no SQLite equivalent. If this is a domain, remap it to its base type \
-             before translating."
+            "{name} has no SQLite equivalent. If this is a domain, only a table column can be of \
+             it, so write its base type here."
         )))
     }
 }

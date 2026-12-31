@@ -390,7 +390,8 @@ pub(crate) fn manifest_entries<DB: sql_traits::traits::DatabaseLike>(
                 Ok(ColumnManifestEntry {
                     name: column.name.value.clone(),
                     storage: column_storage(
-                        crate::impls::type_kind::written_type(&column.data_type, schema).as_ref(),
+                        crate::impls::type_kind::declared_column_type(&column.data_type, schema)
+                            .as_ref(),
                         schema,
                         options,
                     )?,
@@ -861,8 +862,8 @@ fn column<DB: sql_traits::traits::DatabaseLike>(
         && let Some(table) = resolve_translation_table(schema, relation)?
         && let Some(declared) = table.columns(schema)?.nth(entry.ordinal())
     {
-        let default = declared.default_expression();
-        let declared_type = declared.data_type(schema);
+        let default = crate::impls::type_kind::column_default(declared, schema);
+        let declared_type = crate::impls::type_kind::column_type(declared, schema);
         let (data_type, options) = match default {
             Some(default) if is_nextval(default) => (serial_of(declared_type, schema), Vec::new()),
             Some(default) => {
