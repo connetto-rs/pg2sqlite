@@ -81,6 +81,7 @@ use crate::{
             column::declared_default,
             data_type::translate_data_type,
             definer_helper::{SharedSets, with_item},
+            keyed_membership::look_up_by_key,
             policy_reads::read_in_place,
             reentry::MaintainedEvent,
             replica_filled::{filled_on, moved_row, numbered_key},
@@ -758,6 +759,11 @@ fn combine_with_denied<DB: sql_traits::traits::DatabaseLike>(
         PolicyPredicate::AllowAll,
         |mut predicate| {
             keep_operand_order(&mut predicate, options);
+            // A trigger judges one row, and refuses or leaves out a row the
+            // predicate answers NULL for as one it answers false for.
+            if bindings.prefix.is_some() {
+                look_up_by_key(&mut predicate, options);
+            }
             PolicyPredicate::Expr(Box::new(predicate))
         },
     );
