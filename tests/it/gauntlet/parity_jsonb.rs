@@ -287,6 +287,34 @@ fn a_key_check_takes_a_null_document() {
     );
 }
 
+/// `IS JSON` and its shapes answer `NULL` for a `NULL` text, negated or not.
+#[test]
+fn json_shape_tests_over_a_null_text_answer_null() {
+    let mut queries = Vec::new();
+    for shape in ["", " VALUE", " OBJECT", " ARRAY", " SCALAR"] {
+        for test in [format!("IS JSON{shape}"), format!("IS NOT JSON{shape}")] {
+            for text in ["raw", "(raw || '')", "(SELECT d.raw FROM docs d WHERE d.id = docs.id)"] {
+                queries.push(format!(
+                    "SELECT CASE WHEN {text} {test} IS NULL THEN 'null' WHEN {text} {test} \
+                     THEN 'yes' ELSE 'no' END AS value FROM docs ORDER BY id"
+                ));
+            }
+            queries
+                .push(format!("SELECT id::text AS value FROM docs WHERE raw {test} ORDER BY id"));
+        }
+    }
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    assert_parity(
+        false,
+        TABLE,
+        &[Step::Sql(
+            r#"INSERT INTO docs (id, raw) VALUES (1, '{"a": 1}'), (2, '[1]'), (3, '7'), (4, 'null'), (5, 'not json'), (6, ''), (7, NULL)"#,
+        )],
+        &queries,
+        str::to_owned,
+    );
+}
+
 const COMPUTED_DEFAULTS: &str = r#"CREATE TABLE docs (id INTEGER PRIMARY KEY, j JSON, built JSONB DEFAULT json_build_object('b', 1, 'a', 2.0), converted JSONB DEFAULT '{"b":1,"a":2.50}'::json, mirrored JSONB GENERATED ALWAYS AS (j) STORED);"#;
 
 /// SQLite runs a default or a generated column of an untrusted schema only over
