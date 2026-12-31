@@ -85,6 +85,7 @@ mod test_delivered_rows;
 mod test_deployment_readings;
 mod test_direction_parity;
 mod test_distinct_on;
+mod test_domain_columns;
 mod test_double_quoted_columns;
 mod test_drop_statements;
 mod test_edge_branch_integration;

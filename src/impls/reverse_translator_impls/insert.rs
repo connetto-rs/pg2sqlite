@@ -303,8 +303,9 @@ fn refuse_default_values_without_defaults<DB: sql_traits::traits::DatabaseLike>(
     let TableObject::TableName(name) = &insert.table else { return Ok(()) };
     let Ok(Some(target)) = resolve_translation_table(schema, name) else { return Ok(()) };
     let without_default = target.columns(schema).ok().and_then(|mut columns| {
-        columns.find(|column| {
-            column.is_nullable(schema).is_ok_and(|nullable| !nullable) && !column.has_default()
+        columns.find(|&column| {
+            column.is_nullable(schema).is_ok_and(|nullable| !nullable)
+                && crate::impls::type_kind::column_default(column, schema).is_none()
         })
     });
     match without_default {

@@ -213,11 +213,14 @@ pub(super) fn trigger_columns<DB: sql_traits::traits::DatabaseLike>(
             };
             // The guard path scales a NUMERIC default itself, so it takes the
             // raw one.
-            let guard_default = if minor_unit_scale(column.data_type(schema), schema).is_some() {
-                super::column::bare_default(column, schema, options)?
-            } else {
-                declared.clone()
-            };
+            let guard_default =
+                if minor_unit_scale(crate::impls::type_kind::column_type(column, schema), schema)
+                    .is_some()
+                {
+                    super::column::bare_default(column, schema, options)?
+                } else {
+                    declared.clone()
+                };
             Ok(TriggerColumn {
                 name: column.column_name().to_owned(),
                 default: declared,
@@ -2955,8 +2958,12 @@ pub(crate) fn unread_table<DB: sql_traits::traits::DatabaseLike>(
     backing.columns = table
         .columns(schema)?
         .map(|column| {
-            let data_type = translate_data_type(column.data_type(schema), schema, options)
-                .unwrap_or(DataType::Unspecified);
+            let data_type = translate_data_type(
+                crate::impls::type_kind::column_type(column, schema),
+                schema,
+                options,
+            )
+            .unwrap_or(DataType::Unspecified);
             ColumnDef { name: quoted_ident(column.column_name()), data_type, options: Vec::new() }
         })
         .collect();

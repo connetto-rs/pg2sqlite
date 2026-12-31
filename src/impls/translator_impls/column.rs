@@ -1,7 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `Column` type.
 
-use sql_traits::traits::{ColumnLike, DataTypeLike as _, DatabaseLike};
+use sql_traits::traits::{DataTypeLike as _, DatabaseLike};
 use sqlparser::ast::{
     CheckConstraint, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Ident, IndexColumn,
     ObjectName, PrimaryKeyConstraint, Value, ValueWithSpan,
@@ -75,7 +75,7 @@ pub(crate) fn declared_default<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
-    let data_type = column.data_type(schema);
+    let data_type = crate::impls::type_kind::column_type(column, schema);
     let name = declared_column_ident(column);
     let kind = TypeKind::of(data_type, schema);
     bare_default(column, schema, options)?
@@ -107,12 +107,11 @@ pub(crate) fn bare_default<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Expr>, Error> {
-    column
-        .default_expression()
+    crate::impls::type_kind::column_default(column, schema)
         .map(|expression| {
             crate::impls::scope_context::bare_literals(
                 expression.clone(),
-                Some(column.data_type(schema).spelled(schema).as_ref()),
+                Some(crate::impls::type_kind::column_type(column, schema).spelled(schema).as_ref()),
                 schema,
                 options,
             )
@@ -254,6 +253,8 @@ pub(crate) fn translate_column_def<DB: sql_traits::traits::DatabaseLike>(
     // reads the options.
     let kept_column = column_without_keys_left_to_server(column, table, schema, options, emit)?;
     let column = &*native_actions(kept_column.as_ref().unwrap_or(column), table, schema, options)?;
+    let base_column = super::domain_column::as_base_column(column, schema)?;
+    let column = base_column.as_ref().unwrap_or(column);
     let declared = crate::impls::type_kind::written_type(&column.data_type, schema);
     // Both an identity column and a serial ask SQLite to supply values, which
     // it does only through the rowid alias, so both need the translated type

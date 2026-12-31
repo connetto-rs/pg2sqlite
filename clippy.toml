@@ -1,4 +1,7 @@
 disallowed-methods = [
+    { path = "sql_traits::traits::ColumnLike::data_type", reason = "a column of a domain stores the domain's base type, which type_kind::column_type answers" },
+    { path = "sql_traits::traits::ColumnLike::default_expression", reason = "a column of a domain takes the domain's default, which type_kind::column_default answers" },
+    { path = "sql_traits::traits::ColumnLike::has_default", reason = "a column of a domain takes the domain's default, which type_kind::column_default answers" },
     { path = "sql_traits::traits::PolicyLike::command", reason = "which policies gate a statement is answered by TableLike::row_security" },
     { path = "sql_traits::traits::PolicyLike::policy_type", reason = "how policies combine is answered by TableLike::row_security" },
     { path = "sql_traits::traits::PolicyLike::roles", reason = "whom a policy reaches is answered by TableLike::row_security" },

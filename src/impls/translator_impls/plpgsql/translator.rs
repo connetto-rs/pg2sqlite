@@ -1663,7 +1663,9 @@ impl PlPgSqlTranslator {
             .map(|(column, value)| {
                 (
                     column.column_name().to_owned(),
-                    column.data_type(source_schema).spelled(source_schema).into_owned(),
+                    crate::impls::type_kind::column_type(column, source_schema)
+                        .spelled(source_schema)
+                        .into_owned(),
                     value,
                 )
             })
@@ -3118,6 +3120,7 @@ fn partial_row(name: &str) -> String {
 ///
 /// Refuses a `%TYPE` naming no table column or earlier variable, as
 /// PostgreSQL does, and propagates a failure to look the table up.
+#[expect(clippy::disallowed_methods, reason = "a variable of a domain is held to its checks")]
 fn declared_data_type<DB: sql_traits::traits::DatabaseLike>(
     declared: &DeclaredType,
     scope: &BodyScope,
