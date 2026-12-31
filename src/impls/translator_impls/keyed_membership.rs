@@ -66,6 +66,8 @@ fn lookup(tested: &mut Expr, query: &mut Query, options: &Pg2SqliteOptions) -> O
         return None;
     };
     let SetExpr::Select(select) = &mut **body else { return None };
+    let select = &mut **select;
+    let columns = select.projection.iter_mut().map(column).collect::<Option<Vec<_>>>()?;
     let mut names = Vec::new();
     for item in &select.from {
         from_names(item, &mut names);
@@ -74,8 +76,7 @@ fn lookup(tested: &mut Expr, query: &mut Query, options: &Pg2SqliteOptions) -> O
     let keeps_meaning = matches!(select.distinct, None | Some(Distinct::Distinct))
         && matches!(&select.group_by, GroupByExpr::Expressions(grouped, _) if grouped.is_empty())
         && select.having.is_none()
-        && select.projection.len() == tested.len()
-        && select.projection.iter().all(is_column);
+        && columns.len() == tested.len();
     // The tested values name the judged row from inside the subquery, where
     // SQLite matches a name in any case, quoted or not.
     let captures = names
@@ -84,17 +85,17 @@ fn lookup(tested: &mut Expr, query: &mut Query, options: &Pg2SqliteOptions) -> O
     if !keeps_meaning || captures || !select.from.iter().any(reads_relation) {
         return None;
     }
+    let taken = |place: &mut Expr| core::mem::replace(place, Expr::Value(Value::Null.into()));
     // SQLite takes the collation of `IN` and of `=` from the left operand
     // first, so the tested value stays there.
     let held = tested
         .iter_mut()
-        .map(|value| core::mem::replace(value, Expr::Value(Value::Null.into())))
-        .zip(core::mem::take(&mut select.projection).into_iter().filter_map(expression))
+        .zip(columns)
         .map(|(value, column)| {
             Expr::BinaryOp {
-                left: Box::new(nested(value)),
+                left: Box::new(nested(taken(value))),
                 op: BinaryOperator::Eq,
-                right: Box::new(column),
+                right: Box::new(taken(column)),
             }
         })
         .chain(select.selection.take().map(nested))
@@ -112,24 +113,17 @@ fn compared(tested: &mut Expr) -> &mut [Expr] {
     }
 }
 
-fn expression(item: SelectItem) -> Option<Expr> {
+/// The column `item` answers as it is. An aggregate or a window function is
+/// none, since a condition inside the subquery changes what it answers.
+fn column(item: &mut SelectItem) -> Option<&mut Expr> {
     match item {
-        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        SelectItem::UnnamedExpr(expr @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+        | SelectItem::ExprWithAlias {
+            expr: expr @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+            ..
+        } => Some(expr),
         _ => None,
     }
-}
-
-/// Whether `item` answers a column as it is. An aggregate or a window function
-/// is none, since a condition inside the subquery changes what it answers.
-fn is_column(item: &SelectItem) -> bool {
-    matches!(
-        item,
-        SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-            | SelectItem::ExprWithAlias {
-                expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
-                ..
-            }
-    )
 }
 
 /// Whether `item` reads a relation by name. A table function is none, and has
