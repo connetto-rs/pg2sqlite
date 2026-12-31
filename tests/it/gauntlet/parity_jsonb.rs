@@ -617,3 +617,46 @@ fn json_paths_preserve_keys_and_write_failures() {
         .unwrap_or_else(|_| panic!("{case_name}"));
     }
 }
+
+/// PostgreSQL reads a `jsonb` document that is one value as an array of it, at
+/// an index and nowhere else, and does not for `json`.
+#[test]
+fn an_index_reads_a_lone_value_as_the_element_of_an_array() {
+    const LONE: &[Step] = &[Step::Sql(
+        r#"INSERT INTO docs (id, body) VALUES (1, '"k"'), (2, '1.50'), (3, 'true'), (4, 'null'), (5, NULL), (6, '[7, "a"]'), (7, '{"0": "zero"}'), (8, '[]'), (9, '{}'), (10, '[["b"]]')"#,
+    )];
+    let queries: Vec<String> = [
+        "body -> 0",
+        "body -> -1",
+        "body -> 1",
+        "body -> -2",
+        "body ->> 0",
+        "body ->> -1",
+        "body ->> 1",
+        "body -> 0 -> 0",
+        "body -> 0 ->> 0",
+        "body -> (id % 2)",
+        "body ->> (id % 2)",
+        "body -> '0'",
+        "body #> '{0}'",
+        "body #>> '{0}'",
+        "(SELECT d.body FROM docs d WHERE d.id = docs.id) -> 0",
+        "body::text::json -> 0",
+        "body::text::json ->> 0",
+    ]
+    .iter()
+    .map(|read| format!("SELECT coalesce(({read})::text, 'none') AS value FROM docs ORDER BY id"))
+    .chain([
+        "SELECT max(coalesce((body -> 0)::text, 'none')) AS value FROM docs GROUP BY body -> 0 \
+         ORDER BY 1"
+            .to_owned(),
+        "SELECT coalesce(jsonb_agg(id ORDER BY id) ->> 0, 'none') AS value FROM docs".to_owned(),
+        "SELECT coalesce(upper(((SELECT d.body FROM docs d WHERE d.id = docs.id) -> 0)::text), 'none') \
+         AS value FROM docs ORDER BY id"
+            .to_owned(),
+    ])
+    .collect();
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    let rows = assert_parity(false, TABLE, LONE, &queries, str::to_owned);
+    assert_eq!(rows[0][..5], ["\"k\"", "1.50", "true", "null", "none"]);
+}

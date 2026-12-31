@@ -4089,13 +4089,24 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     // text.
     if matches!(op, BinaryOperator::Arrow | BinaryOperator::LongArrow) {
         let key = arrow_key_path(right, schema, options, emit)?;
-        if key.is_some() || *op == BinaryOperator::LongArrow {
+        let indexes = key.is_none()
+            && integer_literal_value(right).is_none_or(|index| matches!(index, 0 | -1))
+            && crate::impls::jsonb::is_jsonb_typed(left, schema, options);
+        if key.is_some() || indexes || *op == BinaryOperator::LongArrow {
             let key = match key {
                 Some(key) => key,
                 None => right.translate_with_warnings(schema, options, emit)?,
             };
+            let mut document = left.translate_with_warnings(schema, options, emit)?;
+            if indexes {
+                document = crate::impls::jsonb::indexed(
+                    &format_args!("{left} {op} {right}"),
+                    document,
+                    options,
+                )?;
+            }
             let json = Expr::BinaryOp {
-                left: Box::new(left.translate_with_warnings(schema, options, emit)?),
+                left: Box::new(document),
                 op: BinaryOperator::Arrow,
                 right: Box::new(key),
             };
@@ -4888,8 +4899,9 @@ fn reject_unstored_vector_reference<DB: sql_traits::traits::DatabaseLike>(
     Ok(())
 }
 
-/// Whether a query-free expression contains a cast.
-fn cast_in_query_free_expression(expression: &Expr) -> Option<bool> {
+/// Whether a query-free expression contains a cast, or [`None`] when the
+/// expression holds a query.
+pub(super) fn cast_in_query_free_expression(expression: &Expr) -> Option<bool> {
     struct Casts {
         found: bool,
     }

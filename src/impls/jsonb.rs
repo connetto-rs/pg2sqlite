@@ -20,6 +20,7 @@ use crate::{
     errors::Error,
     impls::{
         bind_once::{bound, is_atomic, read_again},
+        expr_helpers::case_when,
         expression_type::{query_output_type_name, type_name},
         function_helpers::{
             is_function_named, simple_function_expr, single_quoted_literal, string_literal,
@@ -172,6 +173,41 @@ fn text_of(value: &Expr) -> Expr {
             None,
         ))),
     }
+}
+
+/// `document`, which `read` reads an element of, as PostgreSQL indexes it. A
+/// `jsonb` number, string, boolean or null is the one element of an array
+/// there.
+///
+/// # Errors
+///
+/// Refuses a `document` that may answer something else each time it is read.
+pub(crate) fn indexed<DB: DatabaseLike>(
+    read: &dyn core::fmt::Display,
+    document: Expr,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Expr, Error> {
+    read_again(read, document, options, as_array)
+}
+
+/// `CASE WHEN json_type(<document>) NOT IN ('array', 'object') THEN
+/// json_array(json(<document>)) ELSE <document> END`.
+fn as_array(document: &Expr) -> Expr {
+    let call = |name: &str, argument: Expr| simple_function_expr(name, vec![argument], None);
+    let is_lone = Expr::In {
+        expr: Box::new(call("json_type", document.clone())),
+        target: InTarget::List(vec![string_literal("array"), string_literal("object")]),
+        negated: true,
+        global: false,
+    };
+    let array = call("json_array", call("json", document.clone()));
+    case_when(is_lone, array, Some(document.clone()))
+}
+
+/// The document [`as_array`] reads in `expr`.
+pub(crate) fn indexed_document(expr: &Expr) -> Option<&Expr> {
+    let Expr::Case { operand: None, else_result: Some(document), .. } = expr else { return None };
+    (as_array(document) == *expr).then_some(document)
 }
 
 /// SQLite's path to the document itself.
