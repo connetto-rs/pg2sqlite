@@ -40,6 +40,7 @@ pub(crate) mod insert;
 pub(crate) mod insert_stamp;
 pub(crate) mod json_value;
 mod key_derived;
+mod keyed_membership;
 mod lateral;
 pub(crate) mod locking;
 mod nulls_not_distinct;

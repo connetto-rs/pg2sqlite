@@ -247,6 +247,9 @@ mod parity_statement_audit_triggers;
 #[path = "gauntlet/parity_runtime_refusals.rs"]
 mod parity_runtime_refusals;
 
+#[path = "gauntlet/parity_membership_guards.rs"]
+mod parity_membership_guards;
+
 #[path = "gauntlet/parity_nested_view_columns.rs"]
 mod parity_nested_view_columns;
 
