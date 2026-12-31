@@ -364,14 +364,17 @@ fn a_value_inserted_from_a_table_some_role_lacks_is_left_to_the_server_for_it() 
     ] {
         marks_for_alice_alone(&format!("INSERT INTO public.marks {source};"), "", None, "5");
     }
-    let view = "CREATE VIEW tops AS SELECT max(seats) AS most FROM limits;
-        GRANT SELECT ON tops TO checker;";
-    marks_for_alice_alone(
-        "INSERT INTO public.marks SELECT t.most FROM public.tops t;",
-        view,
-        None,
-        "5",
-    );
+    for view in [
+        "CREATE VIEW tops AS SELECT max(seats) AS most FROM limits;",
+        "CREATE VIEW tops (most) AS SELECT max(seats) FROM limits;",
+    ] {
+        marks_for_alice_alone(
+            "INSERT INTO public.marks SELECT t.most FROM public.tops t;",
+            &format!("{view} GRANT SELECT ON tops TO checker;"),
+            None,
+            "5",
+        );
+    }
 }
 
 #[test]

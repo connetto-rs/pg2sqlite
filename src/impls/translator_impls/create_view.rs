@@ -1,7 +1,7 @@
 //! Implementation of the [`Translator`](crate::traits::Translator) trait for
 //! the `CreateView` type.
 
-use alloc::collections::BTreeMap;
+use alloc::{borrow::Cow, collections::BTreeMap};
 use core::ops::ControlFlow;
 
 use sql_traits::{
@@ -22,7 +22,7 @@ use super::{
     cte::unused_cte_name,
     definer::ActionOwner,
     view_table::{self, ViewShape},
-    view_writes::{output_names, resolve_view, unreadable_columns},
+    view_writes::{output_names, resolve_view, unaliased_definition, unreadable_columns},
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -131,7 +131,7 @@ impl TranslatorWithContext for CreateView {
 struct Source<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The view's name, for a refusal.
     name: &'a dyn core::fmt::Display,
-    query: &'a Query,
+    query: Cow<'a, Query>,
     /// The view the schema records, which names its owner.
     stored: Option<&'a DB::View>,
     /// Whether the view lives in the temporary schema.
@@ -154,7 +154,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
         };
         Ok(Self {
             name: &view.name,
-            query: &view.query,
+            query: Cow::Borrowed(&view.query),
             stored: stored
                 .map(|view| schema.view_by_target(view.target_name(), IdentifierCase::AsWritten))
                 .transpose()?
@@ -166,16 +166,26 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
     }
 
     /// The definition of `view`, called `name`, as the schema stores it, read
-    /// from the temporary schema when `temporary`.
-    fn stored(view: &'a DB::View, name: &'a dyn core::fmt::Display, temporary: bool) -> Self {
-        Self {
+    /// from the temporary schema when `temporary`, without the aliases
+    /// [`unaliased_definition`] drops.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`unaliased_definition`] does.
+    fn stored(
+        view: &'a DB::View,
+        name: &'a dyn core::fmt::Display,
+        temporary: bool,
+        schema: &DB,
+    ) -> Result<Self, Error> {
+        Ok(Self {
             name,
-            query: view.definition(),
+            query: Cow::Owned(unaliased_definition(view, schema)?),
             stored: Some(view),
             temporary,
             security_invoker: view.is_security_invoker(),
             security_barrier: view.is_security_barrier(),
-        }
+        })
     }
 
     /// The owner of a view no acting role may read or write, the role
@@ -232,7 +242,7 @@ fn body<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Body, Error> {
     let written = options.written_schema().unwrap_or(schema);
     let pinned = crate::impls::scope_context::stored_spelling(super::view_outputs::pin_outputs(
-        source.query,
+        &source.query,
         written,
     )?);
     let catalog_options = options.with_catalog_expression();
@@ -278,7 +288,7 @@ pub(super) fn stored_checked_body<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
     let name = view.view_name();
-    let source = Source::stored(view, &name, view.is_temporary());
+    let source = Source::stored(view, &name, view.is_temporary(), schema)?;
     let body = body(&source, schema, options, true, &mut |_| {})?;
     Ok(body.unfiltered.then_some(body.query))
 }
@@ -452,7 +462,7 @@ pub(super) fn view_rows<DB: sql_traits::traits::DatabaseLike>(
         ViewShape::Table(_) | ViewShape::Off => return Ok(None),
     };
     let name = view.view_name();
-    let source = Source::stored(view, &name, temporary);
+    let source = Source::stored(view, &name, temporary, schema)?;
     let computing = split.as_ref().map(|roles| roles.computing(options));
     let mut body =
         body(&source, schema, computing.as_ref().unwrap_or(options), checked, &mut |_| {})?;
@@ -558,7 +568,7 @@ fn retarget_reads<DB: sql_traits::traits::DatabaseLike>(
     let mut replacements = BTreeMap::new();
     let mut owned_rows = BTreeMap::new();
     let mut backings = BTreeMap::new();
-    for name in relation_occurrences(source.query) {
+    for name in relation_occurrences(&*source.query) {
         let Some(identifier) = last_ident(&name) else { continue };
         let Some(target) = crate::impls::object_name::lookup_target(&name) else { continue };
         let (is_temporary, namespace, quoted) =

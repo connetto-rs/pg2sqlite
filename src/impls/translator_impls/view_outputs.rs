@@ -300,8 +300,14 @@ fn leading_select(query: &Query) -> Option<&Select> {
     }
 }
 
+/// The alias naming an output `name`, which PostgreSQL folds to lower case
+/// unless `quoted`.
 fn spelled(name: &str, quoted: bool) -> Ident {
-    crate::impls::object_name::written_ident(name, quoted)
+    if quoted {
+        crate::impls::object_name::written_ident(name, true)
+    } else {
+        Ident::new(name.to_ascii_lowercase())
+    }
 }
 
 fn address<T>(node: &T) -> usize {
