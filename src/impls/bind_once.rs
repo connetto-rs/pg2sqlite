@@ -12,7 +12,7 @@ use crate::{
     errors::Error,
     impls::{
         query_builder::{from_relation, make_query, make_simple_select, single_expr_query},
-        replay::{is_replayable, reject_duplicated_operand},
+        replay::{calls_replay, is_replayable, reject_duplicated_operand},
         translator_impls::query::is_aggregate_call,
     },
     options::TranslationContext,
@@ -66,6 +66,33 @@ pub(crate) fn try_bind_once<const N: usize, DB: sql_traits::traits::DatabaseLike
         )));
     }
     form(&translated)
+}
+
+/// Builds `form` over `value`, a translated operand of `construct` that may
+/// read relations.
+///
+/// It binds once where [`bind_once`] would bind it. Elsewhere its copies read
+/// the same rows, being in one statement.
+///
+/// # Errors
+///
+/// Refuses a `value` whose calls may answer something else each time.
+pub(crate) fn read_again<DB: sql_traits::traits::DatabaseLike>(
+    construct: &dyn core::fmt::Display,
+    value: Expr,
+    options: &TranslationContext<'_, DB>,
+    form: impl FnOnce(&Expr) -> Expr,
+) -> Result<Expr, Error> {
+    if is_atomic(&value) {
+        return Ok(form(&value));
+    }
+    if !calls_replay(&value, options) {
+        return Err(reject_duplicated_operand(&construct.to_string(), &value));
+    }
+    if options.allows_subqueries() && !holds_aggregate_or_window(&value) {
+        return bound([value], |[value]| Ok(form(value)));
+    }
+    Ok(form(&value))
 }
 
 /// True for an operand that is a column or a literal, which reads the same

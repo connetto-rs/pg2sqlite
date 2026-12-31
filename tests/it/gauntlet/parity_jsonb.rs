@@ -234,6 +234,59 @@ fn comparisons_follow_jsonb_equality_and_refuse_its_order() {
     }
 }
 
+/// Documents holding both keys, one and none, and an absent one.
+const KEYED: &[Step] = &[Step::Sql(
+    r#"INSERT INTO docs (id, body) VALUES (1, '{"b": 1, "c": null}'), (2, '{"b": {"c": 1}}'), (3, '{}'), (4, NULL)"#,
+)];
+
+/// PostgreSQL answers `NULL` for a key looked up in a `NULL` document, so
+/// neither the test nor its negation holds.
+#[test]
+fn key_tests_over_a_null_document_answer_null() {
+    let tests = [
+        "body ? 'b'",
+        "body ?| ARRAY['b', 'c']",
+        "body ?| ARRAY['z']",
+        "body ?& ARRAY['b', 'c']",
+        "(body -> 'b') ? 'c'",
+        "(SELECT d.body FROM docs d WHERE d.id = docs.id) ? 'b'",
+        "(SELECT d.body FROM docs d WHERE d.id = docs.id) ?& ARRAY['b', 'c']",
+    ];
+    let queries: Vec<String> = tests
+        .iter()
+        .flat_map(|test| {
+            [
+                format!(
+                    "SELECT CASE WHEN ({test}) IS NULL THEN 'null' WHEN {test} THEN 'yes' \
+                     ELSE 'no' END AS value FROM docs ORDER BY id"
+                ),
+                format!("SELECT id::text AS value FROM docs WHERE NOT ({test}) ORDER BY id"),
+            ]
+        })
+        .collect();
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    let rows = assert_parity(false, TABLE, KEYED, &queries, str::to_owned);
+    assert_eq!(rows[0], ["yes", "yes", "no", "null"]);
+}
+
+/// A `CHECK` refuses a row on false alone, so a `NULL` document passes.
+#[test]
+fn a_key_check_takes_a_null_document() {
+    assert_parity(
+        true,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body JSONB, CHECK (body ? 'b'), \
+         CHECK ((body -> 'b') ?| ARRAY['c', 'd']));",
+        &[
+            Step::Sql("INSERT INTO docs (id, body) VALUES (1, NULL)"),
+            Step::Sql(r#"INSERT INTO docs (id, body) VALUES (2, '{"b": {"c": 1}}')"#),
+            Step::Sql(r#"INSERT INTO docs (id, body) VALUES (3, '{"b": {}}')"#),
+            Step::Sql("INSERT INTO docs (id, body) VALUES (4, '{}')"),
+        ],
+        &["SELECT id::text AS value FROM docs ORDER BY id"],
+        str::to_owned,
+    );
+}
+
 const COMPUTED_DEFAULTS: &str = r#"CREATE TABLE docs (id INTEGER PRIMARY KEY, j JSON, built JSONB DEFAULT json_build_object('b', 1, 'a', 2.0), converted JSONB DEFAULT '{"b":1,"a":2.50}'::json, mirrored JSONB GENERATED ALWAYS AS (j) STORED);"#;
 
 /// SQLite runs a default or a generated column of an untrusted schema only over

@@ -24,6 +24,7 @@ use sqlstate::{SqlState, pg};
 use crate::no_std::prelude::*;
 use crate::{
     impls::{
+        bind_once::read_again,
         datetime_helpers::{
             canonical_timestamptz_text, extract_field_of, is_offset_less_timestamp_call,
             local_timestamp_text, reads_offset,
@@ -4502,7 +4503,8 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                     .to_string(),
             ));
         }
-        // doc ? 'k' -> json_type(doc, '$."k"') IS NOT NULL
+        // doc ? 'k' -> json_type(doc, '$."k"') IS NOT NULL, for a doc that is
+        // set
         BinaryOperator::Question => {
             return rebuild(|| {
                 let translated_doc = left.translate_with_warnings(schema, options, emit)?;
@@ -4518,17 +4520,14 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                         ));
                     }
                 };
-                let path = format!("$.\"{}\"", key);
-                let call = simple_function_expr(
-                    "json_type",
-                    vec![translated_doc, string_literal(&path)],
-                    None,
-                );
-                Ok(is_not_null(call))
+                read_again(&"?", translated_doc, options, |doc| {
+                    case_when(is_not_null(doc.clone()), holds_key(doc, &key), None)
+                })
             });
         }
         // doc ?| ARRAY[...] -> OR chain of json_type IS NOT NULL
-        // doc ?& ARRAY[...] -> AND chain of json_type IS NOT NULL
+        // doc ?& ARRAY[...] -> AND chain of json_type IS NOT NULL, for a doc
+        // that is set
         BinaryOperator::QuestionPipe | BinaryOperator::QuestionAnd => {
             return rebuild(|| {
                 let keys = extract_string_array_keys(right).ok_or_else(|| {
@@ -4538,25 +4537,14 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                 })?;
                 let operator_name =
                     if matches!(op, BinaryOperator::QuestionAnd) { "?&" } else { "?|" };
-                if keys.len() >= 2 && !is_replayable(left, options) {
-                    return Err(reject_duplicated_operand(operator_name, left));
-                }
                 let translated_doc = left.translate_with_warnings(schema, options, emit)?;
                 let is_all = matches!(op, BinaryOperator::QuestionAnd);
-                let predicates: Vec<Expr> = keys
-                    .iter()
-                    .map(|k| {
-                        let path = format!("$.\"{}\"", k);
-                        let call = simple_function_expr(
-                            "json_type",
-                            vec![translated_doc.clone(), string_literal(&path)],
-                            None,
-                        );
-                        is_not_null(call)
-                    })
-                    .collect();
                 let fold_op = if is_all { BinaryOperator::And } else { BinaryOperator::Or };
-                Ok(fold_predicates(predicates, &fold_op, is_all))
+                read_again(&operator_name, translated_doc, options, |doc| {
+                    let held = keys.iter().map(|key| holds_key(doc, key)).collect();
+                    let held = fold_predicates(held, &fold_op, is_all);
+                    case_when(is_not_null(doc.clone()), held, None)
+                })
             });
         }
         BinaryOperator::HashMinus => {
@@ -6163,6 +6151,13 @@ pub(crate) fn sqlite_collation(collation: &ObjectName) -> Result<ObjectName, cra
             )))
         }
     }
+}
+
+/// `json_type(<document>, '$."<key>"') IS NOT NULL`, whether `document` holds
+/// `key`. False for a `NULL` document.
+fn holds_key(document: &Expr, key: &str) -> Expr {
+    let path = string_literal(&format!("$.\"{key}\""));
+    is_not_null(simple_function_expr("json_type", vec![document.clone(), path], None))
 }
 
 /// Translate `<expr> IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT]` onto json1.
