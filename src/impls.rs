@@ -20,7 +20,6 @@ pub(crate) mod idioms;
 pub(crate) mod interval;
 pub(crate) mod jsonb;
 pub(crate) mod object_name;
-pub(crate) mod padded_rows;
 pub(crate) mod placeholder;
 pub(crate) mod privileges;
 pub(crate) mod query_builder;

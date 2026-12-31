@@ -379,8 +379,9 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     // searched column for the role to be held to them.
     let tested = if matches!(refused, RefusedToSearch::Nothing) {
         let mut nullable = nullable_columns(&columns, table, schema)?;
-        // Every column of a padded row is NULL, so one of them tells it.
-        if nullable.is_empty() && options.reads_padded_row(&references[0]) {
+        // An outer join may fill the row with NULL, here or in what `FROM`
+        // reads. That leaves every column NULL, so testing one is enough.
+        if nullable.is_empty() {
             nullable.extend(columns.into_iter().next());
         }
         nullable
