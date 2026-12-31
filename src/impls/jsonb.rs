@@ -19,14 +19,13 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
-        bind_once::{bound, holds_aggregate_or_window, is_atomic},
+        bind_once::{bound, is_atomic, read_again},
         expression_type::{query_output_type_name, type_name},
         function_helpers::{
             is_function_named, simple_function_expr, single_quoted_literal, string_literal,
         },
         interval::keys::output_position,
         object_name::last_ident,
-        replay::{calls_replay, reject_duplicated_operand},
         shared_helpers::{function_argument_exprs, is_default_keyword},
         sqlite_functions::classify,
     },
@@ -129,13 +128,7 @@ pub(crate) fn extracted_text<DB: DatabaseLike>(
     if is_arrow_chain(&value) {
         return Ok(text_of(&value));
     }
-    if !calls_replay(&value, options) {
-        return Err(reject_duplicated_operand(&read.to_string(), &value));
-    }
-    if options.allows_subqueries() && !holds_aggregate_or_window(&value) {
-        return bound([value], |[value]| Ok(text_of(value)));
-    }
-    Ok(text_of(&value))
+    read_again(read, value, options, text_of)
 }
 
 /// Whether `value` reads keys written out of a column or a literal, which
