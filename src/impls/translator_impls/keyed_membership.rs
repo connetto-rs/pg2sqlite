@@ -107,7 +107,7 @@ fn lookup(tested: &mut Expr, query: &mut Query, options: &Pg2SqliteOptions) -> O
 fn compared(tested: &mut Expr) -> &mut [Expr] {
     match tested {
         Expr::Tuple(values) => values,
-        Expr::Nested(inner) if matches!(**inner, Expr::Tuple(_)) => compared(inner),
+        Expr::Nested(inner) => compared(inner),
         value => core::slice::from_mut(value),
     }
 }
