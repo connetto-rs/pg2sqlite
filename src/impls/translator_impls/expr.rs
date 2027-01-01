@@ -2805,6 +2805,14 @@ fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
     emit: crate::warnings::WarningSink<'_>,
 ) -> Result<Expr, crate::errors::Error> {
+    // A quantified operator answers a boolean, which no remainder is.
+    if *compare_op == BinaryOperator::Modulo {
+        let keyword = match quantifier {
+            Quantifier::Any => "ANY",
+            Quantifier::All => "ALL",
+        };
+        return Err(non_numeric_remainder_refusal(&format_args!("{left} % {keyword} ({right})")));
+    }
     if let Expr::Subquery(q) = right {
         let rows = Box::new(q.translate_with_warnings(schema, options, emit)?);
         let rows = widened_rows(left, q, rows, schema, options)?;
@@ -3779,6 +3787,66 @@ fn is_document_merge<DB: sql_traits::traits::DatabaseLike>(
         || (is_untyped(left) && is_jsonb(right)))
 }
 
+/// The refusal of `operation`, a `%` that is no remainder of two numbers.
+fn non_numeric_remainder_refusal(operation: &dyn core::fmt::Display) -> crate::errors::Error {
+    crate::errors::Error::forward_refusal(format!(
+        "{operation} has no SQLite translation: SQLite reads % as the remainder of two numbers, \
+         and here PostgreSQL resolves it to an operator over another type, such as the similarity \
+         of two texts."
+    ))
+}
+
+/// Refuses `left % right` unless it is the remainder of two numbers, the one
+/// `%` PostgreSQL itself defines and the only one SQLite reads.
+///
+/// An untyped operand takes the type of the other, and two of them are texts.
+/// An operand whose type nothing decides passes.
+fn reject_non_numeric_remainder<DB: sql_traits::traits::DatabaseLike>(
+    left: &Expr,
+    right: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    use sql_traits::traits::DomainLike;
+
+    use crate::impls::expression_type::{UNKNOWN, parse_type_name, type_name};
+
+    let mut untyped = 0;
+    for side in [left, right] {
+        let name = type_name(side, schema, options).ok().flatten();
+        let numeric = match name.as_deref() {
+            Some(UNKNOWN) => {
+                untyped += 1;
+                true
+            }
+            None => {
+                untyped += i32::from(crate::impls::shared_helpers::is_bound_parameter(side));
+                true
+            }
+            Some(name) => {
+                parse_type_name(name).is_none_or(|data_type| {
+                    let written = crate::impls::type_kind::written_type(&data_type, schema);
+                    let base = crate::impls::type_kind::domains(written.as_ref(), schema)
+                        .last()
+                        .map_or(written.as_ref(), |domain| domain.data_type(schema));
+                    matches!(
+                        TypeKind::of(base, schema),
+                        TypeKind::Integer(_)
+                            | TypeKind::ForeignInteger
+                            | TypeKind::Serial(_)
+                            | TypeKind::Float(_)
+                            | TypeKind::Numeric { .. }
+                    )
+                })
+            }
+        };
+        if !numeric || untyped == 2 {
+            return Err(non_numeric_remainder_refusal(&format_args!("{left} % {right}")));
+        }
+    }
+    Ok(())
+}
+
 /// Translate a binary operation expression.
 #[allow(clippy::too_many_lines)]
 pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
@@ -3795,6 +3863,9 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         return crate::impls::translator_impls::blob_operator::translate(
             &resolved, left, right, schema, options, emit,
         );
+    }
+    if *op == BinaryOperator::Modulo {
+        reject_non_numeric_remainder(left, right, schema, options)?;
     }
     if *op == BinaryOperator::Overlaps {
         return super::overlaps::translate(left, right, schema, options, emit);

@@ -113,24 +113,26 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The type a JSON path operator answers over a `json` or `jsonb` left
-/// operand: `->` and `#>` answer the operand's own type, and `#-` over `jsonb`
-/// answers `jsonb`. `-` and `||` are typed with the other arithmetic operators,
-/// which read each operand once.
+/// operand: `->` and `#>` answer the operand's own type, `->>` and `#>>` answer
+/// `text`, and `#-` over `jsonb` answers `jsonb`. `-` and `||` are typed with
+/// the other arithmetic operators, which read each operand once.
 fn json_operator_type<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<&'static str>, Error> {
-    let path = matches!(op, BinaryOperator::Arrow | BinaryOperator::HashArrow);
-    if !path && !matches!(op, BinaryOperator::HashMinus) {
-        return Ok(None);
-    }
+    let (over_json, over_jsonb) = match op {
+        BinaryOperator::Arrow | BinaryOperator::HashArrow => (Some("json"), "jsonb"),
+        BinaryOperator::LongArrow | BinaryOperator::HashLongArrow => (Some("text"), "text"),
+        BinaryOperator::HashMinus => (None, "jsonb"),
+        _ => return Ok(None),
+    };
     let Some(left_type) = type_name(left, schema, options)? else { return Ok(None) };
     Ok(if left_type.eq_ignore_ascii_case("jsonb") {
-        Some("jsonb")
-    } else if path && left_type.eq_ignore_ascii_case("json") {
-        Some("json")
+        Some(over_jsonb)
+    } else if left_type.eq_ignore_ascii_case("json") {
+        over_json
     } else {
         None
     })

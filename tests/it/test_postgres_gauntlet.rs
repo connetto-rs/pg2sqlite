@@ -232,6 +232,9 @@ mod parity_assigned_keys;
 #[path = "gauntlet/parity_returned_assignments.rs"]
 mod parity_returned_assignments;
 
+#[path = "gauntlet/parity_remainder.rs"]
+mod parity_remainder;
+
 #[path = "gauntlet/parity_overlaps.rs"]
 mod parity_overlaps;
 
