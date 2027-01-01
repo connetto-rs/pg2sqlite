@@ -8,8 +8,8 @@ use sql_traits::{
     utils::walk::{Walk, walk, walk_expressions, walk_expressions_mut},
 };
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, DataType, Expr, Ident, TableFactor, TriggerEvent, TriggerPeriod,
-    Value, Visitor, helpers::attached_token::AttachedToken,
+    BinaryOperator, CaseWhen, DataType, Expr, Ident, TableFactor, TriggerEvent, TriggerExecArg,
+    TriggerPeriod, Value, Visitor, helpers::attached_token::AttachedToken,
 };
 
 use super::translator::bare_identifier;
@@ -24,6 +24,9 @@ pub(crate) struct TriggerFacts {
     pub(crate) events: Vec<TriggerEvent>,
     /// The table the trigger fires on, its last name part as written.
     pub(crate) table: Option<String>,
+    /// The arguments the trigger passes its function, which `TG_ARGV` reads,
+    /// `None` where they are not known or there is no such trigger.
+    pub(crate) arguments: Option<Vec<TriggerExecArg>>,
     /// The trigger function and what keeps its body from the maintenance
     /// shape, named when the body assigns to `NEW`.
     pub(crate) maintenance_refusal: Option<(String, sql_traits::structs::MaintenanceRefusal)>,

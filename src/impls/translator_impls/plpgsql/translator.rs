@@ -7,17 +7,20 @@ use core::ops::ControlFlow;
 use sql_traits::{
     traits::{ColumnLike, FunctionLike, TableLike},
     utils::{
+        identifier_resolution::stored_ident_name,
         normalize_sqlparser_type,
         walk::{Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut},
     },
 };
+use sql_values::postgres::{CastValue, number_constant};
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr,
+    AccessExpr, BinaryOperator, CaseWhen, CastKind, DataType, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, GroupByExpr, Ident, InTarget, ObjectName, ObjectNamePart, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visitor,
-    VisitorMut, WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
+    SelectItem, SetExpr, Statement, Subscript, TableAlias, TableFactor, TableWithJoins,
+    TriggerExecArg, Value, Visitor, VisitorMut, WildcardAdditionalOptions,
+    helpers::attached_token::AttachedToken,
 };
-use sqlparser_expr_eval::builtin_type;
+use sqlparser_expr_eval::{builtin_type, syntax::unnest};
 use sqlparser_plpgsql::embedded::{
     self, Block, Branch, DeclarationKind, DeclaredType, If, IntoTargets, LoopControl, Node,
     NodeKind, Target,
@@ -39,7 +42,9 @@ use crate::{
     errors::Error,
     impls::{
         expression_type::{parse_type_name, type_name},
-        function_helpers::simple_function_expr,
+        function_helpers::{
+            integer_literal_value, simple_function_expr, string_literal, string_literal_text,
+        },
         object_name::last_ident_value_or_display,
         privileges::{Checked, unheld_table},
         query_builder::{
@@ -62,6 +67,44 @@ use crate::{
 
 /// Translator for PL/pgSQL trigger function bodies.
 pub struct PlPgSqlTranslator;
+
+/// Constant-folds the trigger specials of the trigger the facts describe.
+struct TriggerSpecials<'f>(&'f TriggerFacts);
+
+impl VisitorMut for TriggerSpecials<'_> {
+    type Break = Error;
+
+    /// `TG_ARGV[n]` is folded whole, before the walk meets the `TG_ARGV`
+    /// inside it.
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Error> {
+        match PlPgSqlTranslator::fold_trigger_argument(expr, self.0) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Error> {
+        match PlPgSqlTranslator::fold_trigger_specials(expr, self.0) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(error),
+        }
+    }
+}
+
+/// The text PostgreSQL passes a trigger function for `argument`, a name
+/// folded as an identifier and an integer in its canonical spelling.
+fn argument_text(argument: &TriggerExecArg) -> String {
+    let value = match argument {
+        TriggerExecArg::Ident(name) => return stored_ident_name(name).into_owned(),
+        TriggerExecArg::Value(value) => &value.value,
+    };
+    if let Value::Number(digits, _) = value
+        && let Ok(CastValue::Integer(integer)) = number_constant(digits)
+    {
+        return integer.to_string();
+    }
+    string_literal_text(value).map_or_else(|| value.to_string(), ToOwned::to_owned)
+}
 
 /// The variable PostgreSQL sets after each query and data change.
 pub(super) const FOUND: &str = "found";
@@ -1956,16 +1999,39 @@ impl PlPgSqlTranslator {
         mut node: N,
         facts: &TriggerFacts,
     ) -> Result<N, Error> {
-        let mut failure = None;
-        let _: ControlFlow<()> = walk_expressions_mut(&mut node, |expr| {
-            if failure.is_none()
-                && let Err(error) = Self::fold_trigger_specials(expr, facts)
-            {
-                failure = Some(error);
-            }
-            ControlFlow::Continue(())
-        });
-        failure.map_or(Ok(node), Err)
+        match walk_mut(&mut node, &mut TriggerSpecials(facts)) {
+            ControlFlow::Continue(()) => Ok(node),
+            ControlFlow::Break(error) => Err(error),
+        }
+    }
+
+    /// Constant-folds `TG_ARGV[n]` to the argument the trigger passes at `n`,
+    /// counted from zero, and to `NULL` where it passes none there, as
+    /// PostgreSQL reads it. An `n` that is no integer literal is refused.
+    fn fold_trigger_argument(expr: &mut Expr, facts: &TriggerFacts) -> Result<(), Error> {
+        if let Some(arguments) = &facts.arguments
+            && let Expr::CompoundFieldAccess { root, access_chain } = &*expr
+            && let Expr::Identifier(name) = unnest(root)
+            && name.value.eq_ignore_ascii_case("TG_ARGV")
+            && let [AccessExpr::Subscript(Subscript::Index { index })] = access_chain.as_slice()
+        {
+            let Some(position) =
+                integer_literal_value(index).and_then(|position| i32::try_from(position).ok())
+            else {
+                return Err(Error::forward_refusal(format!(
+                    "TG_ARGV[{index}] reads the trigger argument at an index that is not an \
+                     `integer` literal, so the translation cannot tell which argument to write \
+                     into the emitted trigger. Write the index as a literal, such as TG_ARGV[0]."
+                )));
+            };
+            let argument =
+                usize::try_from(position).ok().and_then(|position| arguments.get(position));
+            *expr = argument.map_or_else(
+                || Expr::Value(Value::Null.with_empty_span()),
+                |argument| string_literal(&argument_text(argument)),
+            );
+        }
+        Ok(())
     }
 
     /// Constant-folds `TG_OP` for a single-event trigger, `TG_WHEN` and
@@ -2010,8 +2076,9 @@ impl PlPgSqlTranslator {
             }
             other if other.starts_with("TG_") => {
                 return Err(Error::forward_refusal(format!(
-                    "the trigger special variable {other} has no SQLite equivalent. Only TG_OP \
-                     (single-event), TG_WHEN and TG_TABLE_NAME are constant-folded"
+                    "the trigger special variable {other} has no SQLite equivalent here. Only \
+                     TG_OP (single-event), TG_WHEN, TG_TABLE_NAME and one argument read as \
+                     TG_ARGV[0], from the CREATE TRIGGER being translated, are constant-folded"
                 )));
             }
             _ => {}

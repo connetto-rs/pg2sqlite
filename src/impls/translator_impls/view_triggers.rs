@@ -1508,6 +1508,7 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
         let facts = TriggerFacts {
             events: events.to_vec(),
             table: Some(view_name.clone()),
+            arguments: None,
             maintenance_refusal: None,
             period: None,
             skip_clears: None,

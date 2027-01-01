@@ -738,7 +738,7 @@ pub(super) fn stored_declaration<T: TriggerLike>(trigger: &T, schema: &T::DB) ->
         exec_body: function.map(|name| {
             TriggerExecBody {
                 exec_type: TriggerExecBodyType::Function,
-                func_desc: FunctionDesc { name, args: Some(Vec::new()) },
+                func_desc: FunctionDesc { name, args: None },
             }
         }),
         statements_as: false,
