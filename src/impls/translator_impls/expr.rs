@@ -51,11 +51,11 @@ use crate::{
         session_variable,
         shared_helpers::{
             declared_in_scope, declared_numeric_precision, declared_type_matches,
-            extract_column_references_from_function, function_argument_exprs,
+            extract_column_references_from_function, function_argument_exprs, held_scale,
             inspect_declared_in_scope, is_bound_parameter, is_integral_expression,
-            is_scale_preserving_call, numeric_literal_value, numeric_scale, query_output_find,
-            referenced_column_name, rescale_minor_units, scale_decimal_literal, scale_of,
-            scale_parameter, translate_expr_recursive,
+            is_scale_preserving_call, minor_units_as_real, numeric_literal_value, numeric_scale,
+            query_output_find, referenced_column_name, rescale_minor_units, scale_decimal_literal,
+            scale_of, scale_parameter, translate_expr_recursive,
         },
         temporal_arithmetic::{
             TemporalKind, epoch_of_temporal_difference, from_year_one, temporal_kind_of,
@@ -2040,6 +2040,42 @@ fn quantifier_elements(right: &Expr) -> Option<&[Expr]> {
     }
 }
 
+/// `ARRAY[...]` with the cast to an array of floats `right` applies to it
+/// applied to each element, as PostgreSQL's catalog writes an array of numbers
+/// compared with a float. `None` when `right` is no such cast.
+fn float_array_cast_over_elements<DB: sql_traits::traits::DatabaseLike>(
+    right: &Expr,
+    schema: &DB,
+) -> Option<Expr> {
+    let Expr::Cast { kind, expr, data_type, format: None } = unnest(right) else { return None };
+    let DataType::Array(
+        ArrayElemTypeDef::SquareBracket(element, _)
+        | ArrayElemTypeDef::AngleBracket(element)
+        | ArrayElemTypeDef::Parenthesis(element),
+    ) = data_type
+    else {
+        return None;
+    };
+    let element_type = crate::impls::type_kind::written_type(element, schema);
+    if !matches!(TypeKind::of(element_type.as_ref(), schema), TypeKind::Float(_)) {
+        return None;
+    }
+    let Expr::Array(array) = unnest(expr) else { return None };
+    let elem = array
+        .elem
+        .iter()
+        .map(|value| {
+            Expr::Cast {
+                kind: kind.clone(),
+                expr: Box::new(value.clone()),
+                data_type: element.as_ref().clone(),
+                format: None,
+            }
+        })
+        .collect();
+    Some(Expr::Array(Array { elem, named: array.named }))
+}
+
 /// The right side of an interval quantifier comparison with a cast to an
 /// interval array peeled, and whether that cast types the elements.
 fn interval_array_cast<'e, DB: sql_traits::traits::DatabaseLike>(
@@ -2547,6 +2583,7 @@ fn widened_rows<DB: sql_traits::traits::DatabaseLike>(
                 Some(RowConversion::MinorUnits { held: None, scale }) => {
                     scale_parameter(column, scale)
                 }
+                Some(RowConversion::Float { held }) => minor_units_as_real(column, held),
                 None => column,
             }))
         })
@@ -2847,6 +2884,37 @@ fn translate_quantified_operation<DB: sql_traits::traits::DatabaseLike>(
         quantifier,
         options,
     )
+}
+
+/// Whether PostgreSQL converts one of `left` and `right`, a `numeric` held in
+/// minor units, to the float type of the other.
+pub(super) fn minor_units_beside_float<DB: sql_traits::traits::DatabaseLike>(
+    left: &Expr,
+    right: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> bool {
+    use crate::impls::scope_context::{base_builtin_type, is_float};
+
+    [(left, right), (right, left)].into_iter().any(|(number, other)| {
+        held_scale(number, schema, options).is_some()
+            && is_float(base_builtin_type(other, schema, options))
+    })
+}
+
+/// The translation of `expr`, as the value itself where it is held in minor
+/// units.
+pub(super) fn translate_as_value<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    emit: crate::warnings::WarningSink<'_>,
+) -> Result<Expr, crate::errors::Error> {
+    let translated = expr.translate_with_warnings(schema, options, emit)?;
+    Ok(match held_scale(expr, schema, options) {
+        Some(scale) => minor_units_as_real(translated, scale),
+        None => translated,
+    })
 }
 
 /// Apply D1's arithmetic rules to an operation whose operands are held as
@@ -3929,6 +3997,13 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
         return Ok(resolved);
     }
     if numeric_rules_may_apply(op, left, right) {
+        if *op != BinaryOperator::Modulo && minor_units_beside_float(left, right, schema, options) {
+            return Ok(Expr::BinaryOp {
+                left: Box::new(translate_as_value(left, schema, options, emit)?),
+                op: op.clone(),
+                right: Box::new(translate_as_value(right, schema, options, emit)?),
+            });
+        }
         let scales = (scale_of(left, schema, options), scale_of(right, schema, options));
 
         if *op == BinaryOperator::Divide {
@@ -4331,8 +4406,19 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
                     .to_string(),
             ));
         }
-        let l = left.translate_with_warnings(schema, options, emit)?;
-        let r = right.translate_with_warnings(schema, options, emit)?;
+        // Two numbers with no float among them raise to a numeric.
+        if [left, right].iter().any(|side| held_scale(side, schema, options).is_some())
+            && !minor_units_beside_float(left, right, schema, options)
+        {
+            return Err(crate::errors::Error::forward_refusal(format!(
+                "raising NUMERIC values has no faithful SQLite form: PostgreSQL computes \
+                 `{left} ^ {right}` as a NUMERIC, at a scale it chooses from the values, and SQLite's \
+                 pow answers a float. Cast an operand to DOUBLE PRECISION to compute a float on \
+                 both."
+            )));
+        }
+        let l = translate_as_value(left, schema, options, emit)?;
+        let r = translate_as_value(right, schema, options, emit)?;
         return Ok(simple_function_expr("pow", vec![l, r], None));
     }
 
@@ -5574,18 +5660,10 @@ impl TranslateUnfinished for Expr {
                     // a real: `1.50::float8` is 1.5, where casting the stored
                     // count gave 150.
                     if matches!(translated_type, sqlparser::ast::DataType::Real)
-                        && let Some(scale) = scale_of(expr, schema, options).filter(|s| *s > 0)
+                        && let Some(scale) = held_scale(expr, schema, options)
                     {
                         let translated = expr.translate_with_warnings(schema, options, emit)?;
-                        return Ok(Expr::Nested(Box::new(Expr::BinaryOp {
-                            left: Box::new(Expr::Nested(Box::new(Expr::BinaryOp {
-                                left: Box::new(translated),
-                                op: BinaryOperator::Multiply,
-                                right: Box::new(number_literal("1.0")),
-                            }))),
-                            op: BinaryOperator::Divide,
-                            right: Box::new(number_literal(&10_i128.pow(scale).to_string())),
-                        })));
+                        return Ok(minor_units_as_real(translated, scale));
                     }
                     if matches!(translated_type, sqlparser::ast::DataType::Text)
                         && let Some(text) =
@@ -5810,7 +5888,16 @@ impl TranslateUnfinished for Expr {
                          Consider using application-level normalization with ICU or a similar library."
                     .to_string()));
             }
-            Expr::AnyOp { left, compare_op, right, .. } => {
+            Expr::AnyOp { left, compare_op, right, is_some } => {
+                if let Some(elements) = float_array_cast_over_elements(right, schema) {
+                    return Expr::AnyOp {
+                        left: left.clone(),
+                        compare_op: compare_op.clone(),
+                        right: Box::new(elements),
+                        is_some: *is_some,
+                    }
+                    .translate_with_warnings(schema, options, emit);
+                }
                 let left_interval =
                     crate::impls::expression_type::is_interval_typed(left, schema, options);
                 if matches!(compare_op, BinaryOperator::Eq) && left_interval {
@@ -5841,6 +5928,14 @@ impl TranslateUnfinished for Expr {
                 )?
             }
             Expr::AllOp { left, compare_op, right } => {
+                if let Some(elements) = float_array_cast_over_elements(right, schema) {
+                    return Expr::AllOp {
+                        left: left.clone(),
+                        compare_op: compare_op.clone(),
+                        right: Box::new(elements),
+                    }
+                    .translate_with_warnings(schema, options, emit);
+                }
                 let left_interval =
                     crate::impls::expression_type::is_interval_typed(left, schema, options);
                 if matches!(compare_op, BinaryOperator::NotEq) && left_interval {
@@ -5998,7 +6093,7 @@ impl TranslateUnfinished for Expr {
                             }
                             simple_function_expr(
                                 "sqrt",
-                                vec![expr.translate_with_warnings(schema, options, emit)?],
+                                vec![translate_as_value(expr, schema, options, emit)?],
                                 None,
                             )
                         }
@@ -6013,7 +6108,7 @@ impl TranslateUnfinished for Expr {
                             if !is_replayable(expr, options) {
                                 return Err(reject_duplicated_operand("||/", expr));
                             }
-                            let x = expr.translate_with_warnings(schema, options, emit)?;
+                            let x = translate_as_value(expr, schema, options, emit)?;
                             cube_root_closed_form(x)
                         }
                         UnaryOperator::PGAbs => {

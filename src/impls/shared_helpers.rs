@@ -1550,6 +1550,31 @@ pub(crate) fn scale_of<DB: sql_traits::traits::DatabaseLike>(
     stored.then_some(scale)
 }
 
+/// The scale of the minor units `expr` is held in, `None` where the replica
+/// holds the value itself.
+pub(crate) fn held_scale<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Option<u32> {
+    scale_of(expr, schema, options).filter(|scale| *scale > 0)
+}
+
+/// The number `value` holds in minor units of `scale`, as a REAL.
+pub(crate) fn minor_units_as_real(value: Expr, scale: u32) -> Expr {
+    use crate::impls::function_helpers::number_literal;
+
+    Expr::Nested(Box::new(Expr::BinaryOp {
+        left: Box::new(Expr::Nested(Box::new(Expr::BinaryOp {
+            left: Box::new(value),
+            op: BinaryOperator::Multiply,
+            right: Box::new(number_literal("1.0")),
+        }))),
+        op: BinaryOperator::Divide,
+        right: Box::new(number_literal(&10_i128.pow(scale).to_string())),
+    }))
+}
+
 /// An upper bound on the minor-unit digits needed by `expr`.
 pub(crate) fn declared_numeric_precision<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,

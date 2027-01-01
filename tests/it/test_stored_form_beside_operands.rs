@@ -4,7 +4,11 @@
 
 use std::fmt::Write as _;
 
-use diesel::{RunQueryDsl, SqliteConnection, connection::SimpleConnection, sql_types::Text};
+use diesel::{
+    RunQueryDsl, SqliteConnection,
+    connection::SimpleConnection,
+    sql_types::{Double, Nullable, Text},
+};
 use pg2sqlite::prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation};
 
 use crate::helpers::{
@@ -16,14 +20,14 @@ use crate::helpers::{
 const OWNER: &str = "f7d8be13-2a72-5104-bd02-7a5964737a91";
 
 const COLUMNS: &str = "(id INT PRIMARY KEY, ts TIMESTAMPTZ, tsn TIMESTAMP, d DATE, tm TIME, \
-                       owner UUID, flag BOOLEAN, n NUMERIC(6, 2))";
+                       owner UUID, flag BOOLEAN, n NUMERIC(6, 2), f DOUBLE PRECISION, r REAL)";
 
 const ROWS: &str = "
  (1, '2026-01-02 00:00:00+00', '2026-01-02 00:00:00', '2026-01-02', '10:00:00',
-  'f7d8be13-2a72-5104-bd02-7a5964737a91', true, 1.5),
+  'f7d8be13-2a72-5104-bd02-7a5964737a91', true, 1.5, 1.5, 1.25),
  (2, '2026-01-03 00:00:00+00', '2026-01-03 00:00:00', '2026-01-03', '11:00:00',
-  'f7d8be13-2a72-5104-bd02-7a5964737a92', false, 2.25),
- (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)";
+  'f7d8be13-2a72-5104-bd02-7a5964737a92', false, 2.25, 3, 2.25),
+ (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)";
 
 #[derive(diesel::QueryableByName)]
 struct Id {
@@ -215,6 +219,67 @@ const NUMBERS: &[(&str, &[i32])] = &[
     ("n IN (SELECT 1 UNION ALL SELECT 1.5)", &[1]),
 ];
 
+/// The conditions reading a number held in minor units beside a float.
+const FLOATS: &[(&str, &[i32])] = &[
+    ("n = f", &[1]),
+    ("f = n", &[1]),
+    ("n <> f", &[2]),
+    ("n < f", &[2]),
+    ("f > n", &[2]),
+    ("n > r", &[1]),
+    ("n = r", &[2]),
+    ("n < 2::float8", &[1]),
+    ("-n = -f", &[1]),
+    ("(SELECT n) < f", &[2]),
+    ("n + f = 3", &[1]),
+    ("f - n = 0.75", &[2]),
+    ("n * f = 2.25", &[1]),
+    ("n / f = 0.75", &[2]),
+    ("f / n = 1", &[1]),
+    ("(n + 0.5) * f = 3", &[1]),
+    ("n * 2 = f + 1.5", &[1, 2]),
+    ("n IN (f)", &[1]),
+    ("n IN (f, NULL)", &[1]),
+    ("f IN (n, 3)", &[1, 2]),
+    ("n IN (2.25::float8, 9)", &[2]),
+    ("n BETWEEN r AND f", &[1, 2]),
+    ("f BETWEEN 1 AND n", &[1]),
+    ("n IS DISTINCT FROM f", &[2]),
+    ("n IS NOT DISTINCT FROM f", &[1, 3]),
+    ("(id, n) = (1, f)", &[1]),
+    ("(n, id) IN ((f, 1), (f, 2))", &[1]),
+    ("CASE n WHEN f THEN true END", &[1]),
+    ("CASE WHEN id = 1 THEN n ELSE f END = f", &[1, 2]),
+    ("COALESCE(n, f) = n", &[1, 2]),
+    ("COALESCE(n, r) = r", &[2]),
+    ("COALESCE(n, f, 9) IN (1.5, 9)", &[1, 3]),
+    ("GREATEST(n, f) = f", &[1, 2]),
+    ("GREATEST(n, 2, f) = 2", &[1, 3]),
+    ("LEAST(n, f) = n", &[1, 2]),
+    ("NULLIF(n, f) IS NULL", &[1, 3]),
+    ("NULLIF(n, f) = 2.25", &[2]),
+    ("NULLIF(f, n) = 3", &[2]),
+    ("n = ANY (ARRAY[f])", &[1]),
+    ("n = ANY (ARRAY[f, n])", &[1, 2]),
+    ("f = ANY (ARRAY[n, 3])", &[1, 2]),
+    ("n = ANY (ARRAY(SELECT f FROM seen))", &[1]),
+    ("n IN (SELECT f FROM seen)", &[1]),
+    ("f IN (SELECT n FROM seen)", &[1]),
+    ("f IN (SELECT n * 2 FROM seen)", &[2]),
+    ("f IN (SELECT n FROM seen UNION ALL SELECT n * 2 FROM seen)", &[1, 2]),
+    ("n IN (SELECT f * 0.75 FROM seen)", &[2]),
+    ("n * 2 IN (SELECT id * 3 FROM seen)", &[1]),
+    ("f = ANY ((ARRAY[n, 3])::float8[])", &[1, 2]),
+    ("n < ALL (ARRAY[f, 9])", &[2]),
+    ("(id, n) IN (SELECT id, f FROM seen)", &[1]),
+    ("(id, f) IN (SELECT id, n FROM seen)", &[1]),
+    ("n < ALL (SELECT f FROM seen WHERE id = 2)", &[1, 2]),
+    ("f > ANY (SELECT n FROM seen)", &[2]),
+    ("n = (SELECT seen.f FROM seen WHERE seen.id = 1)", &[1]),
+    ("f = (SELECT seen.n FROM seen WHERE seen.id = 1)", &[1]),
+    ("(n, id) = (SELECT seen.f, seen.id FROM seen WHERE seen.id = 1)", &[1]),
+];
+
 const QUANTIFIED: &[(&str, &[i32])] = &[
     ("NULLIF(id, 3) < ALL (SELECT 2)", &[1]),
     ("n < ALL (SELECT 2.0)", &[1]),
@@ -340,6 +405,62 @@ fn a_query_compares_numbers_in_minor_units() {
 }
 
 #[test]
+fn a_query_reads_a_number_in_minor_units_beside_a_float() {
+    let misread = misread_by_queries(FLOATS);
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn sqrt(value: Nullable<Double>) -> Nullable<Double>;
+    fn pow(base: Nullable<Double>, exponent: Nullable<Double>) -> Nullable<Double>;
+}
+
+#[test]
+fn roots_and_powers_read_the_value_of_a_number_in_minor_units() {
+    let batch = format!("CREATE TABLE t {COLUMNS}; INSERT INTO t VALUES {ROWS};");
+    let options = options().with_math_functions_available();
+    let mut server = ServerDatabase::empty();
+    server
+        .connection()
+        .batch_execute(&format!("SET TimeZone = 'UTC'; {batch}"))
+        .expect("PostgreSQL takes the batch");
+    let batch = deployment::utc_script(&batch);
+    let schema = Pg2Sqlite::default().sql(&batch).expect("parse").build_schema().expect("a schema");
+    let mut replica = apply_translated_ddl(&batch, &options);
+    sqrt_utils::register_impl(&mut replica, |value: Option<f64>| value.map(f64::sqrt))
+        .expect("sqrt registers");
+    pow_utils::register_impl(&mut replica, |base: Option<f64>, exponent: Option<f64>| {
+        Some(base?.powf(exponent?))
+    })
+    .expect("pow registers");
+    let translate = |condition: &str| {
+        Pg2Sqlite::default()
+            .sql(&format!("SELECT id FROM t WHERE {condition} ORDER BY id"))
+            .expect("parse")
+            .translate_to_sql_with_schema(&schema, &options)
+            .map(|script| script.into_vec().pop().expect("a query"))
+    };
+    for condition in ["|/ n = 1.5", "(||/ (n * 1.5)) > 1.4", "n ^ f < 2", "f ^ n > 4"] {
+        let on_server =
+            ids(diesel::sql_query(format!("SELECT id FROM t WHERE {condition} ORDER BY id"))
+                .load(server.connection())
+                .unwrap_or_else(|error| panic!("{condition}: {error}")));
+        assert_eq!(on_server.len(), 1, "PostgreSQL answers {condition}");
+        let translated =
+            translate(condition).unwrap_or_else(|error| panic!("{condition}: {error}"));
+        let on_replica = ids(diesel::sql_query(&translated)
+            .load(&mut replica)
+            .unwrap_or_else(|error| panic!("{translated}: {error}")));
+        assert_eq!(on_replica, on_server, "{condition}\n  {translated}");
+    }
+    for condition in ["n ^ 2 > 3", "id ^ n > 3", "n ^ n > 3"] {
+        let error = translate(condition).expect_err(condition).to_string();
+        assert!(error.contains("DOUBLE PRECISION"), "{condition}: {error}");
+    }
+}
+
+#[test]
 fn a_quantified_comparison_over_a_subquery_answers_null() {
     let misread = misread_by_queries(QUANTIFIED);
     assert!(misread.is_empty(), "{}", misread.join("\n"));
@@ -351,6 +472,7 @@ fn numbers_of_no_common_scale_are_refused() {
     let schema = Pg2Sqlite::default().sql(&batch).expect("parse").build_schema().expect("a schema");
     for (condition, refusal) in [
         ("n IN (SELECT 1.5 UNION ALL SELECT n FROM seen)", "is not settled"),
+        ("f IN (SELECT 1.5 UNION ALL SELECT n FROM seen)", "is not settled"),
         ("n = (SELECT 1.0000000000000000001)", "at scale 19"),
         ("(id, n) = (1, 1.0000000000000000001)", "NUMERIC(18,19)"),
         ("(id, n) = (1, 'NaN')", "NUMERIC"),
@@ -413,8 +535,13 @@ fn a_query_compares_a_bound_number_in_minor_units() {
 #[test]
 fn a_policy_compares_operands_in_the_stored_form() {
     let mut batch = lookup();
-    for (table, (condition, _)) in
-        LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).chain(QUANTIFIED).enumerate()
+    for (table, (condition, _)) in LITERALS
+        .iter()
+        .chain(MIXED_KINDS)
+        .chain(NUMBERS)
+        .chain(FLOATS)
+        .chain(QUANTIFIED)
+        .enumerate()
     {
         write!(
             batch,
@@ -441,8 +568,13 @@ fn a_policy_compares_operands_in_the_stored_form() {
         ("the server", apply_on_server(&batch, &options)),
     ];
     let mut misread = Vec::new();
-    for (table, (condition, expected)) in
-        LITERALS.iter().chain(MIXED_KINDS).chain(NUMBERS).chain(QUANTIFIED).enumerate()
+    for (table, (condition, expected)) in LITERALS
+        .iter()
+        .chain(MIXED_KINDS)
+        .chain(NUMBERS)
+        .chain(FLOATS)
+        .chain(QUANTIFIED)
+        .enumerate()
     {
         let query = format!("SELECT id FROM t{table} ORDER BY id");
         let on_server =
