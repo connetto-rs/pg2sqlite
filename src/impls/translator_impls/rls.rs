@@ -25,20 +25,19 @@ use sql_traits::{
         ActingRole, ExpressionContext, ExpressionScope, GatedCommand, IdentifierCase, RowSecurity,
         RowStatement, RowVersion, TargetName,
     },
-    traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike},
+    traits::{ColumnLike, DatabaseLike, PolicyLike, RoleLike, TableLike, TriggerLike},
     utils::walk::{walk_expressions, walk_mut},
 };
 use sqlparser::{
     ast::{
         Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-        ConditionalStatements, CreateTable, CreateTrigger, Cte, CteAsMaterialized, DataType, Expr,
-        Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList,
-        FunctionArguments, FunctionDesc, HavingBound, Ident, InTarget, JoinConstraint,
-        JoinOperator, ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction,
-        OnInsert, Query, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
-        TableFactor, TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject,
-        TriggerObjectKind, TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut,
-        WindowType,
+        CreateTable, CreateTrigger, Cte, CteAsMaterialized, DataType, Expr, Function, FunctionArg,
+        FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
+        FunctionDesc, HavingBound, Ident, InTarget, JoinConstraint, JoinOperator,
+        ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert,
+        Query, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor,
+        TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject, TriggerObjectKind,
+        TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut, WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -80,6 +79,7 @@ use crate::{
         translator_impls::{
             check_triggers::{Judged, and, breaks_stored},
             column::declared_default,
+            condition_injection::inject_condition_into_dml_statement,
             data_type::translate_data_type,
             definer_helper::{SharedSets, with_item},
             keyed_membership::look_up_by_key,
@@ -4648,29 +4648,26 @@ pub(super) fn outside_maintenance<DB: sql_traits::traits::DatabaseLike>(
 /// SQLite fires the `TEMP` triggers of a table outside `temp` in the order of
 /// a hash table of their names, which depends on every other `TEMP` trigger of
 /// the connection, so no order of creation puts the guards first.
-pub(super) fn refuse_privileges_first(statements: &mut [Statement]) {
-    let refusals: Vec<(String, TriggerEvent, Statement)> = statements
-        .iter()
-        .filter_map(|statement| {
-            let Statement::CreateTrigger(guard) = statement else { return None };
-            if !refuses_privilege(guard) {
-                return None;
-            }
-            let Some(ConditionalStatements::BeginEnd(body)) = &guard.statements else {
-                return None;
-            };
-            let mut raise = body.statements.first()?.clone();
-            if let Statement::Query(query) = &mut raise
-                && let SetExpr::Select(select) = &mut *query.body
-            {
-                select.selection.clone_from(&guard.condition);
-            }
-            let event = guard.events.first()?.clone();
-            Some((emitted_namespace::key(&guard.table_name), event, raise))
-        })
-        .collect();
-    if refusals.is_empty() {
-        return;
+///
+/// # Errors
+///
+/// Fails as [`inject_condition_into_dml_statement`] does.
+pub(super) fn refuse_privileges_first(statements: &mut [Statement]) -> Result<(), Error> {
+    let mut refusals = Vec::new();
+    for statement in statements.iter() {
+        let Statement::CreateTrigger(guard) = statement else { continue };
+        if !refuses_privilege(guard) {
+            continue;
+        }
+        let mut body = guard.statements().to_vec();
+        for raise in &mut body {
+            guard
+                .condition
+                .clone()
+                .map(|condition| inject_condition_into_dml_statement(raise, condition))
+                .transpose()?;
+        }
+        refusals.push((emitted_namespace::key(&guard.table_name), guard.events.clone(), body));
     }
     for statement in statements {
         let Statement::CreateTrigger(trigger) = statement else { continue };
@@ -4678,17 +4675,20 @@ pub(super) fn refuse_privileges_first(statements: &mut [Statement]) {
             continue;
         }
         let table = emitted_namespace::key(&trigger.table_name);
-        let refused = refusals.iter().filter(|(guarded, event, _)| {
-            *guarded == table
-                && trigger
-                    .events
-                    .iter()
-                    .any(|fired| core::mem::discriminant(fired) == core::mem::discriminant(event))
-        });
-        if let Some(ConditionalStatements::BeginEnd(body)) = &mut trigger.statements {
-            body.statements.splice(0..0, refused.map(|(_, _, raise)| raise.clone()));
+        let mut body: Vec<Statement> = refusals
+            .iter()
+            .filter(|(guarded, events, _)| {
+                *guarded == table && super::definer::fires_on(&trigger.events, events)
+            })
+            .flat_map(|(_, _, raises)| raises.iter().cloned())
+            .collect();
+        if body.is_empty() {
+            continue;
         }
+        body.extend_from_slice(trigger.statements());
+        trigger.statements = Some(ast_builder::begin_end(body));
     }
+    Ok(())
 }
 
 /// Whether `trigger` is a guard [`generate_privilege_guard_sql`] builds.

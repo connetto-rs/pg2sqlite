@@ -718,7 +718,7 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     statements.extend(referenced_sides);
     // A trigger is made `TEMP` only where some table is attached.
     if options.get_attached_tables().is_some() {
-        super::rls::refuse_privileges_first(&mut statements);
+        super::rls::refuse_privileges_first(&mut statements)?;
     }
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
