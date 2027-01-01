@@ -27,7 +27,8 @@ use crate::{
         function_helpers::{positional_arity, relation_function, unnamed_arg},
         object_name::last_ident,
         shared_helpers::{
-            ColumnDeclaration, Combination, combined_in_scope, function_arg_expr, query_output,
+            ColumnDeclaration, Combination, combined_in_scope, function_arg_expr,
+            function_argument_exprs, query_output,
         },
         translator_impls::postgis,
     },
@@ -58,6 +59,9 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
         return Ok(number_literal_type(digits, negated)
             .and_then(builtin_type_name)
             .map(Cow::Borrowed));
+    }
+    if answers_only_null(expr) {
+        return Ok(Some(Cow::Borrowed(UNKNOWN)));
     }
     Ok(match expr {
         Expr::Nested(inner) => type_name(inner, schema, options)?,
@@ -110,6 +114,34 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
             .map(Cow::Owned)
         }
     })
+}
+
+/// Whether `expr` can answer nothing but an untyped `NULL`, as a `CASE` over a
+/// field of the record a trigger's event lacks does once the field is read as
+/// `NULL`. The values beside it then decide the type they share.
+pub(crate) fn answers_only_null(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => value.value == Value::Null,
+        Expr::Nested(inner) => answers_only_null(inner),
+        Expr::Case { conditions, else_result, .. } => {
+            conditions
+                .iter()
+                .map(|when| &when.result)
+                .chain(else_result.as_deref())
+                .all(answers_only_null)
+        }
+        Expr::Function(call) => {
+            let arguments = function_argument_exprs(&call.args);
+            !arguments.is_empty()
+                && last_ident(&call.name).is_some_and(|name| {
+                    ["coalesce", "greatest", "least"]
+                        .iter()
+                        .any(|settling| name.value.eq_ignore_ascii_case(settling))
+                })
+                && arguments.into_iter().all(answers_only_null)
+        }
+        _ => false,
+    }
 }
 
 /// The type a JSON path operator answers: `->>` and `#>>` answer `text`, `->`

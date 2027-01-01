@@ -52,9 +52,10 @@ use crate::{
         server_settings::readable_by_every_role,
         session_variable::{self, SessionRead},
         shared_helpers::{
-            declared_in_scope, function_arg_expr, is_bound_parameter, minor_unit_scale,
-            numeric_literal_value, numeric_scale, query_output, referenced_column_name,
-            scalar_query_declared, scale_of, scope_declines_column, variable_declaration,
+            declared_in_scope, equal_values, function_arg_expr, is_bound_parameter,
+            minor_unit_scale, numeric_literal_value, numeric_scale, query_output,
+            referenced_column_name, scalar_query_declared, scale_of, scope_declines_column,
+            variable_declaration,
         },
         temporal_literals::TemporalLiteralKind,
         translator_impls::{
@@ -1601,6 +1602,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'s, '_, 
                 |expression, schema, options| {
                     expression_evaluation(expression, schema, options).map(Some)
                 },
+                &equal_values,
             )
         })
     }

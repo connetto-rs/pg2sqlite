@@ -17,11 +17,12 @@ use crate::{
     impls::{
         bind_once::{bind_once, bound},
         expr_helpers::{case_when, is_not_null},
+        expression_type::answers_only_null,
         function_helpers::{number_literal, simple_function_expr, string_literal},
         object_name::last_ident,
         scope_context::base_builtin_type,
         shared_helpers::{
-            declared_in_scope, minor_unit_scale, numeric_scale, referenced_column_name,
+            combined_in_scope, minor_unit_scale, numeric_scale, referenced_column_name,
             render_minor_units_as_text, scalar_query_declared, scope_declines_column,
             variable_declaration,
         },
@@ -131,6 +132,7 @@ pub(crate) fn json_argument<DB: sql_traits::traits::DatabaseLike>(
                  ST_AsGeoJSON(geom, maxdecimaldigits, options) to write it."
             )));
         }
+        Conversion::Null => Stored::Native,
         Conversion::Stored(stored) => stored,
     };
     let value = argument.translate_with_warnings(schema, options, emit)?;
@@ -219,6 +221,8 @@ pub(crate) fn json_key<DB: sql_traits::traits::DatabaseLike>(
 /// How an argument becomes PostgreSQL's JSON value.
 #[derive(Clone, PartialEq, Eq)]
 enum Conversion {
+    /// An untyped `NULL`, which takes the type of the values beside it.
+    Null,
     /// 1 or 0, which PostgreSQL writes as `true` or `false`.
     Boolean,
     /// A BLOB with no text form here, named by its type.
@@ -265,13 +269,17 @@ fn conversion_of<DB: sql_traits::traits::DatabaseLike>(
         {
             return Ok(Some(Conversion::Stored(Stored::Native)));
         }
-        return declared_in_scope(
+        return combined_in_scope(
             expr,
             schema,
             options,
             |column| Some(conversion_of_type(column.data_type(), schema, options)),
             conversion_of,
+            &|_combination, arms| common_conversion(arms),
         );
+    }
+    if answers_only_null(expr) {
+        return Ok(Some(Conversion::Null));
     }
     Ok(Some(match expr {
         Expr::Nested(inner) => return conversion_of(inner, schema, options),
@@ -282,6 +290,7 @@ fn conversion_of<DB: sql_traits::traits::DatabaseLike>(
                 options,
                 |column| Some(conversion_of_type(column.data_type(), schema, options)),
                 conversion_of,
+                &|_combination, arms| common_conversion(arms),
             );
         }
         // A computed `jsonb` value reaches SQLite as the canonical text the
@@ -314,11 +323,14 @@ fn conversion_of<DB: sql_traits::traits::DatabaseLike>(
         }
         _ => {
             if let Expr::Case { conditions, else_result, .. } = expr
-                && let Some(settled) = case_conversion(
-                    conditions.iter().map(|when| &when.result).chain(else_result.as_deref()),
-                    schema,
-                    options,
-                )?
+                && let Some(settled) = common_conversion(
+                    conditions
+                        .iter()
+                        .map(|when| &when.result)
+                        .chain(else_result.as_deref())
+                        .map(|result| conversion_of(result, schema, options))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
             {
                 settled
             } else if let Some(scale) =
@@ -341,28 +353,20 @@ fn conversion_of<DB: sql_traits::traits::DatabaseLike>(
     }))
 }
 
-/// The conversion every result of a `CASE` but a `NULL` literal settles on
-/// alike, `NULL` taking the type of the other results as PostgreSQL types
-/// it, or `None` when they do not.
-fn case_conversion<'e, DB: sql_traits::traits::DatabaseLike>(
-    results: impl Iterator<Item = &'e Expr>,
-    schema: &DB,
-    options: &TranslationContext<'_, DB>,
-) -> Result<Option<Conversion>, Error> {
-    let mut settled = None;
-    for result in results {
-        if matches!(result, Expr::Value(value) if matches!(value.value, sqlparser::ast::Value::Null))
-        {
-            continue;
-        }
-        let Some(conversion) = conversion_of(result, schema, options)? else { return Ok(None) };
-        match &settled {
-            None => settled = Some(conversion),
-            Some(agreed) if *agreed == conversion => {}
-            Some(_) => return Ok(None),
+/// The conversion the results of a `CASE`, the arms of a set operation or the
+/// rows of a `VALUES` list share, an untyped `NULL` taking the one of the
+/// others as PostgreSQL types it, or `None` when they differ.
+fn common_conversion(conversions: Vec<Option<Conversion>>) -> Option<Conversion> {
+    let mut settled = Conversion::Null;
+    for conversion in conversions {
+        let conversion = conversion?;
+        if settled == Conversion::Null {
+            settled = conversion;
+        } else if conversion != Conversion::Null && conversion != settled {
+            return None;
         }
     }
-    Ok(settled)
+    Some(settled)
 }
 
 /// True when `expr` is a `uuid` stored as its 16 bytes.

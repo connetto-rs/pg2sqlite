@@ -24,7 +24,7 @@ use crate::{
     errors::Error,
     impls::{
         bind_once::bind_once,
-        expression_type::{parse_type_name, type_name},
+        expression_type::{UNKNOWN, parse_type_name, type_name},
         function_helpers::{
             scalar_subquery_projection, simple_function_expr, single_quoted_literal, string_literal,
         },
@@ -194,9 +194,15 @@ pub(crate) fn cast_to_uuid_blob<DB: sql_traits::traits::DatabaseLike>(
         Some(settled) => Some(settled),
         // The arms of a union and the rows of a `VALUES` list settle together.
         None => {
-            type_name(expr, schema, options)?
-                .and_then(|name| parse_type_name(&name))
-                .and_then(|data_type| builtin_type(&data_type))
+            match type_name(expr, schema, options)? {
+                Some(name) if name == UNKNOWN => {
+                    return Ok(make_uuid_conversion_call(translated, options));
+                }
+                name => {
+                    name.and_then(|name| parse_type_name(&name))
+                        .and_then(|data_type| builtin_type(&data_type))
+                }
+            }
         }
     };
     match settled {
