@@ -14,7 +14,9 @@ use sql_traits::{
     errors::LookupError,
     traits::{ColumnLike, DatabaseLike, TableLike},
 };
+use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{BinaryOperator, Expr, Ident, Value, ValueWithSpan};
+use sqlparser_expr_eval::builtin_type;
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -22,11 +24,13 @@ use crate::{
     errors::Error,
     impls::{
         bind_once::bind_once,
+        expression_type::{parse_type_name, type_name},
         function_helpers::{
             scalar_subquery_projection, simple_function_expr, single_quoted_literal, string_literal,
         },
         object_name::last_ident,
         query_builder::single_expr_query,
+        scope_context::{base_builtin_type, is_null_literal, is_untyped_operand},
         shared_helpers::function_argument_exprs,
         translator_impls::json_value::{is_uuid_blob, trigger_row_uuid_text, uuid_text},
     },
@@ -157,6 +161,66 @@ pub(crate) fn maybe_wrap_text_uuid_literal(
         return Ok(make_uuid_conversion_call(expr, options));
     }
     Ok(simple_function_expr("unhex", vec![string_literal(&hex)], None))
+}
+
+/// `expr` cast to `uuid` where the replica stores one as its 16 bytes.
+///
+/// A uuid is answered as it is, and text is converted as an INSERT converts
+/// it, so both accept and refuse the same literals.
+///
+/// # Errors
+///
+/// Propagates a refusal translating `expr`, and refuses an invalid literal and
+/// an operand that is neither a uuid nor text as far as the scope settles it,
+/// since converting the 16 bytes of a uuid as text answers NULL.
+pub(crate) fn cast_to_uuid_blob<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    emit: WarningSink<'_>,
+) -> Result<Expr, Error> {
+    let translated = expr.translate_with_warnings(schema, options, emit)?;
+    if is_uuid_blob(expr, schema, options) {
+        return Ok(translated);
+    }
+    let projected = scalar_subquery_projection(&translated).unwrap_or(&translated);
+    if single_quoted_literal(projected).is_some() {
+        return maybe_wrap_text_uuid_literal(translated, options);
+    }
+    if is_untyped_operand(expr, options) || is_null_literal(expr) {
+        return Ok(make_uuid_conversion_call(translated, options));
+    }
+    let settled = match base_builtin_type(expr, schema, options) {
+        Some(settled) => Some(settled),
+        // The arms of a union and the rows of a `VALUES` list settle together.
+        None => {
+            type_name(expr, schema, options)?
+                .and_then(|name| parse_type_name(&name))
+                .and_then(|data_type| builtin_type(&data_type))
+        }
+    };
+    match settled {
+        Some(
+            BuiltinType::Text
+            | BuiltinType::Varchar(_)
+            | BuiltinType::Bpchar(_)
+            | BuiltinType::Name,
+        ) => Ok(make_uuid_conversion_call(translated, options)),
+        Some(other) if other != BuiltinType::Uuid => {
+            Err(Error::forward_refusal(format!(
+                "`{expr}::uuid` casts a value of type {other}, which PostgreSQL has no cast to \
+                 uuid for."
+            )))
+        }
+        _ => {
+            Err(Error::forward_refusal(format!(
+                "`{expr}::uuid` reads an operand this translation cannot settle as a uuid, which \
+                 is stored as its 16 bytes and answered as it is, or as text, which is converted. \
+                 Declare what the operand reads in the translation batch, or write the cast where \
+                 each value is computed."
+            )))
+        }
+    }
 }
 
 /// Converts a UUID column's text-literal `DEFAULT` to a binary-conversion

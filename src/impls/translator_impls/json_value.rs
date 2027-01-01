@@ -19,6 +19,7 @@ use crate::{
         expr_helpers::{case_when, is_not_null},
         function_helpers::{number_literal, simple_function_expr, string_literal},
         object_name::last_ident,
+        scope_context::base_builtin_type,
         shared_helpers::{
             declared_in_scope, minor_unit_scale, numeric_scale, referenced_column_name,
             render_minor_units_as_text, scalar_query_declared, scope_declines_column,
@@ -329,6 +330,10 @@ fn conversion_of<DB: sql_traits::traits::DatabaseLike>(
                 Some(TemporalKind::Timestamp | TemporalKind::TimestampTz)
             ) {
                 Conversion::Stored(Stored::Timestamp)
+            } else if is_blob_uuid_representation(options)
+                && base_builtin_type(expr, schema, options) == Some(BuiltinType::Uuid)
+            {
+                Conversion::Stored(Stored::UuidBlob)
             } else {
                 Conversion::Stored(Stored::Native)
             }

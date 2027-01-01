@@ -143,6 +143,9 @@ mod parity_sequence_privileges;
 #[path = "gauntlet/parity_withheld_columns.rs"]
 mod parity_withheld_columns;
 
+#[path = "gauntlet/parity_uuid_casts.rs"]
+mod parity_uuid_casts;
+
 #[path = "gauntlet/parity_uuid_text.rs"]
 mod parity_uuid_text;
 

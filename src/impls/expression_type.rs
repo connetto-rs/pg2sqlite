@@ -112,16 +112,19 @@ pub(crate) fn type_name<'e, DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// The type a JSON path operator answers over a `json` or `jsonb` left
-/// operand: `->` and `#>` answer the operand's own type, and `#-` over `jsonb`
-/// answers `jsonb`. `-` and `||` are typed with the other arithmetic operators,
-/// which read each operand once.
+/// The type a JSON path operator answers: `->>` and `#>>` answer `text`, `->`
+/// and `#>` the type of their `json` or `jsonb` left operand, and `#-` over
+/// `jsonb` answers `jsonb`. `-` and `||` are typed with the other arithmetic
+/// operators, which read each operand once.
 fn json_operator_type<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     op: &BinaryOperator,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<&'static str>, Error> {
+    if matches!(op, BinaryOperator::LongArrow | BinaryOperator::HashLongArrow) {
+        return Ok(Some("TEXT"));
+    }
     let path = matches!(op, BinaryOperator::Arrow | BinaryOperator::HashArrow);
     if !path && !matches!(op, BinaryOperator::HashMinus) {
         return Ok(None);

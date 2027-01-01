@@ -5194,29 +5194,9 @@ impl TranslateUnfinished for Expr {
                             options,
                         )
                     {
-                        let translated = expr.translate_with_warnings(schema, options, emit)?;
-                        // A uuid cast to uuid is the same 16 bytes, which
-                        // the text conversion would read as text.
-                        if crate::impls::translator_impls::json_value::is_uuid_blob(
-                            expr, schema, options,
-                        ) {
-                            return Ok(translated);
-                        }
-                        // The literal wrapper validates and canonicalises, and
-                        // passes anything else through, so the cast and the
-                        // INSERT path accept and refuse exactly the same set.
-                        let wrapped =
-                            crate::impls::translator_impls::uuid::maybe_wrap_text_uuid_literal(
-                                translated.clone(),
-                                options,
-                            )?;
-                        return Ok(if wrapped == translated {
-                            crate::impls::translator_impls::uuid::make_uuid_conversion_call(
-                                translated, options,
-                            )
-                        } else {
-                            wrapped
-                        });
+                        return crate::impls::translator_impls::uuid::cast_to_uuid_blob(
+                            expr, schema, options, emit,
+                        );
                     }
                     // PG `'\x00ff'::bytea` is two bytes, and the text it
                     // is written as is six characters, which is what the

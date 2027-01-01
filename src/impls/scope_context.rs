@@ -419,24 +419,12 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
     /// Whether `operand` is a string literal, or a parameter of no declared
     /// type, parenthesized or not.
     fn is_untyped(&self, operand: &Expr) -> bool {
-        matches!(unnest(operand), Expr::Value(value)
-            if string_literal_text(&value.value).is_some()
-                || (matches!(value.value, Value::Placeholder(_))
-                    && self.options.parameter_type(&value.value).is_none()))
+        is_untyped_operand(operand, self.options)
     }
 
-    /// The built-in type of `operand`, read under its domain and without its
-    /// modifier, `None` where the scope does not settle it.
+    /// [`base_builtin_type`] in the scope of these operands.
     fn type_of(&self, operand: &Expr) -> Option<BuiltinType> {
-        let Self { schema, options, .. } = *self;
-        let context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
-        let read = |operand: &Expr| {
-            let ty = expression_type(operand, schema, options).ok().flatten()?;
-            let builtin = ty.base(&context).builtin()?.pg_type();
-            (builtin != BuiltinType::Unknown).then_some(builtin)
-        };
-        // An untyped parameter leaves the construct holding it without a type.
-        read(operand).or_else(|| read(&typed_beside_operands(operand, schema, options)?))
+        base_builtin_type(operand, self.schema, self.options)
     }
 
     /// Types each untyped operand of `operands` as `ty`, a parameter only
@@ -771,6 +759,35 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
             None => operand.clone(),
         }
     }
+}
+
+/// Whether `operand` is a string literal, or a parameter of no declared type,
+/// parenthesized or not.
+pub(crate) fn is_untyped_operand<DB: sql_traits::traits::DatabaseLike>(
+    operand: &Expr,
+    options: &TranslationContext<'_, DB>,
+) -> bool {
+    matches!(unnest(operand), Expr::Value(value)
+        if string_literal_text(&value.value).is_some()
+            || (matches!(value.value, Value::Placeholder(_))
+                && options.parameter_type(&value.value).is_none()))
+}
+
+/// The built-in type of `operand`, read under its domain and without its
+/// modifier, `None` where the scope does not settle it.
+pub(crate) fn base_builtin_type<DB: sql_traits::traits::DatabaseLike>(
+    operand: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Option<BuiltinType> {
+    let context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
+    let read = |operand: &Expr| {
+        let ty = expression_type(operand, schema, options).ok().flatten()?;
+        let builtin = ty.base(&context).builtin()?.pg_type();
+        (builtin != BuiltinType::Unknown).then_some(builtin)
+    };
+    // An untyped parameter leaves the construct holding it without a type.
+    read(operand).or_else(|| read(&typed_beside_operands(operand, schema, options)?))
 }
 
 /// The built-in type of the column `query` answers at `position`, without its
