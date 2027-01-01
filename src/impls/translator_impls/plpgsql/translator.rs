@@ -17,6 +17,7 @@ use sqlparser::ast::{
     SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value, Visitor,
     VisitorMut, WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
 };
+use sqlparser_expr_eval::builtin_type;
 use sqlparser_plpgsql::embedded::{
     self, Block, Branch, DeclarationKind, DeclaredType, If, IntoTargets, LoopControl, Node,
     NodeKind, Target,
@@ -3004,9 +3005,12 @@ impl PlPgSqlTranslator {
         options: &crate::options::TranslationContext<'_, DB>,
     ) -> Expr {
         let declared = normalize_sqlparser_type(data_type);
+        // One type has several spellings, `timestamptz` among them.
+        let builtin = |name: &str| parse_type_name(name).and_then(|named| builtin_type(&named));
         let off_type = matches!(
             type_name(&value, schema, options),
             Ok(Some(found)) if !found.eq_ignore_ascii_case(&declared)
+                && builtin(&found).is_none_or(|found| builtin(&declared) != Some(found))
         );
         let off_scale = minor_unit_scale(
             crate::impls::type_kind::written_type(data_type, schema).as_ref(),

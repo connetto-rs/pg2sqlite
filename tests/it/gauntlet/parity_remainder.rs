@@ -96,6 +96,7 @@ fn a_remainder_of_other_types_is_refused() {
         "(name || 'a') % 'rhyzome'",
         "(doc ->> 'k') % 'rhyzome'",
         "(doc #>> '{k}') % 'rhyzome'",
+        "EXISTS (SELECT 1 FROM (SELECT i.doc AS val FROM items i) c WHERE (val ->> 'k') % 'rhyzome')",
         "name % (SELECT max(i.code) FROM items i)",
         "'rhizome' % 'rhyzome'",
         "name OPERATOR(public.%) 'rhyzome'",

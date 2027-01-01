@@ -25,7 +25,7 @@ INSERT INTO ids VALUES (3, NULL, 'ffffffff-ffff-ffff-ffff-ffffffffffff');
 ";
 
 /// Every form of text conversion, each over the column `u`.
-const PROBES: [&str; 14] = [
+const PROBES: [&str; 18] = [
     "u::text",
     "CAST(u AS TEXT)",
     "u::varchar",
@@ -40,6 +40,10 @@ const PROBES: [&str; 14] = [
     "'id ' || coalesce(u, v)",
     "coalesce(u, '{99999999-9999-9999-9999-99999999999A}')::text",
     "u::uuid::text",
+    "nullif(u, v)::text",
+    "'id ' || greatest(u, v)",
+    "least(u, v)::text",
+    "jsonb_build_object('k', coalesce(u, v)) ->> 'k'",
 ];
 
 fn options() -> Pg2SqliteOptions {

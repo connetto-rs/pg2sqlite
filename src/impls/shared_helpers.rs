@@ -785,7 +785,10 @@ fn combined<T>(
 }
 
 /// The value every one of `values` carries, `None` where two differ.
-fn equal_values<T: PartialEq>(_combination: Combination, values: Vec<Option<T>>) -> Option<T> {
+pub(crate) fn equal_values<T: PartialEq>(
+    _combination: Combination,
+    values: Vec<Option<T>>,
+) -> Option<T> {
     let mut values = values.into_iter();
     let first = values.next().flatten()?;
     values.all(|value| value.as_ref() == Some(&first)).then_some(first)
@@ -1035,14 +1038,16 @@ pub(crate) fn query_output<T, DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
-/// The declaration of a scalar query's one output column.
+/// The declaration of a scalar query's one output column, `combine` settling
+/// the arms of a set operation and the rows of a `VALUES` list, as
+/// [`combined_in_scope`] does.
 ///
 /// # Errors
 ///
 /// Refuses a query that does not answer exactly one column, which PostgreSQL
 /// refuses as a scalar subquery too, and an output with no inspectable
 /// definition.
-pub(crate) fn scalar_query_declared<T: PartialEq, DB: sql_traits::traits::DatabaseLike>(
+pub(crate) fn scalar_query_declared<T, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -1052,6 +1057,7 @@ pub(crate) fn scalar_query_declared<T: PartialEq, DB: sql_traits::traits::Databa
         &DB,
         &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
+    combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, Error> {
     let value = with_output_scope(query, schema, options, |scope| {
         let mut outputs = scope.iter().flat_map(ColumnQueryScope::outputs);
@@ -1062,14 +1068,7 @@ pub(crate) fn scalar_query_declared<T: PartialEq, DB: sql_traits::traits::Databa
                  requires of a scalar subquery with `subquery must return only one column`."
             )));
         };
-        evaluate_definition(
-            &definition,
-            schema,
-            options,
-            &read_column,
-            &read_expression,
-            &equal_values,
-        )
+        evaluate_definition(&definition, schema, options, &read_column, &read_expression, combine)
     })?;
     match value {
         DefinitionValue::Known(value) => Ok(value),
@@ -1533,7 +1532,14 @@ pub(crate) fn scale_of<DB: sql_traits::traits::DatabaseLike>(
                     Ok(scale_of(expression, schema, options).map(|_| true))
                 };
             let declared = if let Expr::Subquery(query) = expr {
-                scalar_query_declared(query, schema, options, |_| Some(true), read_expression)
+                scalar_query_declared(
+                    query,
+                    schema,
+                    options,
+                    |_| Some(true),
+                    read_expression,
+                    &equal_values,
+                )
             } else {
                 declared_in_scope(expr, schema, options, |_| Some(true), read_expression)
             };
