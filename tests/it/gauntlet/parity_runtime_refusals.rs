@@ -10,7 +10,7 @@ use sqlstate::pg;
 
 use crate::{
     helpers::postgres::{ServerDatabase, apply, fresh_database},
-    test_runtime_role::{act_as, batch, deliver, options, replica, replica_with},
+    test_runtime_role::{act_as, batch, deliver, options, refusal, replica, replica_with},
 };
 
 /// `alice` may lock no row of either table and `bob` those of both.
@@ -269,5 +269,165 @@ fn a_trigger_calling_what_its_role_may_not_is_refused_with_the_error_postgresql_
             let direct = answered!(postgres, sqlite, "alice", |connection| row.execute(connection));
             assert_eq!(direct, if definer { refused } else { Ok(1) }, "{call} {security}");
         }
+    }
+}
+
+/// What `has_large` answers a client.
+#[derive(diesel::QueryableByName, Debug, PartialEq)]
+struct Called {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    has_large: bool,
+}
+
+/// The view `shown`, which calls a function reading `entries`, and the
+/// function `has_large` reading the view as `keeper`. `bob` holds no privilege
+/// on any of them.
+const SHOWN: &str = "
+    CREATE ROLE keeper BYPASSRLS;
+    CREATE TABLE entries (id INT PRIMARY KEY);
+    GRANT SELECT, INSERT ON entries TO alice;
+    GRANT SELECT ON entries TO keeper;
+    CREATE FUNCTION is_large(entry INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+        SET search_path = pg_catalog, pg_temp
+        AS $$ SELECT EXISTS (SELECT 1 FROM public.entries WHERE id = entry AND id > 3) $$;
+    REVOKE ALL ON FUNCTION is_large(INT) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION is_large(INT) TO alice, keeper;
+    CREATE VIEW shown WITH (security_invoker = true) AS
+        SELECT id, public.is_large(id) AS large FROM public.entries;
+    GRANT SELECT ON shown TO alice, keeper;
+    CREATE FUNCTION has_large(entry INT) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
+        SET search_path = pg_catalog, pg_temp
+        AS $$ SELECT EXISTS (SELECT 1 FROM public.shown WHERE id = entry AND large) $$;
+    ALTER FUNCTION has_large(INT) OWNER TO keeper;
+    REVOKE ALL ON FUNCTION has_large(INT) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION has_large(INT) TO alice, keeper;";
+
+/// [`SHOWN`] with a trigger on `entries` raising for a large one, which it
+/// reads from the view as `keeper` or from `has_large`.
+fn judged(definer: bool) -> String {
+    let (security, condition, owner) = if definer {
+        (
+            "SECURITY DEFINER SET search_path = pg_catalog, pg_temp",
+            "EXISTS (SELECT 1 FROM public.shown WHERE id = NEW.id AND large)",
+            "ALTER FUNCTION judge() OWNER TO keeper;",
+        )
+    } else {
+        ("", "public.has_large(NEW.id)", "")
+    };
+    format!(
+        "{SHOWN}
+         CREATE FUNCTION judge() RETURNS trigger LANGUAGE plpgsql {security} AS $$
+         BEGIN IF {condition} THEN RAISE EXCEPTION 'large'; END IF; RETURN NULL; END $$;
+         {owner}
+         CREATE TRIGGER judge AFTER INSERT ON entries FOR EACH ROW EXECUTE FUNCTION judge();"
+    )
+}
+
+#[test]
+fn a_trigger_reading_a_view_as_its_owner_spares_a_role_never_firing_it() {
+    for definer in [true, false] {
+        let (mut postgres, mut sqlite) = both(&judged(definer));
+        for (role, id, expected) in [
+            ("alice", 1, Ok(())),
+            ("alice", 9, Err((pg::RAISE_EXCEPTION, "large".to_owned()))),
+            (
+                "bob",
+                2,
+                Err((pg::INSUFFICIENT_PRIVILEGE, "permission denied for table entries".to_owned())),
+            ),
+        ] {
+            let row = diesel::insert_into(entries::table).values(entries::id.eq(id));
+            let written = answered!(postgres, sqlite, role, |connection| {
+                row.execute(connection).map(drop)
+            });
+            assert_eq!(written, expected, "{role} writes {id}, definer: {definer}");
+        }
+        let ids = answered!(postgres, sqlite, "alice", |connection| {
+            entries::table.select(entries::id).load::<i32>(connection)
+        });
+        assert_eq!(ids, Ok(vec![1]));
+    }
+}
+
+/// `bob` may write `entries` and read none of its rows, so the replica lacks
+/// what `keeper` reads when he does, and the server judges his writes.
+#[test]
+fn a_trigger_reading_a_view_as_its_owner_is_left_to_the_server_for_a_role_lacking_its_rows() {
+    for definer in [true, false] {
+        let schema = format!("{} GRANT INSERT ON entries TO bob;", judged(definer));
+        let mut sqlite = replica(&schema);
+        let large = Err((pg::RAISE_EXCEPTION, "large".to_owned()));
+        for (role, expected) in [("alice", large), ("bob", Ok(()))] {
+            act_as(Some(role));
+            let row = diesel::insert_into(entries::table).values(entries::id.eq(9));
+            let written = on_replica(row.execute(&mut sqlite).map(drop));
+            assert_eq!(written, expected, "{role}, definer: {definer}");
+        }
+    }
+}
+
+#[test]
+fn a_function_reading_a_view_as_its_owner_is_refused_for_a_role_calling_it_without_its_rows() {
+    let refused = refusal(
+        &format!(
+            "{SHOWN}
+             GRANT EXECUTE ON FUNCTION has_large(INT) TO bob;
+             CREATE TABLE tags (id INT PRIMARY KEY);
+             GRANT SELECT ON tags TO alice, bob;
+             ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY large ON tags USING (public.has_large(id));"
+        ),
+        &options(),
+    );
+    assert!(refused.contains("on which bob holds no privilege"), "{refused}");
+}
+
+#[test]
+fn a_function_reading_a_view_as_its_owner_spares_a_role_never_calling_it() {
+    let (mut postgres, mut sqlite) = both(&format!(
+        "{SHOWN}
+         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY every ON tags FOR INSERT WITH CHECK (true);
+         CREATE POLICY large ON tags FOR SELECT TO alice USING (public.has_large(id));
+         CREATE POLICY shown ON tags FOR SELECT TO bob USING (true);
+         CREATE VIEW computed WITH (security_invoker = true) AS
+             SELECT id, CASE WHEN public.has_large(id) THEN 'large' END AS value FROM entries;
+         GRANT SELECT ON computed TO alice;"
+    ));
+    for id in [1, 9] {
+        let entry = diesel::insert_into(entries::table).values(entries::id.eq(id));
+        let written = answered!(postgres, sqlite, "alice", |connection| {
+            entry.execute(connection).map(drop)
+        });
+        assert_eq!(written, Ok(()));
+    }
+    let tag = (tags::id.eq(9), tags::label.eq("x"), tags::scalar.eq("y"));
+    let tag = diesel::insert_into(tags::table).values(tag);
+    let written =
+        answered!(postgres, sqlite, "alice", |connection| tag.execute(connection).map(drop));
+    assert_eq!(written, Ok(()));
+
+    let ids = tags::table.select(tags::id).order(tags::id);
+    for (role, expected) in [("alice", vec![9]), ("bob", vec![1, 9])] {
+        let read = answered!(postgres, sqlite, role, |connection| ids.load::<i32>(connection));
+        assert_eq!(read, Ok(expected), "{role}");
+    }
+    let values = computed::table.order(computed::id);
+    assert_eq!(
+        answered!(postgres, sqlite, "alice", |connection| {
+            values.load::<(i32, Option<String>)>(connection)
+        }),
+        Ok(vec![(1, None), (9, Some("large".to_owned()))])
+    );
+    // The query DSL has no form for a function called in `FROM`.
+    let refused = "permission denied for function has_large".to_owned();
+    for (role, expected) in [
+        ("alice", Ok(Called { has_large: true })),
+        ("bob", Err((pg::INSUFFICIENT_PRIVILEGE, refused))),
+    ] {
+        let called = answered!(postgres, sqlite, role, |connection| {
+            diesel::sql_query("SELECT has_large FROM has_large(9)").get_result::<Called>(connection)
+        });
+        assert_eq!(called, expected, "{role}");
     }
 }

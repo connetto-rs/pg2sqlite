@@ -336,7 +336,7 @@ fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
     if view.is_temporary() {
         return Ok(None);
     }
-    let declaring = options.declaring();
+    let declaring = options.declaring_for_body();
     let running_as = options.running_as().map(|owner| declaring.with_running_as(owner));
     let reading = running_as.as_ref().unwrap_or(&declaring);
     for role in served_roles(schema, options)? {

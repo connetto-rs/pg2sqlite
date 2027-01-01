@@ -1053,6 +1053,15 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.into_context(None, None)
     }
 
+    /// [`Self::declaring`] for the rows of a view written into the body being
+    /// translated, which answers for the roles running that body alone.
+    pub(crate) fn declaring_for_body(&self) -> TranslationContext<'_, DB> {
+        let mut context = self.declaring();
+        context.firing_roles = self.firing_roles;
+        context.settled = self.settled;
+        context
+    }
+
     /// The same context settling role-dependent answers for `role`, or for the
     /// role in force when it is `None`.
     pub(crate) fn settled_for(&self, role: Option<&str>) -> TranslationContext<'_, DB> {
