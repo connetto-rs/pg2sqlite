@@ -4660,12 +4660,10 @@ pub(super) fn refuse_privileges_first(statements: &mut [Statement]) -> Result<()
             continue;
         }
         let mut body = guard.statements().to_vec();
-        for raise in &mut body {
-            guard
-                .condition
-                .clone()
-                .map(|condition| inject_condition_into_dml_statement(raise, condition))
-                .transpose()?;
+        if let Some(condition) = &guard.condition {
+            for raise in &mut body {
+                inject_condition_into_dml_statement(raise, condition.clone())?;
+            }
         }
         refusals.push((emitted_namespace::key(&guard.table_name), guard.events.clone(), body));
     }
