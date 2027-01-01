@@ -61,6 +61,9 @@ mod parity_regex_match;
 #[path = "gauntlet/parity_request_conditions.rs"]
 mod parity_request_conditions;
 
+#[path = "gauntlet/parity_row_loops.rs"]
+mod parity_row_loops;
+
 #[path = "gauntlet/parity_row_set_setting.rs"]
 mod parity_row_set_setting;
 

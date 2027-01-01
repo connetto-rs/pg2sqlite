@@ -169,7 +169,7 @@ impl PlPgSqlTranslator {
         if let SetExpr::Select(select) = rows.body.as_mut() {
             select.projection = arguments;
         }
-        Self::per_row(&rows, scope, schema, options, emit, |scope, columns, emit| {
+        Self::per_row(&rows, scope, schema, options, emit, |scope, columns, options, emit| {
             let mut per_row = call.clone();
             if let FunctionArguments::List(list) = &mut per_row.args {
                 for (argument, column) in list.args.iter_mut().zip(columns) {

@@ -8,9 +8,9 @@ use sql_traits::{
 };
 use sqlparser::{
     ast::{
-        BinaryOperator, ColumnOption, ColumnOptionDef, DataType, Expr, GroupByExpr, Ident,
-        ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
-        TriggerEvent, TriggerPeriod, Value,
+        BinaryOperator, CastKind, ColumnOption, ColumnOptionDef, DataType, Expr, GroupByExpr,
+        Ident, ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
+        TableWithJoins, TriggerEvent, TriggerPeriod, Value,
     },
     keywords::Keyword,
     tokenizer::{Token, Word},
@@ -20,7 +20,7 @@ use sqlparser_plpgsql::embedded::{DeclaredType, Loop, LoopControl, Node, NodeKin
 use super::{
     callee::refuse_skippable_calls,
     scope::{Binding, BodyScope, BoundValue, RowValue, fold},
-    translator::{FOUND, PlPgSqlTranslator, procedural, written_relations},
+    translator::{FOUND, PlPgSqlTranslator, bare_identifier, procedural, written_relations},
 };
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
@@ -119,7 +119,7 @@ impl PlPgSqlTranslator {
             .collect();
 
         let statements =
-            Self::per_row(&rows, scope, schema, options, emit, |scope, columns, emit| {
+            Self::per_row(&rows, scope, schema, options, emit, |scope, columns, options, emit| {
                 if columns.len() != names.len() {
                     return Err(Error::forward_refusal(format!(
                         "the FOR loop reads {} columns into {} variables, and PostgreSQL raises \
@@ -173,7 +173,7 @@ impl PlPgSqlTranslator {
 
     /// The statements `body` translates for one row of `rows`, each run over
     /// every row, `body` reading the row's columns through the expressions
-    /// it is given.
+    /// it is given, which the context it is given declares.
     ///
     /// # Errors
     ///
@@ -185,7 +185,12 @@ impl PlPgSqlTranslator {
         schema: &DB,
         options: &TranslationContext<'_, DB>,
         emit: WarningSink<'_>,
-        body: impl FnOnce(&mut BodyScope, Vec<Expr>, WarningSink<'_>) -> Result<Vec<Statement>, Error>,
+        body: impl FnOnce(
+            &mut BodyScope,
+            Vec<Expr>,
+            &TranslationContext<'_, DB>,
+            WarningSink<'_>,
+        ) -> Result<Vec<Statement>, Error>,
     ) -> Result<Vec<Statement>, Error> {
         refuse_skippable_calls(rows, schema, options)?;
         if let Some(relation) = written_relations(rows).first() {
@@ -196,6 +201,7 @@ impl PlPgSqlTranslator {
             )));
         }
         let source_projection = SourceProjection::validate(rows)?;
+        let mut declaring = with_typed_variables(rows, scope);
         let mut rows = Self::translate_unguarded_read(rows, scope, schema, options, emit)?;
         let width = name_columns(&mut rows.body)?;
         scope.next_slot += 1;
@@ -203,7 +209,17 @@ impl PlPgSqlTranslator {
         let qualifier = format!("pg2sqlite_iteration_{site}");
         let previous_iteration = scope.iteration.replace((number(site), field(&qualifier, "id")));
         let columns = (0..width).map(|index| field(&qualifier, &column(index).value)).collect();
-        let translated = body(scope, columns, emit);
+        name_columns(&mut declaring.body)?;
+        let declaring = make_query(
+            None,
+            SetExpr::Select(Box::new(make_simple_select(
+                Vec::new(),
+                vec![derived_rows(Box::new(declaring), &qualifier)],
+                None,
+            ))),
+        );
+        let row_scope = query_column_scope(&declaring, schema)?;
+        let translated = body(scope, columns, &options.with_scope(&row_scope), emit);
         scope.iteration.clone_from(&previous_iteration);
         let mut statements = translated?;
         let stored =
@@ -257,6 +273,45 @@ impl PlPgSqlTranslator {
             });
         }
         Ok(statements)
+    }
+}
+
+/// `rows` with each variable `scope` binds written as a `NULL` of its declared
+/// type, so the type of a column holding one is read from the query alone.
+fn with_typed_variables(rows: &Query, scope: &BodyScope) -> Query {
+    let mut rows = rows.clone();
+    let _: ControlFlow<()> = walk_expressions_mut(&mut rows, |expression| {
+        if let Some(name) = bare_identifier(expression).map(fold)
+            && binding_of(scope, &name).is_some()
+            && let Some(data_type) = scope.declared_type(&name)
+        {
+            *expression = Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(Expr::Value(Value::Null.with_empty_span())),
+                data_type: data_type.clone(),
+                format: None,
+            };
+        }
+        ControlFlow::Continue(())
+    });
+    rows
+}
+
+/// The `FROM` item reading `rows` as `alias`.
+fn derived_rows(rows: Box<Query>, alias: &str) -> TableWithJoins {
+    TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: rows,
+            alias: Some(TableAlias {
+                explicit: true,
+                name: Ident::new(alias),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
     }
 }
 
@@ -449,20 +504,7 @@ fn dispatch_rows<DB: sql_traits::traits::DatabaseLike>(
         None,
         SetExpr::Select(Box::new(make_simple_select(
             projection,
-            vec![TableWithJoins {
-                relation: TableFactor::Derived {
-                    lateral: false,
-                    subquery: rows,
-                    alias: Some(TableAlias {
-                        explicit: true,
-                        name: Ident::new(ROWS),
-                        columns: Vec::new(),
-                        at: None,
-                    }),
-                    sample: None,
-                },
-                joins: Vec::new(),
-            }],
+            vec![derived_rows(rows, ROWS)],
             None,
         ))),
     );
@@ -653,23 +695,7 @@ fn over_rows(mut statement: Statement, rows: &Query) -> Result<Statement, Error>
     if let Statement::Query(query) = &mut statement
         && let SetExpr::Select(select) = query.body.as_mut()
     {
-        select.from.insert(
-            0,
-            TableWithJoins {
-                relation: TableFactor::Derived {
-                    lateral: false,
-                    subquery: Box::new(rows.clone()),
-                    alias: Some(TableAlias {
-                        explicit: true,
-                        name: Ident::new(ROWS),
-                        columns: Vec::new(),
-                        at: None,
-                    }),
-                    sample: None,
-                },
-                joins: Vec::new(),
-            },
-        );
+        select.from.insert(0, derived_rows(Box::new(rows.clone()), ROWS));
     }
     Ok(statement)
 }
