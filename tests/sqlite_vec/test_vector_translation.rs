@@ -108,6 +108,22 @@ fn test_order_by_distance() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// An untyped operand beside a vector is a vector.
+#[test]
+fn a_distance_to_an_untyped_literal_is_translated() {
+    for distance in ["v <-> '[1,2,3]'", "'[1,2,3]' <-> v", "v <-> w"] {
+        let translated = translate_default_on_server(&format!(
+            "CREATE EXTENSION vector;
+             CREATE TABLE pairs (id INT PRIMARY KEY, v vector(3), w vector(3));
+             SELECT id FROM pairs ORDER BY {distance};"
+        ))
+        .unwrap_or_else(|error| panic!("pg2sqlite refused {distance}: {error}"));
+        let query = helpers::user_statement_of(&translated, "SELECT");
+        assert!(query.contains("vec_distance_L2("), "{distance}: {query}");
+        support::apply_vec_statements(&translated);
+    }
+}
+
 #[test]
 fn vector_update_trigger_tracks_vector_and_primary_key_changes() {
     let statements = translate_default_on_server(

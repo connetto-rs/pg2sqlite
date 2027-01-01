@@ -3796,17 +3796,18 @@ fn non_numeric_remainder_refusal(operation: &dyn core::fmt::Display) -> crate::e
     ))
 }
 
-/// Refuses `left % right` unless it is the remainder of two numbers, the one
-/// `%` PostgreSQL itself defines and the only one SQLite reads.
+/// Whether an operator over `left` and `right` takes only operands of a type
+/// `accepts` holds for.
 ///
 /// An untyped operand takes the type of the other, and two of them are texts.
 /// An operand whose type nothing decides passes.
-fn reject_non_numeric_remainder<DB: sql_traits::traits::DatabaseLike>(
+fn operands_are<DB: sql_traits::traits::DatabaseLike>(
     left: &Expr,
     right: &Expr,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Result<(), crate::errors::Error> {
+    accepts: impl Fn(&TypeKind<'_, DB>) -> bool,
+) -> bool {
     use sql_traits::traits::DomainLike;
 
     use crate::impls::expression_type::{UNKNOWN, parse_type_name, type_name};
@@ -3814,7 +3815,7 @@ fn reject_non_numeric_remainder<DB: sql_traits::traits::DatabaseLike>(
     let mut untyped = 0;
     for side in [left, right] {
         let name = type_name(side, schema, options).ok().flatten();
-        let numeric = match name.as_deref() {
+        let accepted = match name.as_deref() {
             Some(UNKNOWN) => {
                 untyped += 1;
                 true
@@ -3829,22 +3830,67 @@ fn reject_non_numeric_remainder<DB: sql_traits::traits::DatabaseLike>(
                     let base = crate::impls::type_kind::domains(written.as_ref(), schema)
                         .last()
                         .map_or(written.as_ref(), |domain| domain.data_type(schema));
-                    matches!(
-                        TypeKind::of(base, schema),
-                        TypeKind::Integer(_)
-                            | TypeKind::ForeignInteger
-                            | TypeKind::Serial(_)
-                            | TypeKind::Float(_)
-                            | TypeKind::Numeric { .. }
-                    )
+                    accepts(&TypeKind::of(base, schema))
                 })
             }
         };
-        if !numeric || untyped == 2 {
-            return Err(non_numeric_remainder_refusal(&format_args!("{left} % {right}")));
+        if !accepted {
+            return false;
         }
     }
-    Ok(())
+    untyped < 2 || accepts(&TypeKind::Text)
+}
+
+/// Refuses `left % right` unless it is the remainder of two numbers, the one
+/// `%` PostgreSQL itself defines and the only one SQLite reads.
+fn reject_non_numeric_remainder<DB: sql_traits::traits::DatabaseLike>(
+    left: &Expr,
+    right: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    let numeric = operands_are(left, right, schema, options, |kind| {
+        matches!(
+            kind,
+            TypeKind::Integer(_)
+                | TypeKind::ForeignInteger
+                | TypeKind::Serial(_)
+                | TypeKind::Float(_)
+                | TypeKind::Numeric { .. }
+        )
+    });
+    if numeric {
+        Ok(())
+    } else {
+        Err(non_numeric_remainder_refusal(&format_args!("{left} % {right}")))
+    }
+}
+
+/// Refuses `left <-> right` over texts, whose distance is no distance of two
+/// vectors. PostgreSQL never reads a `text` value as a vector.
+fn reject_text_distance<DB: sql_traits::traits::DatabaseLike>(
+    left: &Expr,
+    right: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), crate::errors::Error> {
+    let no_text = operands_are(left, right, schema, options, |kind| {
+        !matches!(
+            kind,
+            TypeKind::Text
+                | TypeKind::VarChar { .. }
+                | TypeKind::Char { .. }
+                | TypeKind::ForeignText
+        )
+    });
+    if no_text {
+        return Ok(());
+    }
+    Err(crate::errors::Error::forward_refusal(format!(
+        "{left} <-> {right} has no SQLite translation: sqlite-vec measures the distance of two \
+         vectors, and here PostgreSQL resolves <-> to an operator over texts, such as their \
+         trigram distance. Cast both sides to vector if they hold vectors."
+    )))
 }
 
 /// Translate a binary operation expression.
@@ -4210,6 +4256,7 @@ pub(super) fn translate_binary_op<DB: sql_traits::traits::DatabaseLike>(
     // pgvector distance operators -> sqlite-vec functions
     // <-> (LtDashGt) - Euclidean distance
     if *op == BinaryOperator::LtDashGt {
+        reject_text_distance(left, right, schema, options)?;
         return translate_vector_distance_op(left, right, "vec_distance_L2", schema, options, emit);
     }
 
