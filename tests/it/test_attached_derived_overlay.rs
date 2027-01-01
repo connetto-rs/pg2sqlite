@@ -14,7 +14,10 @@ use pg2sqlite::{
     warnings::TranslationWarning,
 };
 
-use crate::helpers::{catalogs::BothCatalogs, replay::run};
+use crate::{
+    helpers::{catalogs::BothCatalogs, raw_query::execute, replay::run},
+    test_runtime_role::{act_as, batch, options as options_for_roles, register},
+};
 
 diesel::define_sql_function! {
     /// Opens a derived write for `1`, closes one for `-1`, and answers the
@@ -684,4 +687,102 @@ fn an_aliased_application_write_reaches_the_overlaid_table() {
         .expect("translate the writes");
     run(&mut alice, writes.into_vec());
     assert_eq!(visible(&mut alice), [note(1, "server!", Some("stamped"))]);
+}
+
+/// What the insert into `sources` of a role holding `grant` on `coded` raises,
+/// or `None` where it succeeds, as `derive` writes `coded` under a policy
+/// answering `admits`.
+fn derived_refusal(
+    placement: &Pg2SqliteOptions,
+    derive: &str,
+    grant: &str,
+    admits: bool,
+) -> Option<String> {
+    let attached = placement.get_attached_tables().is_some();
+    let pg = format!(
+        "CREATE TABLE sources (id INTEGER PRIMARY KEY);
+         CREATE TABLE coded (id INTEGER PRIMARY KEY, code TEXT, slug TEXT NOT NULL);
+         ALTER TABLE coded ENABLE ROW LEVEL SECURITY;
+         CREATE FUNCTION fill_code() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN NEW.code := upper(NEW.slug); RETURN NEW; END $$;
+         CREATE TRIGGER coded_fill BEFORE INSERT ON coded
+           FOR EACH ROW EXECUTE FUNCTION fill_code();
+         CREATE FUNCTION derive() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN {derive}; RETURN NULL; END $$;
+         CREATE TRIGGER sources_derive AFTER INSERT ON sources
+           FOR EACH ROW EXECUTE FUNCTION derive();
+         CREATE POLICY coded_read ON coded FOR SELECT USING (true);
+         CREATE POLICY coded_insert ON coded FOR INSERT WITH CHECK ({admits} OR slug = 'kept');
+         CREATE POLICY coded_update ON coded FOR UPDATE USING ({admits}) WITH CHECK ({admits});
+         CREATE POLICY coded_delete ON coded FOR DELETE USING ({admits});
+         GRANT SELECT, INSERT ON sources TO alice;
+         GRANT {grant} ON coded TO alice;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON coded TO bob;"
+    );
+    let script = batch(&pg).translate_to_sql(placement).expect("translate");
+    let files = Files::new("derived-refusal");
+    let mut connection = files.open(&files.alice, &script);
+    register(&mut connection);
+    if attached {
+        run(&mut connection, script.initialize(FreshFiles::Both).expect("initialize both"));
+    } else {
+        for statement in script.iter() {
+            execute(&mut connection, statement, []).expect("run the script");
+        }
+    }
+    act_as(Some("bob"));
+    execute(&mut connection, "INSERT INTO coded (id, slug) VALUES (1, 'kept')", [])
+        .expect("seed a row");
+    act_as(Some("alice"));
+    execute(&mut connection, "INSERT INTO sources VALUES (1)", [])
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// PostgreSQL checks the privilege for a write before it reads a policy, and
+/// whatever other privileges the role holds.
+#[test]
+fn a_trigger_write_lacking_its_privilege_is_refused_before_the_policies() {
+    let placements = [
+        ("main", options_for_roles()),
+        ("attached", options_for_roles().with_attached_tables("shared", ["coded"])),
+        (
+            "overlaid",
+            options_for_roles()
+                .with_attached_tables("shared", ["coded"])
+                .with_server_derived_write_function("derived"),
+        ),
+    ];
+    let read_only = "permission denied: coded is read-only for this role";
+    let denied = "permission denied for table coded";
+    for (placement, options) in &placements {
+        for (derive, others, needed) in [
+            (
+                "INSERT INTO coded (id, slug) VALUES (NEW.id + 100, 'derived')",
+                "SELECT, UPDATE, DELETE",
+                "SELECT, INSERT",
+            ),
+            (
+                "UPDATE coded SET slug = 'derived' WHERE id = 1",
+                "SELECT, INSERT, DELETE",
+                "SELECT, UPDATE",
+            ),
+            ("DELETE FROM coded WHERE id = 1", "SELECT, INSERT, UPDATE", "SELECT, DELETE"),
+        ] {
+            for (grant, admits, refusal) in
+                [("SELECT", false, read_only), (others, false, denied), (others, true, denied)]
+            {
+                assert_eq!(
+                    derived_refusal(options, derive, grant, admits).as_deref(),
+                    Some(refusal),
+                    "{placement}, {derive}, holding {grant}, policies answering {admits}"
+                );
+            }
+            assert_eq!(
+                derived_refusal(options, derive, needed, true),
+                None,
+                "{placement}, {derive}, holding {needed}"
+            );
+        }
+    }
 }

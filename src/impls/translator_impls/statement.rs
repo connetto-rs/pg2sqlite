@@ -63,7 +63,7 @@ use crate::{
             normalize_declared_relation_name_for_sqlite,
             normalize_schema_qualified_object_name_for_sqlite, quoted_ident,
             resolve_declared_table, resolve_declared_table_in, resolve_translation_table,
-            sqlite_unqualified_object_name, stored_table_name, unqualify_own_columns,
+            sqlite_unqualified_object_name, unqualify_own_columns,
         },
         placeholder::rewrite_placeholders_for_sqlite,
         privileges::{RoleTable, has_backing_table, names_table_with_backing},
@@ -81,9 +81,8 @@ use crate::{
             nulls_not_distinct::{companion_drop, table_companions},
             off_replica::{self, OffReplica, Write},
             overlay,
-            reentry::{self, MaintainedEvent},
             rls::{
-                generate_rls_statements_with_context, generate_view_statements, maintains,
+                generate_rls_statements_with_context, generate_view_statements,
                 rename_table_for_rls, validate_table_policies, write_guard_condition_expr,
             },
             unfired::never_firing,
@@ -717,6 +716,10 @@ fn build_create_table_statements<DB: sql_traits::traits::DatabaseLike>(
     statements.extend(companions);
     statements.extend(interval_companions);
     statements.extend(referenced_sides);
+    // A trigger is made `TEMP` only where some table is attached.
+    if options.get_attached_tables().is_some() {
+        super::rls::refuse_privileges_first(&mut statements);
+    }
     append_vec0_statements_if_needed(&mut statements, create_table, schema, options, emit)?;
     overlay_if_derived(&mut statements, create_table, schema, options, emit)?;
     let table = last_ident_value_or_display(&create_table.name);
@@ -826,16 +829,7 @@ fn append_deny_triggers<DB: sql_traits::traits::DatabaseLike>(
     };
     let definers = super::definer::definer_owners(schema, options)?;
     let owners = super::definer::and_system_frames(definers, table, schema, options)?;
-    let maintained = [MaintainedEvent::Insert, MaintainedEvent::Update]
-        .into_iter()
-        .any(|event| maintains(table, schema, options, event));
-    let written_by_caller = maintained
-        .then(|| {
-            let stored = stored_table_name(table);
-            let identity = reentry::row_identity(&stored, schema)?;
-            Ok::<_, Error>(reentry::unmarked(&reentry::marker_table(&stored), "OLD", identity))
-        })
-        .transpose()?;
+    let written_by_caller = super::rls::outside_maintenance(table, schema, options)?;
     let never_updating = grants.update_refused();
     // The columns the roles updating some column may not, a role updating none
     // being refused whatever it assigns.

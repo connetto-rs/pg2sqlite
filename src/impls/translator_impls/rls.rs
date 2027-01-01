@@ -31,13 +31,14 @@ use sql_traits::{
 use sqlparser::{
     ast::{
         Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef,
-        CreateTable, CreateTrigger, Cte, CteAsMaterialized, DataType, Expr, Function, FunctionArg,
-        FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
-        FunctionDesc, HavingBound, Ident, InTarget, JoinConstraint, JoinOperator,
-        ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction, OnInsert,
-        Query, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor,
-        TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject, TriggerObjectKind,
-        TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut, WindowType,
+        ConditionalStatements, CreateTable, CreateTrigger, Cte, CteAsMaterialized, DataType, Expr,
+        Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList,
+        FunctionArguments, FunctionDesc, HavingBound, Ident, InTarget, JoinConstraint,
+        JoinOperator, ListAggOnOverflow, ObjectName, ObjectNamePart, OnConflict, OnConflictAction,
+        OnInsert, Query, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
+        TableFactor, TriggerEvent, TriggerExecBody, TriggerExecBodyType, TriggerObject,
+        TriggerObjectKind, TriggerPeriod, UnaryOperator, Value, ValueWithSpan, VisitorMut,
+        WindowType,
     },
     tokenizer::{Token, Word},
 };
@@ -2891,6 +2892,13 @@ pub(crate) fn enforced_policy_clauses<'s, DB: sql_traits::traits::DatabaseLike>(
 const INSERT_CHECK: &str = "insert_check";
 const UPDATE_STORED_CHECK: &str = "update_stored_check";
 
+/// What ends the name of a guard refusing the roles that only read its table.
+const READ_ONLY_CHECK: &str = "read_only_check";
+
+/// What ends the name of a guard refusing the roles that lack one privilege
+/// and hold another.
+const PRIVILEGE_CHECK: &str = "privilege_check";
+
 pub(super) fn generated_object_name(name: &str) -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(quoted_ident(name))])
 }
@@ -4551,52 +4559,150 @@ fn forwarding_view_triggers<DB: sql_traits::traits::DatabaseLike>(
     ])
 }
 
-/// The guards refusing every write of `readers`, the roles only reading a
-/// table, that reaches its backing table, unless it is exempt, a definer body
-/// runs it, whose writes are held to its owner's privileges, or a foreign key
-/// action or a `TRUNCATE` runs it.
+/// The guards refusing each write reaching the backing table to the roles
+/// `grants` gives no privilege for it, unless the write is exempt, a definer
+/// body runs it, whose writes are held to its owner's privileges, a foreign
+/// key action or a `TRUNCATE` runs it, or it is the `UPDATE` standing for what
+/// a `BEFORE` trigger assigns to `NEW`.
 ///
 /// # Errors
 ///
 /// Fails as [`super::definer::and_system_frames`] does.
-fn generate_readonly_backing_guard_sql<DB: sql_traits::traits::DatabaseLike>(
+fn generate_privilege_guard_sql<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    readers: &RoleSet,
+    grants: &RoleTable,
 ) -> Result<Vec<Statement>, Error> {
-    if readers.is_none() || options.get_rls_exemption_function().is_none() {
+    let refused = [
+        ("insert", TriggerEvent::Insert, grants.insert_refused()),
+        ("update", TriggerEvent::Update(Vec::new()), grants.update_refused()),
+        ("delete", TriggerEvent::Delete, grants.delete_refused()),
+    ];
+    if options.get_rls_exemption_function().is_none()
+        || refused.iter().all(|(_, _, roles)| roles.is_none())
+    {
         return Ok(Vec::new());
     }
     let ctx = RlsTriggerContext::new(table, options);
-    // The guards holding the other roles to the policies keep the plain name.
-    let guard = if readers.is_every() { "check" } else { "read_only_check" };
-    let condition = write_guard_condition_expr(for_roles(readers, None, options), options);
-    let message = read_only(ctx.table_name);
+    let readers = grants.read_only_roles();
     let owners = super::definer::and_system_frames(
         super::definer::definer_owners(schema, options)?,
         table,
         schema,
         options,
     )?;
-    Ok([
-        ("insert", sqlparser::ast::TriggerEvent::Insert),
-        ("update", sqlparser::ast::TriggerEvent::Update(Vec::new())),
-        ("delete", sqlparser::ast::TriggerEvent::Delete),
-    ]
-    .into_iter()
-    .map(|(verb, event)| {
-        backing_abort_trigger(
-            &format!("{}_{verb}_{guard}", ctx.inner_table_name),
-            &ctx.inner_table_name,
-            TriggerPeriod::Before,
-            event,
-            condition.clone(),
-            &owners,
-            &message,
-        )
-    })
-    .collect())
+    let assigned = outside_maintenance(table, schema, options)?;
+    let mut guards = Vec::new();
+    for (verb, event, refused) in refused {
+        let partial = refused.without(&readers);
+        for (roles, guard, message) in [
+            (&readers, READ_ONLY_CHECK, read_only(ctx.table_name)),
+            (&partial, PRIVILEGE_CHECK, permission_denied(ctx.table_name)),
+        ] {
+            if roles.is_none() {
+                continue;
+            }
+            let caller = assigned.clone().filter(|_| matches!(event, TriggerEvent::Update(_)));
+            guards.push(backing_abort_trigger(
+                &format!("{}_{verb}_{guard}", ctx.inner_table_name),
+                &ctx.inner_table_name,
+                TriggerPeriod::Before,
+                event.clone(),
+                write_guard_condition_expr(for_roles(roles, caller, options), options),
+                &owners,
+                &message,
+            ));
+        }
+    }
+    Ok(guards)
+}
+
+/// The condition holding unless an `UPDATE` of `table` stands for what a
+/// `BEFORE` trigger assigns to `NEW`, which PostgreSQL asks no privilege for,
+/// `None` where no trigger assigns it.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+pub(super) fn outside_maintenance<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Expr>, Error> {
+    let maintained = [MaintainedEvent::Insert, MaintainedEvent::Update]
+        .into_iter()
+        .any(|event| maintains(table, schema, options, event));
+    if !maintained {
+        return Ok(None);
+    }
+    let stored = stored_table_name(table);
+    let identity = super::reentry::row_identity(&stored, schema)?;
+    Ok(Some(super::reentry::unmarked(&super::reentry::marker_table(&stored), "OLD", identity)))
+}
+
+/// Has every `BEFORE` trigger of `statements` on a backing table raise what
+/// its privilege guards refuse ahead of its own body, as PostgreSQL checks
+/// privileges before policies and constraints.
+///
+/// SQLite fires the `TEMP` triggers of a table outside `temp` in the order of
+/// a hash table of their names, which depends on every other `TEMP` trigger of
+/// the connection, so no order of creation puts the guards first.
+pub(super) fn refuse_privileges_first(statements: &mut [Statement]) {
+    let refusals: Vec<(String, TriggerEvent, Statement)> = statements
+        .iter()
+        .filter_map(|statement| {
+            let Statement::CreateTrigger(guard) = statement else { return None };
+            if !refuses_privilege(guard) {
+                return None;
+            }
+            let Some(ConditionalStatements::BeginEnd(body)) = &guard.statements else {
+                return None;
+            };
+            let mut raise = body.statements.first()?.clone();
+            if let Statement::Query(query) = &mut raise
+                && let SetExpr::Select(select) = &mut *query.body
+            {
+                select.selection.clone_from(&guard.condition);
+            }
+            let event = guard.events.first()?.clone();
+            Some((emitted_namespace::key(&guard.table_name), event, raise))
+        })
+        .collect();
+    if refusals.is_empty() {
+        return;
+    }
+    for statement in statements {
+        let Statement::CreateTrigger(trigger) = statement else { continue };
+        if trigger.period != Some(TriggerPeriod::Before) || refuses_privilege(trigger) {
+            continue;
+        }
+        let table = emitted_namespace::key(&trigger.table_name);
+        let refused = refusals.iter().filter(|(guarded, event, _)| {
+            *guarded == table
+                && trigger
+                    .events
+                    .iter()
+                    .any(|fired| core::mem::discriminant(fired) == core::mem::discriminant(event))
+        });
+        if let Some(ConditionalStatements::BeginEnd(body)) = &mut trigger.statements {
+            body.statements.splice(0..0, refused.map(|(_, _, raise)| raise.clone()));
+        }
+    }
+}
+
+/// Whether `trigger` is a guard [`generate_privilege_guard_sql`] builds.
+fn refuses_privilege(trigger: &CreateTrigger) -> bool {
+    emitted_namespace::key(&trigger.name)
+        .strip_prefix(&emitted_namespace::key(&trigger.table_name))
+        .is_some_and(|rest| {
+            ["insert", "update", "delete"].into_iter().any(|verb| {
+                rest.strip_prefix('_')
+                    .and_then(|rest| rest.strip_prefix(verb))
+                    .and_then(|rest| rest.strip_prefix('_'))
+                    .is_some_and(|guard| guard == READ_ONLY_CHECK || guard == PRIVILEGE_CHECK)
+            })
+        })
 }
 
 /// Generates the view standing for a table with a backing table, its write
@@ -4642,10 +4748,9 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         emit,
     )?);
 
-    let readers = grants.read_only_roles();
-    if readers.is_every() {
+    if grants.is_read_only() {
         statements.extend(generate_readonly_view_trigger_sql(table, schema, options, emit)?);
-        statements.extend(generate_readonly_backing_guard_sql(table, schema, options, &readers)?);
+        statements.extend(generate_privilege_guard_sql(table, schema, options, grants)?);
     } else {
         statements.extend(generate_insert_trigger_sql(table, schema, options, grants, emit)?);
 
@@ -4658,7 +4763,7 @@ pub(crate) fn generate_view_statements<DB: sql_traits::traits::DatabaseLike>(
         if let Some(check) = generate_delete_check_trigger_sql(table, schema, options, emit)? {
             statements.push(check);
         }
-        statements.extend(generate_readonly_backing_guard_sql(table, schema, options, &readers)?);
+        statements.extend(generate_privilege_guard_sql(table, schema, options, grants)?);
 
         statements.extend(generate_update_trigger_sql(table, schema, options, grants, emit)?);
         statements.push(generate_delete_trigger_sql(table, schema, options, grants, emit)?);
