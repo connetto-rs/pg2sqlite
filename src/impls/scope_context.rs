@@ -41,8 +41,8 @@ use crate::{
     impls::{
         expr_helpers::{is_comparison, map_expr_children},
         expression_type::{
-            UNKNOWN, argument_type_names, call_type_name, common_type, parse_type_name,
-            query_output_type_name, type_name,
+            UNKNOWN, argument_type_names, arms_common_type, call_type_name, common_type,
+            owned_type_name, parse_type_name, type_name,
         },
         function_helpers::{
             number_literal, plain_catalog_function_args, query_projection, string_literal,
@@ -52,7 +52,7 @@ use crate::{
         server_settings::readable_by_every_role,
         session_variable::{self, SessionRead},
         shared_helpers::{
-            declared_in_scope, equal_values, function_arg_expr, is_bound_parameter,
+            declared_in_scope, equal_values, function_arg_expr, held_scale, is_bound_parameter,
             minor_unit_scale, numeric_literal_value, numeric_scale, query_output,
             referenced_column_name, scalar_query_declared, scale_of, scope_declines_column,
             variable_declaration,
@@ -522,6 +522,72 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
         );
     }
 
+    /// Types each number of `operands` held in minor units as the widest float
+    /// among them, which PostgreSQL converts a `numeric` beside a float to.
+    fn floated(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
+        let mut float = None;
+        for operand in operands.clone() {
+            match self.settled_type(operand) {
+                Some(BuiltinType::DoublePrecision) => float = Some(DataType::DoublePrecision),
+                Some(BuiltinType::Real) if float.is_none() => float = Some(DataType::Real),
+                _ => {}
+            }
+        }
+        let Some(float) = float else { return };
+        let held: Vec<(&Expr, DataType)> = operands
+            .filter(|operand| matches!(self.settled_type(operand), Some(BuiltinType::Numeric(_))))
+            .filter(|operand| held_scale(operand, self.schema, self.options).is_some())
+            .map(|operand| (operand, float.clone()))
+            .collect();
+        self.typed.extend(held);
+    }
+
+    /// The scale of the minor units the rows of `query` hold at `position`,
+    /// where `field` they are compared with is a float. `None` where the rows
+    /// are no `numeric` or hold plain values.
+    ///
+    /// # Errors
+    ///
+    /// Refuses `numeric` rows of no single scale.
+    fn rows_scale_beside_float(
+        &self,
+        field: &Expr,
+        query: &Query,
+        position: usize,
+    ) -> Result<Option<u32>, Error> {
+        let Self { schema, options, .. } = *self;
+        if !is_float(self.type_of(field))
+            || !matches!(
+                query_output_type(query, position, schema, options),
+                Some(BuiltinType::Numeric(_))
+            )
+        {
+            return Ok(None);
+        }
+        let scale = query_output(
+            query,
+            position,
+            schema,
+            options,
+            |column| Some(minor_unit_scale(column.data_type(), schema).unwrap_or(0)),
+            |expression, schema, options| {
+                Ok(Some(held_scale(expression, schema, options).unwrap_or(0)))
+            },
+            &|_, arms: Vec<Option<u32>>| {
+                let mut arms = arms.into_iter();
+                let first = arms.next()??;
+                arms.all(|arm| arm == Some(first)).then_some(first)
+            },
+        )?;
+        let Some(scale) = scale else {
+            return Err(Error::forward_refusal(format!(
+                "the scale of the NUMERIC rows of ({query}) compared with `{field}` is not \
+                 settled. Cast the column the subquery answers to DOUBLE PRECISION."
+            )));
+        };
+        Ok((scale > 0).then_some(scale))
+    }
+
     /// The form of `field`, that of the rows of `query` at `position` it is
     /// compared with, and the scale both are compared at. `None` where neither
     /// is held in minor units.
@@ -611,7 +677,8 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
         self.settled(subject, others);
         let operands = core::iter::once(subject).chain(others.iter().copied());
         self.widened(operands.clone());
-        self.scaled(operands);
+        self.scaled(operands.clone());
+        self.floated(operands);
     }
 
     /// Types each untyped operand among `subject` and `others` as the operand
@@ -655,6 +722,11 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
             {
                 self.typed.push((field, data_type));
             }
+            if is_float(query_output_type(query, position, self.schema, self.options))
+                && held_scale(field, self.schema, self.options).is_some()
+            {
+                self.typed.push((field, DataType::DoublePrecision));
+            }
             // The rows' own conversion raises the refusal.
             if let Ok(Some((form, _, scale))) = self.scale_beside_rows(field, query, position)
                 && form.and_then(|form| form.held) != Some(scale)
@@ -667,7 +739,8 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
     /// Reads `operands` brought to the one type PostgreSQL joins them into.
     fn joined(&mut self, operands: impl Iterator<Item = &'e Expr> + Clone) {
         self.settled_together(operands.clone());
-        self.widened(operands);
+        self.widened(operands.clone());
+        self.floated(operands);
     }
 
     /// Types each untyped operand of `operands` as the one type the others
@@ -799,7 +872,22 @@ fn query_output_type<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Option<BuiltinType> {
-    let name = query_output_type_name(query, position, schema, options).ok().flatten()?;
+    let name = query_output(
+        query,
+        position,
+        schema,
+        options,
+        |column| Some(crate::impls::expression_type::declared_type_name(column, schema)),
+        |expression, schema, options| {
+            // Arithmetic has a type only the evaluator settles.
+            Ok(owned_type_name(expression, schema, options)?.or_else(|| {
+                base_builtin_type(expression, schema, options).map(|ty| ty.to_string())
+            }))
+        },
+        &arms_common_type(schema),
+    )
+    .ok()
+    .flatten()?;
     Some(builtin_type(&parse_type_name(&name)?)?.pg_type())
 }
 
@@ -849,6 +937,11 @@ impl NumberForm {
     }
 }
 
+/// Whether `ty` is a float, which the replica holds as a REAL.
+pub(crate) fn is_float(ty: Option<BuiltinType>) -> bool {
+    matches!(ty, Some(BuiltinType::Real | BuiltinType::DoublePrecision))
+}
+
 /// Whether a value of `ty` compares with a `numeric` as one.
 fn is_number(ty: BuiltinType) -> bool {
     matches!(
@@ -885,6 +978,8 @@ pub(crate) enum RowConversion {
     /// A number to minor units of `scale`, from those of `held` or from a plain
     /// decimal.
     MinorUnits { held: Option<u32>, scale: u32 },
+    /// A number held in minor units of `held` to a float.
+    Float { held: u32 },
 }
 
 /// For each field of `subject`, compared with the rows of `query`, the
@@ -917,6 +1012,9 @@ pub(crate) fn converted_rows<DB: sql_traits::traits::DatabaseLike>(
         .map(|(position, field)| {
             if let Some(conversion) = temporal(position, field) {
                 return Ok(Some(conversion));
+            }
+            if let Some(held) = operands.rows_scale_beside_float(field, query, position)? {
+                return Ok(Some(RowConversion::Float { held }));
             }
             Ok(operands.scale_beside_rows(field, query, position)?.and_then(|(_, rows, scale)| {
                 (rows.held != Some(scale))

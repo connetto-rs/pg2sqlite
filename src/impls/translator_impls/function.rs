@@ -2573,10 +2573,17 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                 reject_over_on_scalar(&func)?;
                 let arguments = extract_exactly(&self.args, 2, "nullif")?;
                 // Two temporal types are compared in the wider one, and the
-                // answer stays in the first operand's own.
-                if let [Some(first), Some(second)] =
-                    [arguments[0], arguments[1]].map(|side| temporal_kind_of(side, schema, options))
-                    && first != second
+                // answer stays in the first operand's own. A number beside a
+                // float is compared and answered as a float.
+                let kinds = [arguments[0], arguments[1]]
+                    .map(|side| temporal_kind_of(side, schema, options));
+                if matches!(kinds, [Some(first), Some(second)] if first != second)
+                    || super::expr::minor_units_beside_float(
+                        arguments[0],
+                        arguments[1],
+                        schema,
+                        options,
+                    )
                 {
                     if !is_replayable(arguments[0], options) {
                         return Err(reject_duplicated_operand("nullif", arguments[0]));
@@ -2592,7 +2599,7 @@ impl crate::traits::translator::TranslatorWithContext for Function {
                     return Ok(case_when(
                         equal,
                         Expr::Value(Value::Null.with_empty_span()),
-                        Some(arguments[0].translate_with_warnings(schema, options, emit)?),
+                        Some(super::expr::translate_as_value(arguments[0], schema, options, emit)?),
                     ));
                 }
                 let storage = arguments
