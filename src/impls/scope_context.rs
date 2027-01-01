@@ -564,7 +564,7 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
         {
             return Ok(None);
         }
-        let scale = query_output(
+        let Ok(Some(scale)) = query_output(
             query,
             position,
             schema,
@@ -578,8 +578,7 @@ impl<'e, DB: sql_traits::traits::DatabaseLike> OperandTypes<'e, '_, '_, '_, DB> 
                 let first = arms.next()??;
                 arms.all(|arm| arm == Some(first)).then_some(first)
             },
-        )?;
-        let Some(scale) = scale else {
+        ) else {
             return Err(Error::forward_refusal(format!(
                 "the scale of the NUMERIC rows of ({query}) compared with `{field}` is not \
                  settled. Cast the column the subquery answers to DOUBLE PRECISION."

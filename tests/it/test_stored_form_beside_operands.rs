@@ -473,6 +473,7 @@ fn numbers_of_no_common_scale_are_refused() {
     for (condition, refusal) in [
         ("n IN (SELECT 1.5 UNION ALL SELECT n FROM seen)", "is not settled"),
         ("f IN (SELECT 1.5 UNION ALL SELECT n FROM seen)", "is not settled"),
+        ("f = ANY ((ARRAY[n, 3])::_float8)", "_float8 has no SQLite equivalent"),
         ("n = (SELECT 1.0000000000000000001)", "at scale 19"),
         ("(id, n) = (1, 1.0000000000000000001)", "NUMERIC(18,19)"),
         ("(id, n) = (1, 'NaN')", "NUMERIC"),
