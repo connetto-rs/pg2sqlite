@@ -3472,16 +3472,9 @@ fn volatile_call<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    match walk_expressions(node, |inner| {
-        let Expr::Function(function) = inner else {
-            return ControlFlow::Continue(());
-        };
-        let helper = match crate::impls::translator_impls::sql_helper::declared_helper(
-            function, schema, options,
-        ) {
-            Ok(helper) => helper,
-            Err(error) => return ControlFlow::Break(Err(error)),
-        };
+    crate::impls::call_scope::find_call_in_scope(node, schema, options, |function, options| {
+        let helper =
+            crate::impls::translator_impls::sql_helper::declared_helper(function, schema, options)?;
         let volatile = helper.map_or_else(
             || {
                 function_name(function)
@@ -3489,29 +3482,19 @@ fn volatile_call<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
             },
             |helper| helper.volatility() == sqlparser::ast::FunctionBehavior::Volatile,
         );
-        if !volatile
-            && helper.is_some_and(|helper| helper.stored_language().as_deref() == Some("sql"))
-        {
-            let expanded = match crate::impls::translator_impls::sql_helper::inlined_calls(
-                inner, schema, options,
-            ) {
-                Ok(expanded) => expanded,
-                Err(error) => return ControlFlow::Break(Err(error)),
-            };
-            match volatile_call(&expanded, schema, options) {
-                Ok(None) => {}
-                result => return ControlFlow::Break(result),
-            }
-        }
         if volatile {
-            ControlFlow::Break(Ok(Some(function.name.to_string())))
-        } else {
-            ControlFlow::Continue(())
+            return Ok(Some(function.name.to_string()));
         }
-    }) {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => Ok(None),
-    }
+        if helper.is_some_and(|helper| helper.stored_language().as_deref() == Some("sql")) {
+            let expanded = crate::impls::translator_impls::sql_helper::inlined_calls(
+                &Expr::Function(function.clone()),
+                schema,
+                options,
+            )?;
+            return volatile_call(&expanded, schema, options);
+        }
+        Ok(None)
+    })
 }
 
 /// Recognizes the source UUID generators by their unqualified names.

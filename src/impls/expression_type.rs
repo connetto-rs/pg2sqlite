@@ -154,18 +154,17 @@ fn json_operator_type<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<&'static str>, Error> {
-    if matches!(op, BinaryOperator::LongArrow | BinaryOperator::HashLongArrow) {
-        return Ok(Some("TEXT"));
-    }
-    let path = matches!(op, BinaryOperator::Arrow | BinaryOperator::HashArrow);
-    if !path && !matches!(op, BinaryOperator::HashMinus) {
-        return Ok(None);
-    }
+    let over_json = match op {
+        BinaryOperator::LongArrow | BinaryOperator::HashLongArrow => return Ok(Some("text")),
+        BinaryOperator::Arrow | BinaryOperator::HashArrow => Some("json"),
+        BinaryOperator::HashMinus => None,
+        _ => return Ok(None),
+    };
     let Some(left_type) = type_name(left, schema, options)? else { return Ok(None) };
     Ok(if left_type.eq_ignore_ascii_case("jsonb") {
         Some("jsonb")
-    } else if path && left_type.eq_ignore_ascii_case("json") {
-        Some("json")
+    } else if left_type.eq_ignore_ascii_case("json") {
+        over_json
     } else {
         None
     })

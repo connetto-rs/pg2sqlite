@@ -831,8 +831,8 @@ fn ordinality_column<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// Runs `inspect` over the output scope of `query`, recorded, built from the
-/// enclosing statement, or built from `query` alone when the statement holds
-/// only the expression `query` was copied from.
+/// enclosing statement, or built from `query` and the `WITH` clauses around it
+/// when no enclosing statement holds `query` itself.
 fn with_output_scope<R, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
     schema: &DB,
@@ -842,42 +842,56 @@ fn with_output_scope<R, DB: sql_traits::traits::DatabaseLike>(
     if let Some(scope) = options.query_scope(query) {
         return inspect(Some(scope));
     }
-    let graph = ColumnScope::from_query(
-        options.original_query().unwrap_or(query),
-        schema,
-        sql_traits::structs::IdentifierCase::AsWritten,
-    )?;
-    if let Some(scope) = graph.scope_for_query(query) {
-        return inspect(Some(scope));
+    if let Some(original) = options.original_query() {
+        let graph = ColumnScope::from_query(
+            original,
+            schema,
+            sql_traits::structs::IdentifierCase::AsWritten,
+        )?;
+        if let Some(scope) = graph.scope_for_query(query) {
+            return inspect(Some(scope));
+        }
     }
-    // The translation rewrote a copy of the expression holding `query`.
+    with_enclosed_scope(query, schema, options, |graph, query| {
+        inspect(graph.scope_for_query(query))
+    })
+}
+
+/// Runs `inspect` over the scopes of `query` built inside each `WITH` clause
+/// `options` encloses it in, and over the copy of `query` they record.
+pub(crate) fn with_enclosed_scope<R, DB: sql_traits::traits::DatabaseLike>(
+    query: &Query,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    inspect: impl for<'g> FnOnce(&'g ColumnScope<'g, 'g, DB>, &'g Query) -> Result<R, Error>,
+) -> Result<R, Error> {
     let enclosed = within_with_clauses(query, options);
     let graph =
         ColumnScope::from_query(&enclosed, schema, sql_traits::structs::IdentifierCase::AsWritten)?;
-    let mut copy = &enclosed;
+    let mut copy = enclosed.as_ref();
     while copy != query
         && let SetExpr::Query(inner) = copy.body.as_ref()
     {
         copy = inner;
     }
-    inspect(graph.scope_for_query(copy))
+    inspect(&graph, copy)
 }
 
-/// A copy of `query` inside each `WITH` clause `options` encloses it in.
-fn within_with_clauses<DB: sql_traits::traits::DatabaseLike>(
-    query: &Query,
+/// `query` inside each `WITH` clause `options` encloses it in.
+fn within_with_clauses<'q, DB: sql_traits::traits::DatabaseLike>(
+    query: &'q Query,
     options: &crate::options::TranslationContext<'_, DB>,
-) -> Query {
+) -> Cow<'q, Query> {
     let mut previous: Option<&With> = None;
-    options.cte_clauses().fold(query.clone(), |enclosed, with| {
+    options.cte_clauses().fold(Cow::Borrowed(query), |enclosed, with| {
         // A context inherits the clause of the one it was derived from.
         if previous.replace(with).is_some_and(|last| core::ptr::eq(last, with)) {
             return enclosed;
         }
-        crate::impls::query_builder::make_query(
+        Cow::Owned(crate::impls::query_builder::make_query(
             Some(with.clone()),
-            SetExpr::Query(Box::new(enclosed)),
-        )
+            SetExpr::Query(Box::new(enclosed.into_owned())),
+        ))
     })
 }
 

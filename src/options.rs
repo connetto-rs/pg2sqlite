@@ -905,6 +905,16 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.into_context(self.scope, self.outer)
     }
 
+    /// A context inside a query of this one declaring the CTE clause `with`.
+    pub(crate) fn enclosed_in_cte_clause<'s>(
+        &'s self,
+        with: &'s sqlparser::ast::With,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.with = Some(with);
+        fields.into_context(None, Some(self))
+    }
+
     /// The same context translating the expressions of `declaration`.
     pub(crate) fn with_declaration<'s>(
         &'s self,

@@ -16,18 +16,18 @@ use crate::helpers::{
 
 const SCHEMA: &str = "
 CREATE DOMAIN holder_id AS UUID;
-CREATE TABLE ids (id INTEGER PRIMARY KEY, u UUID, v UUID, d holder_id, label TEXT);
+CREATE TABLE ids (id INTEGER PRIMARY KEY, u UUID, v UUID, d holder_id, label TEXT, val JSONB);
 CREATE FUNCTION same_holder(a UUID, b UUID) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$ SELECT a = b $$;
 CREATE FUNCTION either_holder(a UUID, b UUID) RETURNS UUID LANGUAGE sql STABLE AS $$ SELECT coalesce(a, b) $$;
 ";
 
-const SEEDS: &str = "
-INSERT INTO ids VALUES (1, '00112233-4455-6677-8899-aabbccddeeff', 'ffffffff-ffff-ffff-ffff-ffffffffffff', '22112233-4455-6677-8899-aabbccddeeff', '{32112233-4455-6677-8899-AABBCCDDEEFF}');
-INSERT INTO ids VALUES (2, NULL, '12112233-4455-6677-8899-aabbccddeeff', NULL, NULL);
-";
+const SEEDS: &str = r#"
+INSERT INTO ids VALUES (1, '00112233-4455-6677-8899-aabbccddeeff', 'ffffffff-ffff-ffff-ffff-ffffffffffff', '22112233-4455-6677-8899-aabbccddeeff', '{32112233-4455-6677-8899-AABBCCDDEEFF}', '{"k": "42112233-4455-6677-8899-aabbccddeeff"}');
+INSERT INTO ids VALUES (2, NULL, '12112233-4455-6677-8899-aabbccddeeff', NULL, NULL, NULL);
+"#;
 
 /// Operands PostgreSQL types as `uuid`, then operands it types as text.
-const PROBES: [&str; 34] = [
+const PROBES: [&str; 36] = [
     "coalesce(u, v)::uuid",
     "(coalesce(u, v))::uuid",
     "coalesce(u, '99999999-9999-9999-9999-99999999999a')::uuid",
@@ -60,6 +60,8 @@ const PROBES: [&str; 34] = [
     "coalesce('99999999-9999-9999-9999-99999999999a', NULL)::uuid",
     "(jsonb_build_object('k', label) ->> 'k')::uuid",
     "(jsonb_build_object('k', coalesce(u, v)) #>> '{k}')::uuid",
+    "(val ->> 'k')::uuid",
+    "(SELECT (e.value ->> 'k')::uuid FROM jsonb_array_elements('[{\"k\": \"52112233-4455-6677-8899-aabbccddeeff\"}]'::jsonb) AS e(value))",
     "(SELECT c.x::uuid FROM (SELECT i.label AS x FROM ids i WHERE i.id = 1 UNION ALL SELECT '99999999-9999-9999-9999-99999999999a' WHERE false) c)",
     "(SELECT c.x::uuid FROM (VALUES ('99999999-9999-9999-9999-99999999999a')) c(x))",
 ];

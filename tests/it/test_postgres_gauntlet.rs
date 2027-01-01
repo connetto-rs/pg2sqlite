@@ -203,6 +203,9 @@ mod parity_trigger_body_statements;
 #[path = "gauntlet/parity_perform_helpers.rs"]
 mod parity_perform_helpers;
 
+#[path = "gauntlet/parity_body_query_calls.rs"]
+mod parity_body_query_calls;
+
 #[path = "gauntlet/parity_jsonb.rs"]
 mod parity_jsonb;
 
@@ -237,6 +240,9 @@ mod parity_assigned_keys;
 
 #[path = "gauntlet/parity_returned_assignments.rs"]
 mod parity_returned_assignments;
+
+#[path = "gauntlet/parity_remainder.rs"]
+mod parity_remainder;
 
 #[path = "gauntlet/parity_overlaps.rs"]
 mod parity_overlaps;

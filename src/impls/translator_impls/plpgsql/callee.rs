@@ -13,7 +13,7 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     traits::{FunctionLike, RoleLike},
-    utils::walk::{Walk, walk_expressions, walk_expressions_mut, walk_relations},
+    utils::walk::{Walk, walk_expressions_mut, walk_relations},
 };
 use sqlparser::{
     ast::{
@@ -35,6 +35,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        call_scope::find_call_in_scope,
         object_name::target_object_name,
         translator_impls::{
             definer,
@@ -674,18 +675,9 @@ fn first_helper_call<N: Walk, DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Option<ObjectName>, Error> {
-    let flow = walk_expressions(node, |expr| {
-        let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
-        match plpgsql_helper(call, schema, options) {
-            Ok(Some(_)) => ControlFlow::Break(Ok(call.name.clone())),
-            Ok(None) => ControlFlow::Continue(()),
-            Err(error) => ControlFlow::Break(Err(error)),
-        }
-    });
-    match flow {
-        ControlFlow::Break(found) => found.map(Some),
-        ControlFlow::Continue(()) => Ok(None),
-    }
+    find_call_in_scope(node, schema, options, |call, options| {
+        Ok(plpgsql_helper(call, schema, options)?.map(|_| call.name.clone()))
+    })
 }
 
 /// Refuses a PL/pgSQL helper `node` calls where PostgreSQL may skip the
