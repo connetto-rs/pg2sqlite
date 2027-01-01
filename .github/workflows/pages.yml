@@ -38,7 +38,7 @@ jobs:
           cache-targets: false
 
       - name: Install dioxus-cli
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           # A floating dx can diverge from the dioxus library and break the
           # build, so the CLI is pinned to a version tested against it. No
@@ -47,7 +47,7 @@ jobs:
           tool: dioxus-cli@0.7.9
 
       - name: Install wasm-bindgen-cli
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: wasm-bindgen-cli
 
@@ -73,7 +73,7 @@ jobs:
 
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/main'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: _site
 
