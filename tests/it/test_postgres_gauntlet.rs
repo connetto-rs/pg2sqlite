@@ -259,6 +259,9 @@ mod parity_self_referencing_keys;
 #[path = "gauntlet/parity_statement_audit_triggers.rs"]
 mod parity_statement_audit_triggers;
 
+#[path = "gauntlet/parity_trigger_arguments.rs"]
+mod parity_trigger_arguments;
+
 #[path = "gauntlet/parity_runtime_refusals.rs"]
 mod parity_runtime_refusals;
 

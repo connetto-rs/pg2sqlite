@@ -109,6 +109,7 @@ pub(super) fn maintenance_facts(trigger: &CreateTrigger) -> super::plpgsql::Trig
         events: trigger.events.clone(),
         table: crate::impls::object_name::last_ident(&trigger.table_name)
             .map(|ident| ident.value.clone()),
+        arguments: trigger.exec_body.as_ref().and_then(|body| body.func_desc.args.clone()),
         maintenance_refusal: None,
         period: trigger.period,
         skip_clears: None,
@@ -525,6 +526,7 @@ fn generate_standard_trigger_body<DB: sql_traits::traits::DatabaseLike>(
     let facts = super::plpgsql::TriggerFacts {
         events: part.events.to_vec(),
         table: crate::impls::object_name::last_ident(table_name).map(|ident| ident.value.clone()),
+        arguments: exec_body.func_desc.args.clone(),
         maintenance_refusal: refusal.map(|refusal| (function_name.to_string(), refusal.clone())),
         period: part.period,
         skip_clears: part.skip_clears.clone(),
