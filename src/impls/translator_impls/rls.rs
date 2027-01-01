@@ -4655,15 +4655,17 @@ pub(super) fn outside_maintenance<DB: sql_traits::traits::DatabaseLike>(
 pub(super) fn refuse_privileges_first(statements: &mut [Statement]) -> Result<(), Error> {
     let mut refusals = Vec::new();
     for statement in statements.iter() {
-        let Statement::CreateTrigger(guard) = statement else { continue };
+        let Statement::CreateTrigger(guard @ CreateTrigger { condition: Some(condition), .. }) =
+            statement
+        else {
+            continue;
+        };
         if !refuses_privilege(guard) {
             continue;
         }
         let mut body = guard.statements().to_vec();
-        if let Some(condition) = &guard.condition {
-            for raise in &mut body {
-                inject_condition_into_dml_statement(raise, condition.clone())?;
-            }
+        for raise in &mut body {
+            inject_condition_into_dml_statement(raise, condition.clone())?;
         }
         refusals.push((emitted_namespace::key(&guard.table_name), guard.events.clone(), body));
     }
