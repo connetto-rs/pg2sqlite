@@ -71,6 +71,7 @@ use crate::{
     impls::{
         batch_cache::{ExpansionKey, KeptExpansion, Returned, address},
         bind_once::is_atomic,
+        call_scope::rewrite_calls_in_scope,
         expr_helpers::is_null,
         object_name::{
             diagnostic_function_name, last_ident, resolve_translation_table, same_identifier,
@@ -1238,32 +1239,24 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Inliner<'s, '_, DB> {
     /// Expands every call `body` makes to a declared function, running as
     /// `role`.
     fn expand(&mut self, body: &mut Expr, role: Option<ActionOwner<'s, DB>>) -> Result<(), Error> {
-        let flow = walk_expressions_mut(body, |expr| {
-            let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
-            let expanded = declared_helper(call, self.schema, self.options).and_then(|helper| {
-                match helper {
-                    Some(helper)
-                        if !written_in_sql(helper) || (self.keep_sets && helper.returns_set()) =>
-                    {
-                        Ok(None)
-                    }
-                    Some(helper) => self.place(call, helper, role),
-                    None => Ok(None),
-                }
-            });
-            match expanded {
-                Ok(Some(expanded)) => {
-                    *expr = expanded;
-                    ControlFlow::Continue(())
-                }
-                Ok(None) => ControlFlow::Continue(()),
-                Err(error) => ControlFlow::Break(error),
-            }
-        });
-        match flow {
-            ControlFlow::Continue(()) => Ok(()),
-            ControlFlow::Break(error) => Err(error),
-        }
+        let (schema, keep_sets) = (self.schema, self.keep_sets);
+        rewrite_calls_in_scope(body, schema, self.options, |call, options| {
+            let Some(helper) = declared_helper(call, schema, options)?
+                .filter(|helper| written_in_sql(*helper) && !(keep_sets && helper.returns_set()))
+            else {
+                return Ok(None);
+            };
+            let mut inliner = Inliner {
+                schema,
+                options,
+                expanding: self.expanding.clone(),
+                keep_sets,
+                left_reading: false,
+            };
+            let placed = inliner.place(call, helper, role)?;
+            self.left_reading |= inliner.left_reading;
+            Ok(placed)
+        })
     }
 
     /// Qualifies each unqualified call `body` makes that the function's own
