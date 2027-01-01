@@ -1,5 +1,6 @@
 //! `%` is the remainder of two numbers on both engines, and is refused over
-//! the operands PostgreSQL resolves to another operator.
+//! the operands PostgreSQL resolves to another operator. So is `<->` over
+//! texts, which SQLite would read as the distance of two vectors.
 
 use diesel::{
     prelude::*,
@@ -132,4 +133,23 @@ fn a_remainder_of_untyped_parameters_is_refused() {
         .sql(&format!("{SCHEMA}SELECT id FROM items WHERE id % $1 = 0;"))
         .and_then(|batch| batch.translate_to_sql(&Pg2SqliteOptions::default()))
         .expect("a parameter beside an integer is an integer");
+}
+
+#[test]
+fn a_distance_of_texts_is_refused() {
+    for distance in [
+        "name <-> 'rhyzome'",
+        "'rhyzome' <-> name",
+        "name <-> code",
+        "fixed <-> 'rhyzome'",
+        "tag <-> 'rhyzome'",
+        "'[1,2]'::text <-> '[1,5]'",
+        "'rhizome' <-> 'rhyzome'",
+        "(doc ->> 'k') <-> 'rhyzome'",
+        "(SELECT max(i.code) FROM items i) <-> 'rhyzome'",
+    ] {
+        let error = translated(&format!("{SCHEMA}SELECT id FROM items ORDER BY {distance};"))
+            .expect_err(distance);
+        assert!(error.contains("operator over texts"), "{distance}: {error}");
+    }
 }
