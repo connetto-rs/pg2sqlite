@@ -81,6 +81,24 @@ fn steps_keep_the_firing_order_and_the_old_and_new_values() {
     assert_eq!(texts(&mut replica, "SELECT seen FROM log ORDER BY id"), expected);
 }
 
+/// The first trigger's body alone is larger than one program holds.
+#[test]
+fn a_first_member_filling_a_program_alone_runs_in_order() {
+    let long = "x".repeat(30_000);
+    let mut replica = loaded(&format!(
+        "CREATE TABLE items (id INT PRIMARY KEY);
+         CREATE TABLE log (id INTEGER PRIMARY KEY, seen TEXT);
+         CREATE FUNCTION log_long() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log (seen) VALUES ('{long}'); RETURN NULL; END $$;
+         CREATE FUNCTION log_short() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log (seen) VALUES ('short'); RETURN NULL; END $$;
+         CREATE TRIGGER a_long AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION log_long();
+         CREATE TRIGGER b_short AFTER INSERT ON items FOR EACH ROW EXECUTE FUNCTION log_short();"
+    ));
+    replica.batch_execute("INSERT INTO items VALUES (1)").expect("insert");
+    assert_eq!(texts(&mut replica, "SELECT seen FROM log ORDER BY id"), [long.as_str(), "short"]);
+}
+
 #[test]
 fn an_exception_in_a_step_undoes_the_statement() {
     let mut replica = loaded(&schema(OVERSIZED));
