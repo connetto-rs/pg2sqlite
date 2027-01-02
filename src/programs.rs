@@ -127,7 +127,7 @@ pub fn unprepared_programs<S: core::fmt::Display>(
             }
         }
     }
-    let mut writes: BTreeMap<(&str, String, Event), (String, Vec<String>)> = BTreeMap::new();
+    let mut writes: BTreeMap<(&str, String, Event), Fired> = BTreeMap::new();
     for (schema, trigger) in triggers {
         let Some(event) = trigger.sql.as_deref().and_then(Event::of) else {
             return Err(ProgramsError::UnreadTrigger {
@@ -146,14 +146,20 @@ pub fn unprepared_programs<S: core::fmt::Display>(
         } else {
             schema
         };
-        writes
-            .entry((target, relation, event))
-            .or_insert_with(|| (trigger.relation, Vec::new()))
-            .1
-            .push(trigger.name);
+        let raises = trigger.sql.as_deref().is_some_and(only_raises);
+        let write = writes.entry((target, relation, event)).or_insert_with(|| {
+            Fired { relation: trigger.relation, programs: Vec::new(), raising: true }
+        });
+        write.programs.push(trigger.name);
+        write.raising &= raises;
     }
     let mut unprepared = Vec::new();
-    for ((schema, _, event), (relation, programs)) in writes {
+    for ((schema, _, event), Fired { relation, programs, raising }) in writes {
+        // A write firing only raising triggers compiles nothing SQLite may
+        // refuse beyond the view it writes, if any, whose own read is prepared.
+        if raising {
+            continue;
+        }
         let target = format!("{}.{}", quoted(schema), quoted(&relation));
         let statement = match event {
             Event::Delete => format!("DELETE FROM {target}"),
@@ -266,6 +272,14 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// The triggers one write fires on `relation`, and whether they all only
+/// raise.
+struct Fired {
+    relation: String,
+    programs: Vec<String>,
+    raising: bool,
+}
+
 /// The write a trigger fires on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
@@ -293,8 +307,54 @@ impl Event {
     }
 }
 
+/// Whether the trigger `sql` fires under no `WHEN` condition and runs nothing
+/// but `SELECT RAISE(...)` with a literal message.
+fn only_raises(sql: &str) -> bool {
+    let Some(head) = sql.strip_prefix("CREATE TRIGGER ") else {
+        return false;
+    };
+    let mut tokens = Tokens { rest: head };
+    loop {
+        match tokens.next() {
+            Some(word) if word.eq_ignore_ascii_case("begin") => break,
+            Some(word) if !word.eq_ignore_ascii_case("when") => {}
+            _ => return false,
+        }
+    }
+    let mut raised = false;
+    loop {
+        match tokens.next() {
+            Some(word) if word.eq_ignore_ascii_case("end") => {
+                return raised && tokens.next().is_none();
+            }
+            Some(word) if word.eq_ignore_ascii_case("select") => {}
+            _ => return false,
+        }
+        let raise = tokens.next().is_some_and(|word| word.eq_ignore_ascii_case("raise"))
+            && tokens.next() == Some("(")
+            && tokens.next().is_some_and(|action| {
+                ["abort", "fail", "ignore", "rollback"]
+                    .iter()
+                    .any(|known| action.eq_ignore_ascii_case(known))
+            });
+        let closed = match tokens.next() {
+            Some(")") => true,
+            Some(",") => {
+                tokens.next().is_some_and(|message| message.starts_with('\''))
+                    && tokens.next() == Some(")")
+            }
+            _ => false,
+        };
+        if !(raise && closed && tokens.next() == Some(";")) {
+            return false;
+        }
+        raised = true;
+    }
+}
+
 /// The tokens of SQLite text, skipping whitespace and comments, a quoted
-/// identifier with its quotes so it never reads as a keyword.
+/// identifier with its quotes so it never reads as a keyword, and any other
+/// character outside a word on its own.
 struct Tokens<'s> {
     rest: &'s str,
 }
@@ -341,6 +401,7 @@ impl<'s> Tokens<'s> {
                             || !character.is_ascii())
                     })
                     .unwrap_or(self.rest.len())
+                    .max(1)
             }
         };
         let (token, rest) = self.rest.split_at(end);
