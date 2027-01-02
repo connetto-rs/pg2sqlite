@@ -303,6 +303,69 @@ fn reads_testing_a_returned_set_note_the_same_rows() {
     compare_found(apply_to_postgres(&fixture), sqlite);
 }
 
+mod drawn_schema {
+    diesel::table! {
+        draws (id) {
+            id -> Integer,
+        }
+    }
+    diesel::table! {
+        notes (id) {
+            id -> Integer,
+            first -> Nullable<Double>,
+            second -> Nullable<Double>,
+        }
+    }
+}
+
+/// A variable bound to a volatile value holds the one PostgreSQL drew, however
+/// often the body reads it.
+#[test]
+fn a_variable_read_twice_holds_one_drawn_value() {
+    use drawn_schema::{draws, notes};
+    for binding in [
+        "SELECT max(v) INTO x FROM drawn() AS d(v);",
+        "SELECT max(v) INTO x FROM through_drawn() AS d(v);",
+        "SELECT max(v) INTO x FROM drawn_rows;",
+        "SELECT max(v) INTO x FROM over_drawn_rows;",
+        "x := (SELECT max(v) FROM drawn() AS d(v));",
+        "x := (SELECT max(v) FROM drawn_rows);",
+    ] {
+        let fixture = format!(
+            "CREATE TABLE draws (id INTEGER PRIMARY KEY);
+             CREATE TABLE notes (id INTEGER PRIMARY KEY, first FLOAT8, second FLOAT8);
+             CREATE FUNCTION drawn() RETURNS SETOF FLOAT8 LANGUAGE sql STABLE
+               AS $$ SELECT random() FROM draws $$;
+             CREATE FUNCTION through_drawn() RETURNS SETOF FLOAT8 LANGUAGE sql STABLE
+               AS $$ SELECT v FROM drawn() AS d(v) $$;
+             CREATE VIEW drawn_rows AS SELECT random() AS v FROM draws;
+             CREATE VIEW over_drawn_rows AS SELECT v FROM drawn_rows;
+             CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE x FLOAT8;
+             BEGIN
+               {binding}
+               INSERT INTO notes VALUES (NEW.id, x, NULL);
+               UPDATE notes SET second = x WHERE id = NEW.id;
+               RETURN NULL;
+             END $$;
+             CREATE TRIGGER draws_note AFTER INSERT ON draws
+               FOR EACH ROW EXECUTE FUNCTION note();"
+        );
+        let mut postgres = apply_to_postgres(&fixture);
+        let mut sqlite = apply_to_sqlite(&fixture);
+        for id in 1..=3 {
+            let insert = diesel::insert_into(draws::table).values(draws::id.eq(id));
+            insert.execute(postgres.connection()).expect("insert on PostgreSQL");
+            insert.execute(&mut sqlite).expect("insert on SQLite");
+        }
+        let kept = notes::table
+            .filter(notes::first.is_not_null().and(notes::first.eq(notes::second)))
+            .count();
+        assert_eq!(kept.get_result(postgres.connection()), Ok(3), "PostgreSQL: {binding}");
+        assert_eq!(kept.get_result(&mut sqlite), Ok(3), "SQLite: {binding}");
+    }
+}
+
 mod lock_schema {
     diesel::table! {
         organizations (id) {

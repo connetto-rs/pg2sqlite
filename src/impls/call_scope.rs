@@ -9,18 +9,24 @@ use core::ops::ControlFlow;
 use sql_traits::{
     structs::{ColumnDefinitionScope, ColumnScope},
     traits::DatabaseLike,
-    utils::walk::{Walk, WalkMut, walk, walk_expressions, walk_mut},
+    utils::walk::{Walk, WalkMut, walk, walk_mut},
 };
-use sqlparser::ast::{Expr, Function, Query, Select, SetExpr, Visitor, VisitorMut, With};
+use sqlparser::ast::{
+    Expr, Function, Query, Select, SetExpr, TableFactor, TableFunctionArgs, Visitor, VisitorMut,
+    With,
+};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
-    errors::Error, impls::shared_helpers::with_enclosed_scope, options::TranslationContext,
+    errors::Error,
+    impls::{function_helpers::relation_function, shared_helpers::with_enclosed_scope},
+    options::TranslationContext,
 };
 
-/// The first answer `find` gives for a call `node` makes, a call before the
-/// calls among its arguments, each with the context of the query around it.
+/// The first answer `find` gives for a call `node` makes in an expression, a
+/// call before the calls among its arguments, each with the context of the
+/// query around it.
 ///
 /// # Errors
 ///
@@ -30,9 +36,34 @@ pub(crate) fn find_call_in_scope<N: Walk, B, DB: DatabaseLike>(
     node: &N,
     schema: &DB,
     options: &TranslationContext<'_, DB>,
+    find: impl FnMut(&Function, &TranslationContext<'_, DB>) -> Result<Option<B>, Error>,
+) -> Result<Option<B>, Error> {
+    find_call(node, false, schema, options, find)
+}
+
+/// [`find_call_in_scope`], where `find` is also given the calls a `FROM` item
+/// makes.
+///
+/// # Errors
+///
+/// Fails as [`find_call_in_scope`] does.
+pub(crate) fn find_any_call_in_scope<N: Walk, B, DB: DatabaseLike>(
+    node: &N,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+    find: impl FnMut(&Function, &TranslationContext<'_, DB>) -> Result<Option<B>, Error>,
+) -> Result<Option<B>, Error> {
+    find_call(node, true, schema, options, find)
+}
+
+fn find_call<N: Walk, B, DB: DatabaseLike>(
+    node: &N,
+    in_from: bool,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
     mut find: impl FnMut(&Function, &TranslationContext<'_, DB>) -> Result<Option<B>, Error>,
 ) -> Result<Option<B>, Error> {
-    match walk(node, &mut Outermost { depth: 0, schema, options, answer: &mut find }) {
+    match walk(node, &mut Outermost { depth: 0, in_from, schema, options, answer: &mut find }) {
         ControlFlow::Break(found) => found.map(Some),
         ControlFlow::Continue(()) => Ok(None),
     }
@@ -52,7 +83,10 @@ pub(crate) fn rewrite_calls_in_scope<N: WalkMut, DB: DatabaseLike>(
     options: &TranslationContext<'_, DB>,
     mut rewrite: impl FnMut(&Function, &TranslationContext<'_, DB>) -> Result<Option<Expr>, Error>,
 ) -> Result<(), Error> {
-    match walk_mut(node, &mut Outermost { depth: 0, schema, options, answer: &mut rewrite }) {
+    match walk_mut(
+        node,
+        &mut Outermost { depth: 0, in_from: false, schema, options, answer: &mut rewrite },
+    ) {
         ControlFlow::Break(error) => Err(error),
         ControlFlow::Continue(()) => Ok(()),
     }
@@ -148,10 +182,47 @@ fn within_clauses<R, DB: DatabaseLike>(
     }
 }
 
+/// Whether `query` makes a call in an expression, or in a `FROM` item where
+/// `in_from` says so.
+fn makes_call(query: &Query, in_from: bool) -> bool {
+    struct Calls {
+        in_from: bool,
+    }
+    impl Visitor for Calls {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(_) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if self.in_from && from_call(factor).is_some() {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    walk(query, &mut Calls { in_from }).is_break()
+}
+
+/// The call a `FROM` item makes.
+fn from_call(factor: &TableFactor) -> Option<Function> {
+    match factor {
+        TableFactor::Table { name, args: Some(TableFunctionArgs { args, .. }), .. }
+        | TableFactor::Function { name, args, .. } => Some(relation_function(name, args)),
+        _ => None,
+    }
+}
+
 /// Meets the calls of a node outside its queries, and hands each outermost
 /// query to [`InQuery`].
 struct Outermost<'o, 'c, DB: DatabaseLike, F> {
     depth: usize,
+    /// Whether the calls of a `FROM` item are met too.
+    in_from: bool,
     schema: &'o DB,
     options: &'o TranslationContext<'c, DB>,
     answer: &'o mut F,
@@ -161,15 +232,7 @@ impl<DB: DatabaseLike, F> Outermost<'_, '_, DB, F> {
     /// Whether the walk enters an outermost query, one making a call.
     fn enters(&mut self, query: &Query) -> bool {
         self.depth += 1;
-        self.depth == 1
-            && walk_expressions(query, |expr| {
-                if matches!(expr, Expr::Function(_)) {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })
-            .is_break()
+        self.depth == 1 && makes_call(query, self.in_from)
     }
 }
 
@@ -184,9 +247,12 @@ where
         if !self.enters(query) {
             return ControlFlow::Continue(());
         }
-        let (options, answer) = (self.options, &mut *self.answer);
+        let (in_from, options, answer) = (self.in_from, self.options, &mut *self.answer);
         with_enclosed_scope(query, self.schema, options, |graph, query| {
-            Ok(walk(query, &mut InQuery { levels: Levels::of(graph, query), options, answer }))
+            Ok(walk(
+                query,
+                &mut InQuery { levels: Levels::of(graph, query), in_from, options, answer },
+            ))
         })
         .unwrap_or_else(|error| ControlFlow::Break(Err(error)))
     }
@@ -220,7 +286,12 @@ where
         with_enclosed_scope(&written, self.schema, options, |graph, written| {
             Ok(walk_mut(
                 query,
-                &mut InQuery { levels: Levels::of(graph, written), options, answer },
+                &mut InQuery {
+                    levels: Levels::of(graph, written),
+                    in_from: false,
+                    options,
+                    answer,
+                },
             ))
         })
         .unwrap_or_else(ControlFlow::Break)
@@ -245,6 +316,7 @@ where
 /// Meets the calls of one query, each in the context of its level.
 struct InQuery<'g, 'o, 'c, DB: DatabaseLike, F> {
     levels: Levels<'g, DB>,
+    in_from: bool,
     options: &'o TranslationContext<'c, DB>,
     answer: &'o mut F,
 }
@@ -279,6 +351,13 @@ where
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         let Expr::Function(call) = expr else { return ControlFlow::Continue(()) };
         found(self.levels.within(self.options, |options| (self.answer)(call, options)))
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        let Some(call) = self.in_from.then(|| from_call(factor)).flatten() else {
+            return ControlFlow::Continue(());
+        };
+        found(self.levels.within(self.options, |options| (self.answer)(&call, options)))
     }
 }
 

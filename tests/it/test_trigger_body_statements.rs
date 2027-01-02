@@ -138,13 +138,30 @@ fn found_after_a_write_through_a_view_is_refused() {
 fn found_after_a_read_calling_a_volatile_function_is_refused() {
     let declared = format!(
         "{TABLE} CREATE FUNCTION draw(low float8) RETURNS float8 LANGUAGE sql STABLE \
-         AS $$ SELECT low + random() $$;"
+         AS $$ SELECT low + random() $$;
+         CREATE FUNCTION draws() RETURNS SETOF float8 LANGUAGE sql STABLE
+         AS $$ SELECT random() FROM r $$;
+         CREATE FUNCTION through_draws() RETURNS SETOF float8 LANGUAGE sql STABLE
+         AS $$ SELECT v FROM draws() AS d(v) $$;
+         CREATE VIEW drawn AS SELECT id, random() AS v FROM r;
+         CREATE VIEW over_drawn AS SELECT v FROM drawn;
+         CREATE VIEW over_draws AS SELECT v FROM draws() AS d(v);"
     );
     for (schema, read, called) in [
         (TABLE, "PERFORM 1 FROM r WHERE random() < 0.5;", "random"),
         (TABLE, "PERFORM count(*) FROM r HAVING random() < 0.5;", "random"),
         (TABLE, "PERFORM gen_random_uuid() FROM r;", "gen_random_uuid"),
         (declared.as_str(), "PERFORM 1 FROM r WHERE draw(0) < 0.5;", "random"),
+        (declared.as_str(), "PERFORM 1 FROM draws() AS d(v) WHERE v < 0.5;", "random"),
+        (declared.as_str(), "PERFORM 1 FROM through_draws() AS d(v) WHERE v < 0.5;", "random"),
+        (
+            declared.as_str(),
+            "PERFORM 1 FROM r WHERE EXISTS (SELECT 1 FROM draws() AS d(v) WHERE v < 0.5);",
+            "random",
+        ),
+        (declared.as_str(), "PERFORM 1 FROM drawn WHERE v < 0.5;", "random"),
+        (declared.as_str(), "PERFORM 1 FROM over_drawn WHERE v < 0.5;", "random"),
+        (declared.as_str(), "PERFORM 1 FROM over_draws WHERE v < 0.5;", "random"),
     ] {
         let error = translate_body_over(
             schema,
@@ -154,6 +171,60 @@ fn found_after_a_read_calling_a_volatile_function_is_refused() {
         .expect_err(read);
         assert!(error.to_string().contains(&format!("calls `{called}` a second time")), "{error}");
     }
+}
+
+/// A common table expression hides the view of its name.
+#[test]
+fn found_after_a_read_of_a_cte_named_as_a_volatile_view_translates() {
+    translate_body_over(
+        &format!("{TABLE} CREATE VIEW drawn AS SELECT random() AS v FROM r;"),
+        "",
+        "PERFORM 1 FROM (WITH drawn AS (SELECT id FROM r) SELECT id FROM drawn) AS d
+           WHERE id = NEW.parent;
+         IF FOUND THEN RAISE EXCEPTION 'found'; END IF;",
+    )
+    .expect("the query reads the stored rows");
+}
+
+/// The search for a volatile call answers for each acting role, one denied a
+/// function the view calls and one whose branch of a body draws.
+#[test]
+fn reads_that_differ_by_role_are_searched_for_each_role() {
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(
+            Deployment::new("gateway", ["app", "anon"], []).expect("a valid deployment"),
+        )
+        .with_runtime_role_function("acting_role");
+    let translate = |read: &str| {
+        let schema = format!(
+            "CREATE ROLE gateway; CREATE ROLE app; CREATE ROLE anon;
+             CREATE TABLE n (id INTEGER PRIMARY KEY);
+             GRANT SELECT, INSERT ON n TO app, anon;
+             CREATE FUNCTION doubled(value INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE
+               AS $$ SELECT value * 2 $$;
+             REVOKE EXECUTE ON FUNCTION doubled(INTEGER) FROM PUBLIC;
+             GRANT EXECUTE ON FUNCTION doubled(INTEGER) TO app;
+             CREATE VIEW doubles AS SELECT public.doubled(id) AS v FROM n;
+             GRANT SELECT ON doubles TO app, anon;
+             CREATE FUNCTION own_ids() RETURNS SETOF INTEGER LANGUAGE sql STABLE
+               AS $$ SELECT id FROM n WHERE current_user = 'app' $$;
+             CREATE FUNCTION anon_draws() RETURNS SETOF FLOAT8 LANGUAGE sql STABLE
+               AS $$ SELECT CASE WHEN current_user = 'anon' THEN random() ELSE 0.0 END FROM n $$;
+             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM 1 FROM {read};
+               IF FOUND THEN RAISE EXCEPTION 'found'; END IF;
+               RETURN NULL;
+             END $$;
+             CREATE TRIGGER t AFTER INSERT ON n FOR EACH ROW EXECUTE FUNCTION f();"
+        );
+        crate::helpers::translate_pg(&schema, &options)
+    };
+    for read in ["doubles WHERE v > 3", "own_ids() AS o(v) WHERE v > 3"] {
+        translate(read).unwrap_or_else(|error| panic!("{read}: {error}"));
+    }
+    let error = translate("anon_draws() AS d(v) WHERE v < 0.5").expect_err("anon draws");
+    assert!(error.to_string().contains("calls `random` a second time"), "{error}");
 }
 
 /// The body of a `SECURITY DEFINER` function is searched for volatile calls as

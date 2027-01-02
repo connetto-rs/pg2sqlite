@@ -5,7 +5,7 @@ use alloc::collections::BTreeSet;
 use core::ops::ControlFlow;
 
 use sql_traits::{
-    traits::{ColumnLike, FunctionLike, TableLike},
+    traits::{ColumnLike, FunctionLike, TableLike, ViewLike},
     utils::{
         identifier_resolution::stored_ident_name,
         normalize_sqlparser_type,
@@ -3532,68 +3532,147 @@ fn invokes_volatile<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     Ok(volatile_call(node, schema, options)?.is_some())
 }
 
-/// The first volatile function `node` calls, itself or through an inlined
-/// body.
+/// The first volatile function `node` calls, itself or through the body of a
+/// function or the definition of a view.
 fn volatile_call<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &Node,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    unread_volatile_call(node, schema, options, &mut Vec::new())
+    volatile_call_within(node, schema, options, &mut Entered::default())
 }
 
-/// [`volatile_call`], where `read` lists the functions returning a set whose
-/// body the search has entered. Such a body is searched once, since a
-/// function may return a set through itself.
-fn unread_volatile_call<'s, Node: Walk, DB: sql_traits::traits::DatabaseLike>(
+/// The functions returning a set and the views a search stands in, which may
+/// read each other in a circle.
+struct Entered<'s, DB: sql_traits::traits::DatabaseLike> {
+    sets: Vec<&'s DB::Function>,
+    views: Vec<&'s DB::View>,
+}
+
+impl<DB: sql_traits::traits::DatabaseLike> Default for Entered<'_, DB> {
+    fn default() -> Self {
+        Self { sets: Vec::new(), views: Vec::new() }
+    }
+}
+
+/// [`volatile_call`] inside what `entered` lists.
+fn volatile_call_within<'s, Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     node: &Node,
     schema: &'s DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    read: &mut Vec<&'s DB::Function>,
+    entered: &mut Entered<'s, DB>,
+) -> Result<Option<String>, Error> {
+    use crate::impls::{
+        call_scope::find_any_call_in_scope,
+        scoped_relations::relation_occurrences,
+        translator_impls::{view_table::ViewShape, view_writes::resolve_view},
+    };
+
+    let called = find_any_call_in_scope(node, schema, options, |function, options| {
+        volatile_through(function, schema, options, entered)
+    })?;
+    if called.is_some() {
+        return Ok(called);
+    }
+    for relation in relation_occurrences(node) {
+        let Some(view) = resolve_view(&relation, schema)? else { continue };
+        if entered.views.iter().any(|outer| core::ptr::eq(*outer, view)) {
+            continue;
+        }
+        let declaring = options.declaring_for_body();
+        // The rows the server delivers hold what it drew.
+        if matches!(ViewShape::of(view, schema, &declaring)?, ViewShape::Table(_) | ViewShape::Off)
+        {
+            continue;
+        }
+        let running = options.running_as().map(|role| declaring.with_running_as(role));
+        entered.views.push(view);
+        let called = volatile_call_within(
+            view.definition(),
+            schema,
+            running.as_ref().unwrap_or(&declaring),
+            entered,
+        );
+        entered.views.pop();
+        if let Some(function) = called? {
+            return Ok(Some(function));
+        }
+    }
+    Ok(None)
+}
+
+/// The volatile function a call of `function` runs for some acting role,
+/// `function` itself or one its body calls.
+fn volatile_through<'s, DB: sql_traits::traits::DatabaseLike>(
+    function: &sqlparser::ast::Function,
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    entered: &mut Entered<'s, DB>,
 ) -> Result<Option<String>, Error> {
     use sqlparser::ast::FunctionSecurity;
 
-    use crate::impls::translator_impls::{definer::ActionOwner, sql_helper};
+    use crate::impls::{
+        role_arms::{Arm, per_role},
+        translator_impls::{definer::ActionOwner, sql_helper},
+    };
 
-    crate::impls::call_scope::find_call_in_scope(node, schema, options, |function, options| {
-        let helper = sql_helper::declared_helper(function, schema, options)?;
-        let volatile = helper.map_or_else(
-            || {
-                function_name(function)
-                    .is_some_and(|name| crate::impls::replay::is_volatile_call(&name, options))
-            },
-            |helper| helper.volatility() == sqlparser::ast::FunctionBehavior::Volatile,
-        );
-        if volatile {
-            return Ok(Some(function.name.to_string()));
+    let helper = sql_helper::declared_helper(function, schema, options)?;
+    let volatile = helper.map_or_else(
+        || {
+            function_name(function)
+                .is_some_and(|name| crate::impls::replay::is_volatile_call(&name, options))
+        },
+        |helper| helper.volatility() == sqlparser::ast::FunctionBehavior::Volatile,
+    );
+    if volatile {
+        return Ok(Some(function.name.to_string()));
+    }
+    let Some(helper) = helper.filter(|helper| sql_helper::written_in_sql(*helper)) else {
+        return Ok(None);
+    };
+    let set = helper.returns_set();
+    if set && entered.sets.iter().any(|outer| core::ptr::eq(*outer, helper)) {
+        return Ok(None);
+    }
+    // The calls a `SECURITY DEFINER` body makes are its owner's.
+    let owner = match helper.security_mode() {
+        FunctionSecurity::Definer => {
+            let owner = helper.owner(schema)?.and_then(|name| schema.role(name));
+            Some(owner.map_or(ActionOwner::Undeclared, ActionOwner::Declared))
         }
-        let Some(helper) = helper.filter(|helper| sql_helper::written_in_sql(*helper)) else {
-            return Ok(None);
-        };
-        // The calls a `SECURITY DEFINER` body makes are its owner's.
-        let owned =
-            match helper.security_mode() {
-                FunctionSecurity::Definer => {
-                    let owner = helper.owner(schema)?.and_then(|name| schema.role(name));
-                    Some(options.with_running_as(
-                        owner.map_or(ActionOwner::Undeclared, ActionOwner::Declared),
-                    ))
-                }
-                FunctionSecurity::Invoker => None,
-            };
-        let within = owned.as_ref().unwrap_or(options);
-        if !helper.returns_set() {
+        FunctionSecurity::Invoker => None,
+    };
+    if set {
+        entered.sets.push(helper);
+    }
+    let called = per_role(None, options, &mut |_| {}, |options, _| {
+        let running = owner.map(|role| options.with_running_as(role));
+        let within = running.as_ref().unwrap_or(options);
+        if set {
+            let rows = sql_helper::inlined_set(function, helper, schema, options)?;
+            volatile_call_within(&rows, schema, within, entered)
+        } else {
             let call = Expr::Function(function.clone());
             let expanded = sql_helper::inlined_calls(&call, schema, options)?;
-            return unread_volatile_call(&expanded, schema, within, read);
+            volatile_call_within(&expanded, schema, within, entered)
         }
-        if read.iter().any(|entered| core::ptr::eq(*entered, helper)) {
-            return Ok(None);
+    });
+    if set {
+        entered.sets.pop();
+    }
+    match called {
+        Ok(arms) => {
+            Ok(arms.into_iter().find_map(|(_, arm)| {
+                match arm {
+                    Arm::Answer(called) => called,
+                    Arm::Denied(..) => None,
+                }
+            }))
         }
-        read.push(helper);
-        let rows = sql_helper::inlined_set(function, helper, schema, options)?;
-        unread_volatile_call(&rows, schema, within, read)
-    })
+        // A call the role may not make raises before it runs.
+        Err(error) if error.denial().is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Recognizes the source UUID generators by their unqualified names.
