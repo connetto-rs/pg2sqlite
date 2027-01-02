@@ -2,9 +2,9 @@
 //! the SQL choosing among them on a connection.
 
 use sqlparser::ast::{
-    CaseWhen, Expr, Ident, LimitClause, Query, Select, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, TableAlias, TableFactor, WildcardAdditionalOptions,
-    helpers::attached_token::AttachedToken,
+    CaseWhen, Expr, Ident, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName, Query,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
+    TableAlias, TableFactor, WildcardAdditionalOptions, helpers::attached_token::AttachedToken,
 };
 use sqlstate::{SqlState, pg};
 
@@ -14,13 +14,16 @@ use crate::{
     errors::Error,
     impls::{
         function_helpers::integer_literal,
-        query_builder::{from_relation, make_query, make_simple_select},
+        query_builder::{from_relation, make_query, make_simple_select, single_expr_query},
         role_set::{RoleSet, no_acting_role, role_choice, role_test},
         translator_impls::{expr::raised_error, query::limit_parts},
     },
     options::TranslationContext,
     warnings::{TranslationWarning, WarningSink},
 };
+
+/// The alias of a query read as an arm of another.
+const ARM: &str = "pg2sqlite_arm";
 
 /// What some of the served roles get.
 #[derive(Debug, Clone, PartialEq)]
@@ -369,7 +372,7 @@ fn select_all(query: Query, selection: Option<Expr>) -> Select {
         subquery: Box::new(query),
         alias: Some(TableAlias {
             explicit: true,
-            name: Ident::new("pg2sqlite_arm"),
+            name: Ident::new(ARM),
             columns: Vec::new(),
             at: None,
         }),
@@ -377,6 +380,41 @@ fn select_all(query: Query, selection: Option<Expr>) -> Select {
     };
     let every = SelectItem::Wildcard(WildcardAdditionalOptions::default());
     make_simple_select(vec![every], from_relation(rows), selection)
+}
+
+/// The rows of each query of `arms` whose condition, which reads no row of it,
+/// holds. SQLite reads the one row a condition yields ahead of the query
+/// beside it, so a query left out evaluates nothing, and one read takes on the
+/// conditions of the statement reading it.
+pub(crate) fn gated(arms: impl Iterator<Item = (Expr, Query)>) -> Query {
+    let derived = |query: Query, name: &str| {
+        TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(query),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: Ident::new(name),
+                columns: Vec::new(),
+                at: None,
+            }),
+            sample: None,
+        }
+    };
+    let selects = arms.map(|(condition, query)| {
+        let gate = single_expr_query(integer_literal(1), Vec::new(), Some(condition));
+        let mut from = from_relation(derived(gate, "pg2sqlite_gate"));
+        from[0].joins.push(Join {
+            relation: derived(query, ARM),
+            global: false,
+            join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
+        });
+        let every = SelectItem::QualifiedWildcard(
+            SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![Ident::new(ARM)])),
+            WildcardAdditionalOptions::default(),
+        );
+        SetExpr::Select(Box::new(make_simple_select(vec![every], from, None)))
+    });
+    make_query(None, selects.reduce(union_all).expect("one arm at least"))
 }
 
 fn union_all(left: SetExpr, right: SetExpr) -> SetExpr {

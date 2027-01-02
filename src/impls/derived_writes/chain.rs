@@ -10,7 +10,7 @@ use core::ops::ControlFlow;
 
 use sql_traits::{
     structs::{CallResolution, IdentifierCase},
-    traits::FunctionLike,
+    traits::{FunctionLike, ViewLike},
     utils::walk::{Walk, walk},
 };
 use sqlparser::ast::{
@@ -36,7 +36,7 @@ use crate::{
         object_name::last_ident,
         translator_impls::{
             off_replica::row_write,
-            plpgsql::{fold, relations_read, written_relations},
+            plpgsql::{expand_relation, fold, relations_read, written_relations},
             sql_helper::{calls_destination, in_pg_catalog, resolved_call},
         },
     },
@@ -373,7 +373,26 @@ impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> Walker<'s, 'o, 'c, DB> {
     fn statement(&mut self, statement: &Statement, decides: bool) -> Result<(), Error> {
         let altering = altering_relations(statement, self.schema);
         let target = row_write(statement).and_then(|(target, _)| last_ident(target)).map(fold);
+        if let Some(target) = &target
+            && matches!(statement, Statement::Update(_) | Statement::Delete(_))
+        {
+            self.written_view(target)?;
+        }
         self.kept_where(statement, decides, &altering, target.as_deref())
+    }
+
+    /// Reads the functions called by the view `target` names, whose rows an
+    /// `UPDATE` or a `DELETE` picks from, and by the views it reads.
+    fn written_view(&mut self, target: &str) -> Result<(), Error> {
+        let schema = self.schema;
+        let mut beneath = BTreeSet::new();
+        expand_relation(target.to_owned(), schema, &mut beneath);
+        for view in schema.views().filter(|view| beneath.contains(&*view.stored_view_name())) {
+            for helper in helpers(view.definition(), schema, self.options)? {
+                self.function(helper)?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads a node writing no value, as [`Self::kept_where`] does.

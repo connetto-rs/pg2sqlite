@@ -20,7 +20,7 @@ use sqlparser::ast::{
 
 use super::{
     cte::unused_cte_name,
-    definer::ActionOwner,
+    definer::{self, ActionOwner},
     view_table::{self, ViewShape},
     view_writes::{output_names, resolve_view, unaliased_definition, unreadable_columns},
 };
@@ -39,6 +39,7 @@ use crate::{
             make_query, make_simple_select, plain_table_factor, plain_table_with_joins,
         },
         relation_scope::RelationScopes,
+        role_arms,
         role_set::RoleSet,
         scoped_relations::relation_occurrences,
         session_variable::served_roles,
@@ -102,6 +103,7 @@ impl TranslatorWithContext for CreateView {
         let running_as = owner.map(|owner| options.with_running_as(owner));
         let query =
             body(&source, schema, running_as.as_ref().unwrap_or(options), false, emit)?.query;
+        let query = shown_to_bodies(query, &source, schema, options)?;
         let name = if temporary {
             sqlite_unqualified_object_name(&self.name)
         } else {
@@ -271,6 +273,98 @@ fn body<DB: sql_traits::traits::DatabaseLike>(
         query = super::cte::fenced(query);
     }
     Ok(Body { query, unfiltered })
+}
+
+/// `query`, the rows of `source` the acting role reads, with the rows a body
+/// writing through the view reads as its owner while it runs, where those
+/// differ. SQLite evaluates a view for the write of a body as it does for a
+/// read of the acting role.
+///
+/// # Errors
+///
+/// Fails as [`definer::owners_reaching`] does.
+fn shown_to_bodies<DB: sql_traits::traits::DatabaseLike>(
+    query: Query,
+    source: &Source<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Query, Error> {
+    let Some(view) = source.stored.filter(|_| !source.temporary) else { return Ok(query) };
+    if served_roles(schema, options)?.is_empty() {
+        return Ok(query);
+    }
+    let owners = definer::owners_reaching(&view.stored_view_name(), schema, options)?;
+    let mut read_by: Vec<(Vec<&str>, Query)> = Vec::new();
+    for owner in &owners {
+        let Some(rows) = rows_as(*owner, source, schema, options)? else { continue };
+        if rows == query {
+            continue;
+        }
+        match read_by.iter_mut().find(|(_, listed)| *listed == rows) {
+            Some((names, _)) => names.push(owner.name()),
+            None => read_by.push((vec![owner.name()], rows)),
+        }
+    }
+    let names: Vec<&str> = read_by.iter().flat_map(|(names, _)| names).copied().collect();
+    let Some(outside) = definer::outside_bodies(&names) else { return Ok(query) };
+    let bodies = read_by.into_iter().map(|(names, rows)| (definer::running_among(&names), rows));
+    Ok(role_arms::gated(core::iter::once((outside, query)).chain(bodies)))
+}
+
+/// The rows a body running as `owner` reads of `source`, for the acting roles
+/// the replica can answer it for. `None` where it can for none, whose writes
+/// through the view [`judge_written_view`] refuses.
+///
+/// # Errors
+///
+/// Propagates a lookup failure.
+fn rows_as<DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'_, DB>,
+    source: &Source<'_, DB>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<Query>, Error> {
+    let running = options.with_running_as(owner);
+    let read = |options: &crate::options::TranslationContext<'_, DB>| {
+        body(source, schema, options, false, &mut |_| {}).ok().map(|body| body.query)
+    };
+    if let Some(rows) = read(&running) {
+        return Ok(Some(rows));
+    }
+    let roles = served_roles(schema, options)?;
+    let mut answered = RoleSet::empty(roles.len());
+    for (position, role) in roles.into_iter().enumerate() {
+        if runs_body(position, options) && read(&running.settled_for(Some(role.name()))).is_some() {
+            answered.insert(position);
+        }
+    }
+    if answered.is_none() {
+        return Ok(None);
+    }
+    Ok(read(&role_arms::in_force_among(&answered, &running).firing_for(&answered, false)))
+}
+
+/// Refuses an `UPDATE` or a `DELETE` of `statement`, run with its owner's
+/// rights, through a view whose rows the replica cannot read as that owner for
+/// a role running the body.
+///
+/// # Errors
+///
+/// Fails as translating the view does.
+pub(super) fn judge_written_view<DB: sql_traits::traits::DatabaseLike>(
+    statement: &mut Statement,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(), Error> {
+    let Some(owner) = options.running_as() else { return Ok(()) };
+    let Some(TableFactor::Table { name, .. }) = written_target(statement) else { return Ok(()) };
+    if let Some(view) = resolve_view(name, schema)?
+        && !view.is_temporary()
+    {
+        let declaring = options.declaring_for_body();
+        view_rows(view, false, schema, &declaring.with_running_as(owner), false)?;
+    }
+    Ok(())
 }
 
 /// The body of `view` its check option reads a new row back through, where
