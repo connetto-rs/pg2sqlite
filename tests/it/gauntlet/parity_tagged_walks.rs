@@ -201,6 +201,38 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   SELECT readable.namespace_id, readable.id FROM readable WHERE readable.root_table = 'public.recipes'
 $$;
 
+CREATE VIEW authz.followed_recipes WITH (security_barrier = true) AS
+WITH followed AS MATERIALIZED (
+  SELECT * FROM authz.followed_organizations()
+)
+SELECT recipe.namespace_id, recipe.id FROM public.recipes recipe
+WHERE (recipe.namespace_id, recipe.organization) IN (SELECT * FROM followed);
+
+CREATE FUNCTION authz.recipes_through_viewed() RETURNS TABLE (namespace_id TEXT, id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  WITH RECURSIVE readable (root_table, namespace_id, id) AS (
+    (
+      SELECT 'public.recipes'::TEXT, root.namespace_id, root.id FROM public.recipes root
+      WHERE (root.owner = authz.caller_id()
+        OR EXISTS (SELECT 1 FROM authz.followed_recipes reached
+          WHERE reached.id = root.id AND reached.namespace_id = root.namespace_id))
+        AND NOT (root.organization IN (SELECT * FROM authz.blocking_organizations()))
+    )
+    UNION
+    SELECT carried.root_table, carried.namespace_id, carried.id
+    FROM readable JOIN (
+      SELECT 'public.recipes'::TEXT AS root_table, 'public.recipes'::TEXT AS carrier_table,
+        target.namespace_id AS namespace_id, target.id AS id,
+        reference.recipe_namespace_id AS carrier_namespace_id, reference.recipe_id AS carrier_id
+      FROM public.recipe_uses reference JOIN public.recipes target
+        ON target.namespace_id = reference.used_namespace_id AND target.id = reference.used_id
+      WHERE NOT (target.organization IN (SELECT * FROM authz.blocking_organizations()))
+    ) carried ON carried.carrier_table = readable.root_table
+      AND carried.carrier_namespace_id = readable.namespace_id AND carried.carrier_id = readable.id
+  )
+  SELECT readable.namespace_id, readable.id FROM readable WHERE readable.root_table = 'public.recipes'
+$$;
+
 CREATE FUNCTION authz.recipes_through_unowned() RETURNS TABLE (namespace_id TEXT, id TEXT)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
   WITH RECURSIVE readable (root_table, namespace_id, id) AS (
@@ -258,6 +290,8 @@ ALTER FUNCTION authz.readable_recipes() OWNER TO tagged_walks_owner;
 ALTER FUNCTION authz.readable_menus() OWNER TO tagged_walks_owner;
 ALTER FUNCTION authz.followed_organizations() OWNER TO tagged_walks_owner;
 ALTER FUNCTION authz.recipes_through_followed() OWNER TO tagged_walks_owner;
+ALTER VIEW authz.followed_recipes OWNER TO tagged_walks_owner;
+ALTER FUNCTION authz.recipes_through_viewed() OWNER TO tagged_walks_owner;
 ALTER FUNCTION authz.recipes_through_unowned() OWNER TO tagged_walks_owner;
 ALTER FUNCTION authz.recipes_through_none() OWNER TO tagged_walks_owner;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
@@ -278,7 +312,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app;
 ";
 
 /// The policy over `recipes` of each case.
-const CASES: [(&str, &str); 5] = [
+const CASES: [(&str, &str); 6] = [
     ("one table", "(namespace_id, id) IN (SELECT * FROM authz.recipes_through_recipes())"),
     ("two tables", "(namespace_id, id) IN (SELECT * FROM authz.readable_recipes())"),
     (
@@ -289,6 +323,7 @@ const CASES: [(&str, &str); 5] = [
         "an added row holding a value",
         "(namespace_id, id) IN (SELECT * FROM authz.recipes_through_unowned())",
     ),
+    ("a root a view holds", "(namespace_id, id) IN (SELECT * FROM authz.recipes_through_viewed())"),
     ("no edge", "(namespace_id, id) IN (SELECT * FROM authz.recipes_through_none())"),
 ];
 

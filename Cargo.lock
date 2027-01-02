@@ -1795,7 +1795,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#150f7562018476f90fd2b4dd8ceed7db55edc512"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#fd5dcc33bc7411bc54fba69efd49f1be2640fabf"
 dependencies = [
  "geometric-traits",
  "once_cell",

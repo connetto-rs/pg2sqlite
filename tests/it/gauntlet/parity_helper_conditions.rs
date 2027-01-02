@@ -18,7 +18,8 @@
 //! its rows correlated with the row a policy reads, for a helper's one value
 //! read as a scalar subquery, and for a test of whether another table holds a
 //! row the request matches, written in an arm beside an arm reading the same
-//! set through another column, or in a helper the arm inlines.
+//! set through another column, or in a helper the arm inlines, and for arms
+//! comparing two columns with the rows of one view.
 //! Each helper guards the same table under a policy of its own, which both
 //! engines read before any request and then under every request state. An
 //! insert checked against a helper's one value is accepted, refused, or
@@ -473,6 +474,18 @@ ALTER FUNCTION authz.acting_org() OWNER TO conditions_owner;
 ALTER FUNCTION authz.unblocked_granted_docs() OWNER TO conditions_owner;
 ALTER FUNCTION authz.listed_active_org() OWNER TO conditions_owner;
 ALTER FUNCTION authz.listed_active_org_files() OWNER TO conditions_owner;
+CREATE VIEW authz.viewed_docs AS
+SELECT held.doc_id FROM public.grants held WHERE held.grantee = authz.caller_id();
+ALTER VIEW authz.viewed_docs OWNER TO conditions_owner;
+CREATE FUNCTION authz.viewed_attachments() RETURNS SETOF TEXT
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+  SELECT attachment.id FROM public.attachments attachment
+  WHERE attachment.id IN (SELECT * FROM authz.viewed_docs)
+  UNION
+  SELECT attachment.id FROM public.attachments attachment
+  WHERE attachment.doc_id IN (SELECT * FROM authz.viewed_docs)
+$$;
+ALTER FUNCTION authz.viewed_attachments() OWNER TO conditions_owner;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA authz FROM PUBLIC;
 GRANT USAGE ON SCHEMA authz TO conditions_owner;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO conditions_owner;
@@ -490,7 +503,7 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA authz TO app;
 
 /// Each helper's policy over `docs`, one case per condition it carries or
 /// place its rows are read in.
-const CASES: [(&str, &str); 39] = [
+const CASES: [(&str, &str); 40] = [
     ("a joined row", "org_id IN (SELECT authz.member_orgs())"),
     ("a row cap over a joined row", "org_id IN (SELECT authz.administered_orgs())"),
     ("an anti-join, time bounds and a principal", "id IN (SELECT authz.granted_docs())"),
@@ -549,6 +562,7 @@ const CASES: [(&str, &str); 39] = [
     ("a helper's one value", "org_id = (SELECT authz.acting_org())"),
     ("a table test in the arm", "id IN (SELECT authz.unblocked_granted_docs())"),
     ("a table test in an inlined helper", "id IN (SELECT authz.listed_active_org_files())"),
+    ("a view's rows read through two columns", "id IN (SELECT authz.viewed_attachments())"),
 ];
 
 /// What a request carries, `''` standing for a setting it sends empty and
