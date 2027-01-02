@@ -34,7 +34,7 @@ use sql_traits::{
 };
 use sqlparser::ast::{
     BinaryOperator, CheckConstraint, ColumnOption, CreateTable, Cte, Expr, Ident, ObjectName,
-    Statement, TableConstraint, TriggerEvent, TriggerPeriod, With,
+    Statement, TableConstraint, TriggerEvent, TriggerPeriod, Value, With,
     helpers::attached_token::AttachedToken,
 };
 
@@ -51,14 +51,17 @@ use crate::{
         role_arms::{self, Arm},
         role_set::{RoleSet, for_roles},
         translator_impls::{
+            check_roles::{CheckRoles, Held},
             clock_check::{read_through_new, split_clock_checks},
-            create_trigger::{firing_owners, translate_raising},
+            create_trigger::{translate_for_writers, translate_raising},
+            definer::{action_owner, owners_reaching},
+            hidden_referenced_rows::receives_key_updates,
             key_test::{split_key_checks, tests_keys},
             reentry::{marker_table, unmarked},
             replica_filled::Filled,
             rls::delivery_condition_expr,
             server_filled,
-            trigger_slots::TableKey,
+            trigger_slots::{TableKey, folded},
             writer_check::split_writer_checks,
         },
     },
@@ -202,13 +205,33 @@ impl<DB: sql_traits::traits::DatabaseLike> CheckedTable<'_, '_, DB> {
         expression: &Expr,
         emit: WarningSink<'_>,
     ) -> Result<Expr, Error> {
-        translate_raising(
-            &|options, emit| self.translate(expression, options, emit),
-            (self.name, self.declared),
-            self.schema,
-            self.options,
-            emit,
-        )
+        let translate = |options: &TranslationContext<'_, DB>, emit: WarningSink<'_>| {
+            self.translate(expression, options, emit)
+        };
+        let relation = (self.name, self.declared);
+        let Some(roles) = self.roles()? else {
+            return translate_raising(&translate, relation, self.schema, self.options, emit);
+        };
+        let judged = |options: &TranslationContext<'_, DB>, emit: WarningSink<'_>| {
+            if options.running_as().is_some() {
+                return translate(options, emit);
+            }
+            let judged = roles.judged(&translate, Held::InTrigger, options, emit)?;
+            Ok(judged.unwrap_or_else(|| Expr::Value(Value::Boolean(true).into())))
+        };
+        translate_for_writers(&judged, relation, None, self.schema, self.options, emit)
+    }
+
+    /// The acting roles the checks of the table judge.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`CheckRoles::of`] does.
+    pub(crate) fn roles(&self) -> Result<Option<CheckRoles>, Error> {
+        self.declared
+            .map(|table| CheckRoles::of(table, self.schema, self.options))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// `expression` as the role `options` names evaluates it.
@@ -232,13 +255,31 @@ impl<DB: sql_traits::traits::DatabaseLike> CheckedTable<'_, '_, DB> {
         Ok(condition)
     }
 
-    /// Whether a role other than the acting ones writes the table.
+    /// Whether a role other than the acting ones writes rows a check of the
+    /// table judges, which a foreign key action deleting them does not.
     ///
     /// # Errors
     ///
-    /// Fails as [`firing_owners`] does.
+    /// Fails as [`owners_reaching`] and [`receives_key_updates`] do.
     pub(crate) fn has_other_writers(&self) -> Result<bool, Error> {
-        Ok(!firing_owners(self.name, self.declared, self.schema, self.options)?.is_empty())
+        if !owners_reaching(&folded(self.name), self.schema, self.options)?.is_empty() {
+            return Ok(true);
+        }
+        let Some(table) = self.declared else { return Ok(false) };
+        Ok(receives_key_updates(table, self.schema, self.options)?
+            && action_owner(table, self.schema, self.options)?.is_some())
+    }
+
+    /// The check `expression` over the written row as the table would hold it
+    /// for the acting roles.
+    fn in_table(&self, expression: &Expr) -> Result<Option<Expr>, Error> {
+        let translate = |options: &TranslationContext<'_, DB>, emit: WarningSink<'_>| {
+            self.translate(expression, options, emit)
+        };
+        match self.roles()? {
+            Some(roles) => roles.judged(&translate, Held::InTable, self.options, &mut |_| {}),
+            None => translate(self.options, &mut |_| {}).map(Some),
+        }
     }
 
     /// Whether some role writing the table evaluates `expression` otherwise
@@ -246,8 +287,10 @@ impl<DB: sql_traits::traits::DatabaseLike> CheckedTable<'_, '_, DB> {
     /// table translation.
     pub(crate) fn differs_by_writer(&self, expression: &Expr) -> bool {
         self.condition(expression, &mut |_| {}).is_ok_and(|condition| {
-            self.translate(expression, self.options, &mut |_| {})
-                .map_or_else(|error| error.denial().is_some(), |acting| acting != condition)
+            self.in_table(expression).map_or_else(
+                |error| error.denial().is_some(),
+                |acting| acting.as_ref() != Some(&condition),
+            )
         })
     }
 }

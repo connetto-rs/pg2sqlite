@@ -814,7 +814,7 @@ pub(crate) fn translate_when<DB: sql_traits::traits::DatabaseLike>(
 
 /// Translates one expression, or the statements holding it, under the role a
 /// context names.
-pub(super) type TranslateAs<'t, DB, T = Expr> = dyn Fn(
+pub(crate) type TranslateAs<'t, DB, T = Expr> = dyn Fn(
         &crate::options::TranslationContext<'_, DB>,
         crate::warnings::WarningSink<'_>,
     ) -> Result<T, crate::errors::Error>

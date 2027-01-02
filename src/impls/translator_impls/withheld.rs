@@ -36,17 +36,16 @@ use crate::{
         expr_helpers::{is_not_null, is_null},
         object_name::{
             declared_column_ident, quoted_ident, reads_column, resolve_key_parent,
-            resolve_translation_table, same_identifier,
+            resolve_translation_table, same_identifier, stored_table_target, target_object_name,
         },
         privileges::{RoleTable, has_backing_table},
         role_set::{RoleSet, role_case},
         session_variable,
         translator_impls::{
-            clock_check::read_through_new, rls::delivery_condition_expr, statement::negate,
+            check_triggers::CheckedTable, rls::delivery_condition_expr, statement::negate,
         },
     },
     options::TranslationContext,
-    traits::translator::TranslatorWithContext,
     warnings::WarningSink,
 };
 
@@ -393,8 +392,16 @@ impl Withheld {
     ) -> Result<Vec<JudgedCheck<'_>>, Error> {
         let scope = crate::options::table_column_scope(Some(table), schema);
         let scoped = scope.as_ref().map(|scope| options.with_scope(scope));
-        let subquery_free = scoped.as_ref().unwrap_or(options).without_subqueries();
-        let check_options = subquery_free.with_catalog_expression();
+        let name = target_object_name(&stored_table_target(table));
+        let columns: Vec<Ident> = table.columns(schema)?.map(declared_column_ident).collect();
+        let checked = CheckedTable {
+            name: &name,
+            columns: columns.iter().collect(),
+            declared: Some(table),
+            schema,
+            written: schema,
+            options: scoped.as_ref().unwrap_or(options),
+        };
         let mut checks = Vec::new();
         for check in table.check_constraints(schema)? {
             let expression = check.expression(schema);
@@ -402,7 +409,7 @@ impl Withheld {
                 continue;
             }
             let Some(refused) = self.refused_reading(expression) else { continue };
-            let condition = match expression.translate_with_warnings(schema, &check_options, emit) {
+            let condition = match checked.condition(expression, emit) {
                 Ok(condition) => condition,
                 Err(_) if options.is_remove_unsupported_check_constraints_enabled() => continue,
                 Err(error) => return Err(error),
@@ -446,8 +453,6 @@ impl Withheld {
             return Ok(Vec::new());
         }
         let relation = table.stored_table_name();
-        let columns: Vec<Ident> = table.columns(schema)?.map(declared_column_ident).collect();
-        let column_refs: Vec<&Ident> = columns.iter().collect();
         let mut inserted = Vec::new();
         let mut held_not_null = Vec::new();
         for column in table.columns(schema)? {
@@ -476,10 +481,9 @@ impl Withheld {
             });
         }
         let mut updated = Vec::new();
-        for JudgedCheck { name, mut condition, held, refused } in
+        for JudgedCheck { name, condition, held, refused } in
             self.checks(table, schema, options, emit)?
         {
-            read_through_new(&mut condition, &column_refs);
             let message = crate::write_guard::check_violation(&relation, &name);
             let violation = negate(condition);
             inserted.push(Refusal {

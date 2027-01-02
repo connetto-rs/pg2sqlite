@@ -19,8 +19,12 @@ use crate::{
     impls::{
         ast_builder::blank_create_table,
         derived_writes::foreign_key_left_to_server,
-        object_name::{normalize_declared_relation_name_for_sqlite, unqualify_own_columns},
+        object_name::{
+            normalize_declared_relation_name_for_sqlite, resolve_declared_table_in,
+            unqualify_own_columns,
+        },
         translator_impls::{
+            check_roles::CheckRoles,
             column::{
                 autoincrement_option, column_location, folded_primary_key, translate_column_def,
             },
@@ -400,6 +404,12 @@ impl crate::traits::translator::TranslatorWithContext for CreateTable {
             &self.name,
             self.temporary,
         )?);
+        let check_roles = resolve_declared_table_in(schema, options, self)?
+            .map(|table| CheckRoles::of(table, schema, options))
+            .transpose()?
+            .flatten();
+        let checking = check_roles.as_ref().map(|roles| options.with_check_roles(roles));
+        let options = checking.as_ref().unwrap_or(options);
         // The table definition itself, translated.
         created_table.columns = ordered
             .columns

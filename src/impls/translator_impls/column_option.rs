@@ -10,7 +10,7 @@ use crate::impls::{
     privileges::sqlite_referenced_table,
     shared_helpers::match_partial_not_supported_error,
     translator_impls::{
-        clock_check::refuse_clock_check, expr::sqlite_collation,
+        check_roles::in_table, clock_check::refuse_clock_check, expr::sqlite_collation,
         hidden_referenced_rows::no_sqlite_key, withheld::binding_readers,
     },
 };
@@ -100,15 +100,21 @@ impl crate::traits::translator::TranslatorWithContext for ColumnOptionDef {
                     return Ok(None);
                 }
                 let options = options.without_subqueries();
-                let translated =
-                    sqlparser_expr_eval::minimal_parentheses(check.expr.as_ref().clone())
-                        .translate_with_warnings(schema, &options, emit)
-                        .and_then(|condition| {
-                            refuse_clock_check(&check.expr, &condition)?;
-                            Ok(binding_readers(&check.expr, condition, &options))
-                        });
+                let condition =
+                    sqlparser_expr_eval::minimal_parentheses(check.expr.as_ref().clone());
+                let translated = in_table(
+                    &|options, emit| condition.translate_with_warnings(schema, options, emit),
+                    &options,
+                    emit,
+                )
+                .and_then(|judged| {
+                    let Some(condition) = judged else { return Ok(None) };
+                    refuse_clock_check(&check.expr, &condition)?;
+                    Ok(Some(binding_readers(&check.expr, condition, &options)))
+                });
                 match translated {
-                    Ok(condition) => {
+                    Ok(None) => Ok(None),
+                    Ok(Some(condition)) => {
                         warn_no_inherit_dropped(
                             "CHECK ... NO INHERIT",
                             "CHECK",

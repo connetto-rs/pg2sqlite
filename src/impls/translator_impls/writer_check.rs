@@ -19,6 +19,7 @@ use crate::{
     impls::{
         session_variable::served_roles,
         translator_impls::{
+            check_roles::CheckRoles,
             check_triggers::{CheckedTable, TriggerConstraint, check_slots, without},
             clock_check::judged_as_written,
             definer::ActionOwner,
@@ -62,6 +63,7 @@ pub(crate) fn owner_differs<DB: sql_traits::traits::DatabaseLike>(
         }
     };
     let roles = served_roles(schema, options)?;
+    let judging = CheckRoles::of(table, schema, options)?;
     let mut domain_checks = Vec::new();
     for column in table.columns(schema)? {
         domain_checks.extend(stored_domain_checks(column, schema)?);
@@ -72,9 +74,16 @@ pub(crate) fn owner_differs<DB: sql_traits::traits::DatabaseLike>(
         .chain(domain_checks.iter().map(|check| &check.condition));
     for expression in expressions {
         let Some(as_owner) = evaluated(expression, owner) else { continue };
-        if roles.iter().copied().filter(|role| role.name() != owner.name()).any(|role| {
-            evaluated(expression, ActionOwner::Declared(role)).is_some_and(|read| read != as_owner)
-        }) {
+        let mut as_acting = roles
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(position, role)| {
+                role.name() != owner.name()
+                    && judging.as_ref().is_none_or(|judging| judging.judges(*position))
+            })
+            .filter_map(|(_, role)| evaluated(expression, ActionOwner::Declared(role)));
+        if as_acting.any(|read| read != as_owner) {
             return Ok(true);
         }
     }

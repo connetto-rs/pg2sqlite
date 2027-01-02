@@ -186,9 +186,9 @@ pub(crate) fn raising_denials<DB: sql_traits::traits::DatabaseLike>(
         })
         .peekable();
     let Some((refused, _)) = denied.peek() else { return translate(options, emit) };
-    let every = refused.every();
+    let asked = options.firing_roles().cloned().unwrap_or_else(|| refused.every());
     let denied: Vec<_> = denied.collect();
-    let answered = denied.iter().fold(every, |held, (roles, _)| held.without(roles));
+    let answered = denied.iter().fold(asked, |held, (roles, _)| held.without(roles));
     let answer = translate(&in_force_among(&answered, options), emit)?;
     Ok(denied
         .into_iter()
