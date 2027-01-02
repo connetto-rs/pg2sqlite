@@ -14,7 +14,7 @@ use sqlparser::ast::Value;
 use crate::{impls::batch_cache::address, options::Pg2SqliteOptions};
 
 /// The conditions an arm of a helper's set is read with.
-pub(crate) const CONDITIONS: [ArmCondition; 9] = [
+pub(crate) const CONDITIONS: [ArmCondition; 10] = [
     ArmCondition::Exclusion,
     ArmCondition::UnsetSetting,
     ArmCondition::SetSetting,
@@ -24,6 +24,7 @@ pub(crate) const CONDITIONS: [ArmCondition; 9] = [
     ArmCondition::Cap,
     ArmCondition::RequestCondition,
     ArmCondition::TableTest,
+    ArmCondition::WalkedTable,
 ];
 
 /// Answers the sets of helper calls against the schemas a translation holds

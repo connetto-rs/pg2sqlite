@@ -822,6 +822,9 @@ const EDGE: &str = "edge";
 const NEXT: &str = "next";
 const PREVIOUS: &str = "previous";
 
+/// The alias of the row an edge adds.
+const ADDED: &str = "added";
+
 /// The alias of the rows a called arm reads.
 const CALLED: &str = "called";
 /// The one column of a list of labels.
@@ -864,9 +867,11 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         declared: &[&DB::DataType],
         names: &[Ident],
     ) -> Result<Query, Error> {
+        let tables = walked_tables(set);
         // A walk reads the arms' rows as its own column and names what it
         // keeps.
         let walked = set.selection().is_some()
+            || !tables.is_empty()
             || set.arms().iter().any(|arm| matches!(arm, HelperArm::Walk(_)));
         let arm_names = if walked { &[] } else { names };
         let mut arms = Vec::new();
@@ -889,17 +894,25 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
                     }
                 }
                 if columns.len() > 1 {
-                    arms.push(self.memberships(&membership, &columns, arm_names)?);
+                    let read = self.memberships(&membership, &columns, arm_names)?;
+                    arms.push(numbering(read, &tables, [arm.keyed_table()], &[]));
                     continue;
                 }
             }
-            match arm {
-                HelperArm::Grant(grant) => arms.push(self.grant(grant, declared, arm_names)?),
-                HelperArm::Parent(parent) => arms.push(self.parent(parent, arm_names)?),
-                HelperArm::Called(called) => arms.push(self.called(called, declared, arm_names)?),
-                HelperArm::Walk(walk) => edges.push(self.edge(walk)?),
-                HelperArm::Setting(setting) => arms.push(setting_rows(setting, arm_names)),
-            }
+            let read = match arm {
+                HelperArm::Grant(grant) => self.grant(grant, declared, arm_names)?,
+                HelperArm::Parent(parent) => self.parent(parent, arm_names)?,
+                HelperArm::Called(called) => self.called(called, declared, arm_names)?,
+                HelperArm::Setting(setting) => setting_rows(setting, arm_names),
+                HelperArm::Walk(walk) => {
+                    let ends = [Some(walk.tree()), Some(walk.start())];
+                    let after_key = walk.key().len();
+                    let columns = [numbered(NEXT, after_key), numbered(PREVIOUS, after_key)];
+                    edges.push(numbering(self.edge(walk)?, &tables, ends, &columns));
+                    continue;
+                }
+            };
+            arms.push(numbering(read, &tables, [arm.keyed_table()], &[]));
         }
         let selection = match set.selection() {
             Some(selection) => {
@@ -921,17 +934,19 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             return Ok(make_query(None, arms));
         }
         // A walk holds its key's columns, and a selection reselects one.
-        let arity = set
-            .arms()
-            .iter()
-            .find_map(|arm| {
-                match arm {
-                    HelperArm::Walk(walk) => Some(walk.key().len()),
-                    _ => None,
-                }
-            })
-            .unwrap_or(1);
-        Ok(self.reached(arms, union(edges, SetQuantifier::All), selection, arity, names))
+        let walked_key = set.arms().iter().find_map(|arm| {
+            match arm {
+                HelperArm::Walk(walk) => Some(walk.key().len()),
+                _ => None,
+            }
+        });
+        let arity = match (walked_key, set.kept_table()) {
+            (Some(arity), _) => arity,
+            (None, Some(kept)) => kept.primary_key_columns(self.schema)?.count(),
+            (None, None) => 1,
+        };
+        let edges = union(edges, SetQuantifier::All);
+        Ok(self.reached(arms, edges, selection, arity, !tables.is_empty(), names))
     }
 
     /// The name and arguments of a call to `function` with `arguments`.
@@ -1093,8 +1108,11 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
 
     /// `WITH [RECURSIVE] <walk> (node_0, ...) AS (<arms> [UNION <step>])
     /// SELECT node_0 [AS <name>], ... FROM <walk> [WHERE (node_0, ...) IN
-    /// (<selection>)]`, a walk of `arity` columns, one step adding the next
-    /// row along every edge from a row the walk holds.
+    /// (<selection>)]`, a walk of a key of `arity` columns, one step adding the
+    /// next row along every edge from a row the walk holds.
+    ///
+    /// Where `numbered_tables`, the column after the key holds the number of
+    /// the key's table, and the query keeps the keys of table 0.
     ///
     /// The step joins the walk once, to the union of the edges, on every
     /// column, since both engines read a recursive reference in only one
@@ -1105,20 +1123,22 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         edges: Option<SetExpr>,
         selection: Option<SetExpr>,
         arity: usize,
+        numbered_tables: bool,
         names: &[Ident],
     ) -> Query {
+        let held_columns = arity + usize::from(numbered_tables);
         let walk = self.fresh_name("walk");
         let recursive = edges.is_some();
         let body = match edges {
             Some(edges) => {
-                let reached = (0..arity).map(|position| {
+                let reached = (0..held_columns).map(|position| {
                     equals(
                         qualified(EDGE, numbered(PREVIOUS, position)),
                         qualified(&walk.value, numbered(NODE, position)),
                     )
                 });
                 let step = make_simple_select(
-                    (0..arity)
+                    (0..held_columns)
                         .map(|position| {
                             SelectItem::UnnamedExpr(qualified(EDGE, numbered(NEXT, position)))
                         })
@@ -1149,7 +1169,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             alias: TableAlias {
                 explicit: false,
                 name: walk.clone(),
-                columns: (0..arity)
+                columns: (0..held_columns)
                     .map(|position| {
                         TableAliasColumnDef { name: numbered(NODE, position), data_type: None }
                     })
@@ -1162,8 +1182,11 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             closing_paren_token: AttachedToken::empty(),
         };
         let nodes = || (0..arity).map(|position| Expr::Identifier(numbered(NODE, position)));
-        let kept = selection
+        let selected = selection
             .map(|selection| in_query(row(nodes().collect()), make_query(None, selection)));
+        let of_kept_table = numbered_tables
+            .then(|| equals(Expr::Identifier(numbered(NODE, arity)), number_literal("0")));
+        let kept = conjunction(selected.into_iter().chain(of_kept_table));
         let with = With { with_token: AttachedToken::empty(), recursive, cte_tables: vec![cte] };
         let walked = make_simple_select(
             projection(nodes(), names),
@@ -1186,9 +1209,9 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
     }
 
     /// The edges of one walk, `SELECT <next> AS next_0, ..., <previous> AS
-    /// previous_0, ... FROM <table> [WHERE <conditions>]`, each from the row
-    /// the walk holds to the row it adds by every column of the key, kept to
-    /// the rows the walk's term follows.
+    /// previous_0, ... FROM <table> [JOIN <tree> AS added ON <key>] [WHERE
+    /// <conditions>]`, each from the row the walk holds to the row it adds by
+    /// every column of the key, kept to the rows the walk's term follows.
     fn edge(&mut self, walk: &WalkArm<'db, DB>) -> Result<SetExpr, Error> {
         self.read.push(walk.table());
         let (next, previous) = match walk.direction() {
@@ -1202,17 +1225,49 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         for test in walk.table_tests() {
             conditions.push(self.table_test(test));
         }
-        for exclusion in walk.exclusions() {
-            conditions.push(self.exclusion(exclusion, table_column(ARM))?);
-        }
-        for cap in walk.caps() {
-            conditions.push(self.cap(cap, cap_operand)?);
+        conditions.extend(self.set_conditions(ARM, walk.exclusions(), walk.caps())?);
+        let mut joins = Vec::new();
+        if let Some(added) = walk.added_row() {
+            self.read.push(walk.tree());
+            let key = walk.key().iter().zip(next).map(|(key, next)| {
+                equals(
+                    qualified(ADDED, declared_column_ident(*key)),
+                    qualified(ARM, declared_column_ident(*next)),
+                )
+            });
+            joins.push(Join {
+                relation: aliased_table(walk.tree(), ADDED),
+                global: false,
+                join_operator: JoinOperator::Join(
+                    conjunction(key).map_or(JoinConstraint::None, JoinConstraint::On),
+                ),
+            });
+            conditions.extend(restrictions(added.restrictions(), table_column(ADDED)));
+            conditions.extend(time_bounds(ADDED, added.time_bounds()));
+            conditions.extend(self.set_conditions(ADDED, added.exclusions(), added.caps())?);
         }
         Ok(SetExpr::Select(Box::new(make_simple_select(
             numbered_columns(next, NEXT).chain(numbered_columns(previous, PREVIOUS)).collect(),
-            from_relation(aliased_table(walk.table(), ARM)),
+            vec![TableWithJoins { relation: aliased_table(walk.table(), ARM), joins }],
             conjunction(conditions),
         ))))
+    }
+
+    /// What `exclusions` and then `caps` set on the row `relation` names.
+    fn set_conditions(
+        &mut self,
+        relation: &str,
+        exclusions: &[ExcludedSet<'db, DB, &'db <DB as DatabaseLike>::Column>],
+        caps: &[RowCap<'db, DB, CapOperand<'db, DB>>],
+    ) -> Result<Vec<Expr>, Error> {
+        let mut conditions = Vec::with_capacity(exclusions.len() + caps.len());
+        for exclusion in exclusions {
+            conditions.push(self.exclusion(exclusion, table_column(relation))?);
+        }
+        for cap in caps {
+            conditions.push(self.cap(cap, cap_operand(relation))?);
+        }
+        Ok(conditions)
     }
 
     /// `SELECT <key> FROM <table> WHERE <column> IN (<parents>) [AND
@@ -1228,12 +1283,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         for test in parent.table_tests() {
             conditions.push(self.table_test(test));
         }
-        for exclusion in parent.exclusions() {
-            conditions.push(self.exclusion(exclusion, table_column(ARM))?);
-        }
-        for cap in parent.caps() {
-            conditions.push(self.cap(cap, cap_operand)?);
-        }
+        conditions.extend(self.set_conditions(ARM, parent.exclusions(), parent.caps())?);
         Ok(SetExpr::Select(Box::new(make_simple_select(
             projection([qualified(ARM, declared_column_ident(parent.key()))], names),
             from_relation(aliased_table(parent.table(), ARM)),
@@ -1388,7 +1438,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         conditions.extend(restrictions(grant.restrictions(), table_column(ARM)));
         conditions.extend(time_bounds(ARM, grant.time_bounds()));
         for cap in grant.caps() {
-            conditions.push(self.cap(cap, cap_operand)?);
+            conditions.push(self.cap(cap, cap_operand(ARM))?);
         }
         for anti_join in grant.anti_joins() {
             conditions.push(self.anti_join(anti_join, table_column(ARM)));
@@ -1529,16 +1579,69 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
     }
 }
 
-/// An operand of a cap on a table's row, a column of the arm's row or of a
-/// row it joins, or a value.
-fn cap_operand<DB: sql_traits::traits::DatabaseLike>(operand: &CapOperand<'_, DB>) -> Expr {
-    match operand {
-        CapOperand::Column(column) => qualified(ARM, declared_column_ident(*column)),
-        CapOperand::Joined { row, column } => {
-            qualified(&joined_alias(*row), declared_column_ident(column))
+/// An operand of a cap on the table row `relation` names, a column of it or
+/// of a row it joins, or a value.
+fn cap_operand<DB: sql_traits::traits::DatabaseLike>(
+    relation: &str,
+) -> impl Fn(&CapOperand<'_, DB>) -> Expr + '_ {
+    move |operand| {
+        match operand {
+            CapOperand::Column(column) => qualified(relation, declared_column_ident(*column)),
+            CapOperand::Joined { row, column } => {
+                qualified(&joined_alias(*row), declared_column_ident(column))
+            }
+            CapOperand::Value(value) => Expr::Value(value.clone().into()),
         }
-        CapOperand::Value(value) => Expr::Value(value.clone().into()),
     }
+}
+
+/// The tables of the keys `set` walks, the one whose keys it returns first,
+/// or none where the keys are all of that one.
+///
+/// Keys of two tables may be equal, so a walk over several holds the number
+/// of each key's table, its place here.
+fn walked_tables<'db, DB: sql_traits::traits::DatabaseLike>(
+    set: &HelperSet<'db, DB>,
+) -> Vec<Option<&'db DB::Table>> {
+    let Some(kept) = set.kept_table() else { return Vec::new() };
+    let mut tables = vec![Some(kept)];
+    for arm in set.arms() {
+        let start = match arm {
+            HelperArm::Walk(walk) => Some(walk.start()),
+            _ => arm.keyed_table(),
+        };
+        for table in [arm.keyed_table(), start] {
+            if !tables.iter().any(|held| same_table(*held, table)) {
+                tables.push(table);
+            }
+        }
+    }
+    if tables.len() == 1 {
+        tables.clear();
+    }
+    tables
+}
+
+fn same_table<T>(left: Option<&T>, right: Option<&T>) -> bool {
+    left.map(ptr::from_ref) == right.map(ptr::from_ref)
+}
+
+/// `select` also returning, under `names`, the number each of `keyed` has
+/// among `tables`, or as it is where the walk numbers no table.
+fn numbering<T, const N: usize>(
+    mut select: SetExpr,
+    tables: &[Option<&T>],
+    keyed: [Option<&T>; N],
+    names: &[Ident],
+) -> SetExpr {
+    if let SetExpr::Select(select) = &mut select {
+        let numbers = keyed.into_iter().filter_map(|table| {
+            let number = tables.iter().position(|held| same_table(*held, table))?;
+            Some(number_literal(&number.to_string()))
+        });
+        select.projection.extend(projection(numbers, names));
+    }
+    select
 }
 
 /// An operand of a cap on a row of a called arm's set, a column or a label
