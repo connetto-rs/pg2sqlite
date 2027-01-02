@@ -310,10 +310,7 @@ impl Event {
 /// Whether the trigger `sql` fires under no `WHEN` condition and runs nothing
 /// but `SELECT RAISE(...)` with a literal message.
 fn only_raises(sql: &str) -> bool {
-    let Some(head) = sql.strip_prefix("CREATE TRIGGER ") else {
-        return false;
-    };
-    let mut tokens = Tokens { rest: head };
+    let mut tokens = Tokens { rest: sql };
     loop {
         match tokens.next() {
             Some(word) if word.eq_ignore_ascii_case("begin") => break,
