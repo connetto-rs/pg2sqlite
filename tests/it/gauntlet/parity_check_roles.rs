@@ -286,3 +286,21 @@ fn a_check_no_role_may_evaluate_holds_no_row_missing_the_column_it_reads() {
         assert_eq!(count(&mut sqlite, "SELECT count(*) FROM boxes_rls"), 2);
     }
 }
+
+/// `pack` writes the box as `keeper`, who may call `fits` where neither role
+/// may, and `bob` reads no size.
+#[test]
+fn a_body_writes_a_column_a_role_cannot_read_under_a_check_it_may_not_evaluate() {
+    let grants = format!(
+        "GRANT SELECT ON boxes TO alice; GRANT SELECT (id) ON boxes TO bob;
+         REVOKE EXECUTE ON FUNCTION fits(INT) FROM alice; {ORDERS}"
+    );
+    for schema in declared("public.fits(size)", &grants).into_iter().take(2) {
+        let (mut postgres, mut sqlite) = both(&schema, &delivering());
+        for (role, id) in [("alice", 7), ("bob", 8)] {
+            let insert = diesel::insert_into(orders::table).values(orders::id.eq(id));
+            assert_eq!(written!(postgres, sqlite, role, insert), Ok(()));
+        }
+        assert_eq!(count(&mut sqlite, "SELECT count(*) FROM boxes_rls"), 2);
+    }
+}

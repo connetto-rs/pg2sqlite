@@ -71,11 +71,6 @@ impl CheckRoles {
         self.writing.is_none() || self.writing.holds(position)
     }
 
-    /// Whether no acting role may write a row.
-    pub(crate) fn is_read_only(&self) -> bool {
-        self.writing.is_none()
-    }
-
     /// The check `translate` answers, judging the writes of the roles that
     /// may make one and holding for the others. A role denied what the check
     /// takes fails its own writes alone. `None` where every role that could
