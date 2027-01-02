@@ -141,11 +141,14 @@ enum Run {
 }
 
 /// `units` grouped in order into steps of at most [`PROGRAM_SIZE`], a larger
-/// unit being a step alone.
+/// unit being a step alone and an empty one none.
 fn grouped(units: Vec<Vec<Statement>>) -> Vec<Run> {
     let mut runs = Vec::new();
     let mut held = 0;
     for mut unit in units {
+        if unit.is_empty() {
+            continue;
+        }
         if unit.iter().any(ignores_the_write) {
             runs.push(Run::Inline(unit));
             continue;
