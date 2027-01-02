@@ -426,6 +426,46 @@ pub(crate) fn inlined_calls<'s, DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
+/// The PostgreSQL query answering the rows of `call` to `helper`, a `LANGUAGE
+/// sql` function returning a set, for a check that reads it before the call is
+/// translated. The calls its body makes stay as written, and whether a role
+/// may make the call is left to its translation.
+///
+/// # Errors
+///
+/// Refuses a call whose body the inliner cannot replace it with, and where the
+/// roles served get different bodies.
+pub(crate) fn inlined_set<'s, DB: sql_traits::traits::DatabaseLike>(
+    call: &Function,
+    helper: &'s DB::Function,
+    schema: &'s DB,
+    options: &TranslationContext<'s, DB>,
+) -> Result<Query, Error> {
+    let arguments = match &call.args {
+        FunctionArguments::List(list) => list.args.as_slice(),
+        _ => &[],
+    };
+    let types = returned_row_types(&call.name, helper, schema)?;
+    role_arms::same_for_all(options, |options| {
+        let columns = types
+            .iter()
+            .enumerate()
+            .map(|(position, &data_type)| {
+                (Ident::new(format!("column{}", position + 1)), data_type)
+            })
+            .collect();
+        let mut inliner = Inliner {
+            schema,
+            options,
+            expanding: Vec::new(),
+            keep_sets: true,
+            left_reading: false,
+        };
+        let rows = inliner.set(&call.name, arguments, helper, None, columns)?;
+        Ok(rows.into_query(false, schema))
+    })
+}
+
 /// `condition`, which a statement evaluates as the role [`calling_role`]
 /// answers, with each condition in it the acting role decides written as its
 /// value and the branch it rules out dropped, as the body of a helper is. A
