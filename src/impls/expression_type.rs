@@ -1,9 +1,16 @@
 //! The PostgreSQL type an expression has, read from what the statement writes.
 
-use alloc::borrow::Cow;
+use alloc::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+use core::{cell::RefCell, ops::ControlFlow};
 
 use sql_traits::{
-    structs::IdentifierCase, traits::DataTypeLike as _, utils::normalize_sqlparser_type,
+    structs::IdentifierCase,
+    traits::DataTypeLike as _,
+    utils::{normalize_sqlparser_type, walk::walk_expressions},
 };
 use sqlparser::{
     ast::{
@@ -24,6 +31,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        batch_cache::address,
         function_helpers::{positional_arity, relation_function, unnamed_arg},
         object_name::last_ident,
         shared_helpers::{
@@ -37,6 +45,11 @@ use crate::{
 /// PostgreSQL's name for the type of an untyped literal such as `NULL` or
 /// `'abc'`, which the call it is passed to decides.
 pub(crate) const UNKNOWN: &str = "unknown";
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    pub(crate) static CALL_TYPINGS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 /// The PostgreSQL type name of `expr`, or [`None`] when nothing the statement
 /// writes decides it.
@@ -317,15 +330,95 @@ fn builtin_type_name(builtin: BuiltinType) -> Option<&'static str> {
     })
 }
 
+/// What the calls typed in one scope against one schema return, by the
+/// address of each call.
+pub(crate) struct CallTypes {
+    /// The address of the schema, which outlives them.
+    schema: usize,
+    /// The addresses of the calls whose types are kept, those of the
+    /// expressions being read, which outlive them. A call built and dropped
+    /// while they are kept, as the evaluator builds one for `SUBSTRING(s
+    /// FROM 2)`, is typed each time.
+    kept: Rc<BTreeSet<usize>>,
+    types: RefCell<BTreeMap<usize, Option<String>>>,
+}
+
+impl CallTypes {
+    /// None yet, for the calls at `kept` typed against `schema`.
+    pub(crate) fn new<DB>(schema: &DB, kept: Rc<BTreeSet<usize>>) -> Self {
+        Self { schema: address(schema), kept, types: RefCell::default() }
+    }
+
+    /// Whether no call's type is kept.
+    pub(crate) fn keeps_none(&self) -> bool {
+        self.kept.is_empty()
+    }
+
+    /// The type `call` returns against `schema`, or the one `read` gives,
+    /// kept unless it is an error or `schema` is another one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error `read` raises.
+    fn kept<DB>(
+        &self,
+        call: &Function,
+        schema: &DB,
+        read: impl FnOnce() -> Result<Option<String>, Error>,
+    ) -> Result<Option<String>, Error> {
+        let at = address(call);
+        if address(schema) != self.schema || !self.kept.contains(&at) {
+            return read();
+        }
+        if let Some(kept) = self.types.borrow().get(&at) {
+            return Ok(kept.clone());
+        }
+        // Typing it keeps the types of the calls in its arguments.
+        let answer = read()?;
+        self.types.borrow_mut().insert(at, answer.clone());
+        Ok(answer)
+    }
+}
+
+/// The addresses of the calls `roots` make.
+pub(crate) fn call_addresses(roots: &[&Expr]) -> BTreeSet<usize> {
+    let mut addresses = BTreeSet::new();
+    for root in roots {
+        let _: ControlFlow<()> = walk_expressions(*root, |expr| {
+            if let Expr::Function(call) = expr {
+                addresses.insert(address(call));
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    addresses
+}
+
 /// The type `call` returns, resolved by sql-traits against the schema and
 /// PostgreSQL's builtins, then against the SQLiteGIS catalog when the call
-/// passes through to it.
-#[cfg_attr(feature = "std", recursive::recursive)]
+/// passes through to it, once per call where `options` keeps call types.
 pub(crate) fn call_type_name<DB: sql_traits::traits::DatabaseLike>(
     call: &Function,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
+    match options.call_types() {
+        Some(call_types) => {
+            call_types.kept(call, schema, || resolved_type_name(call, schema, options))
+        }
+        None => resolved_type_name(call, schema, options),
+    }
+}
+
+/// [`call_type_name`] without the kept types.
+#[cfg_attr(feature = "std", recursive::recursive)]
+fn resolved_type_name<DB: sql_traits::traits::DatabaseLike>(
+    call: &Function,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<String>, Error> {
+    #[cfg(all(test, feature = "std"))]
+    CALL_TYPINGS.set(CALL_TYPINGS.get() + 1);
     let argument_types =
         argument_type_names(call, |argument| type_name(argument, schema, options))?;
     let argument_types: Vec<Option<&str>> = argument_types.iter().map(Option::as_deref).collect();

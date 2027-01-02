@@ -18,6 +18,7 @@ use crate::{
     impls::{
         batch_cache::address,
         definition_answers::{Answers, DefinitionAnswers},
+        expression_type::CallTypes,
         request_zone::{RequestZone, ZoneUnavailable},
         role_set::RoleSet,
         stored_triggers::StoredTriggers,
@@ -541,6 +542,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// What the definitions of the columns `scope` reaches answer in this
     /// context.
     answers: Rc<DefinitionAnswers>,
+    /// What the calls typed in this context return, where an evaluation
+    /// keeps them.
+    call_types: Option<&'a CallTypes>,
 }
 
 /// The types placeholder positions fix, each by the placeholder's source
@@ -650,6 +654,8 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     /// New for each derived context, since what it changes may change what a
     /// definition answers.
     answers: Rc<DefinitionAnswers>,
+    /// `None` for each derived context, whose scope may type a call otherwise.
+    call_types: Option<&'a CallTypes>,
 }
 
 impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
@@ -683,6 +689,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             parameter_sink: context.parameter_sink,
             settled: context.settled,
             answers: Rc::default(),
+            call_types: None,
         }
     }
 
@@ -724,6 +731,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             parameter_sink: self.parameter_sink,
             settled: self.settled,
             answers: self.answers,
+            call_types: self.call_types,
         }
     }
 }
@@ -764,6 +772,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             parameter_sink: None,
             settled: false,
             answers: Rc::default(),
+            call_types: None,
         }
     }
     pub(crate) fn with_complete_schema(options: &'a Pg2SqliteOptions) -> Self {
@@ -924,6 +933,23 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     /// its own.
     pub(crate) fn over_another_scope(&self) -> TranslationContext<'_, DB> {
         ContextFields::borrowed(self).into_context(None, Some(self))
+    }
+
+    /// The same context keeping what the calls it types return in
+    /// `call_types`, which belong to its scope.
+    pub(crate) fn with_call_types<'s>(
+        &'s self,
+        call_types: &'s CallTypes,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.answers = Rc::clone(&self.answers);
+        fields.call_types = Some(call_types);
+        fields.into_context(self.scope, self.outer)
+    }
+
+    /// Where this context keeps what the calls it types return, if it does.
+    pub(crate) fn call_types(&self) -> Option<&'a CallTypes> {
+        self.call_types
     }
 
     /// The same context keeping what definitions answer in `answers`, which
@@ -1308,6 +1334,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             parameter_sink: None,
             settled: self.settled,
             answers: Rc::default(),
+            call_types: None,
         })
     }
 
@@ -1448,6 +1475,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             parameter_sink,
             settled,
             answers: _,
+            // Change how often a call is typed, never its type.
+            call_types: _,
         } = self;
         (parameter_types.is_empty() && parameter_sink.is_none()).then(|| {
             crate::impls::batch_cache::ExpansionContext {
@@ -2341,6 +2370,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             parameter_sink: None,
             settled: false,
             answers: Rc::default(),
+            call_types: None,
         }
     }
 }

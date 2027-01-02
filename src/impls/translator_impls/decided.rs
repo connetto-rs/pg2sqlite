@@ -203,28 +203,32 @@ impl<'d, 'o, DB: sql_traits::traits::DatabaseLike> Decider<'d, 'o, DB> {
 
     /// The boolean `expr` answers on every request, when it is one.
     pub(crate) fn truth(&self, expr: &Expr) -> Option<bool> {
-        let evaluation =
-            evaluate(expr, &PostgreSqlDialect {}, &mut self.context(), &Guarantees::new());
+        let evaluation = self.context().reading(&[expr], |context| {
+            evaluate(expr, &PostgreSqlDialect {}, context, &Guarantees::new())
+        });
         constant_boolean(&evaluation.ok()?)
     }
 
     /// The boolean `term` answers on every request as a term of an `OR`,
     /// when it is one.
     fn disjunct_truth(&self, term: &Expr) -> Option<bool> {
-        constant_boolean(&self.context().disjunct(term).ok()?)
+        let evaluation = self.context().reading(&[term], |context| context.disjunct(term));
+        constant_boolean(&evaluation.ok()?)
     }
 
     /// The boolean `operand = value` answers on every request, when it is
     /// one, as a simple `CASE` compares its operand with an arm's value.
     fn equality(&self, operand: &Expr, value: &Expr) -> Option<bool> {
-        let evaluation = evaluate_comparison(
-            operand,
-            value,
-            None,
-            &PostgreSqlDialect {},
-            &mut self.context(),
-            &Guarantees::new(),
-        );
+        let evaluation = self.context().reading(&[operand, value], |context| {
+            evaluate_comparison(
+                operand,
+                value,
+                None,
+                &PostgreSqlDialect {},
+                context,
+                &Guarantees::new(),
+            )
+        });
         constant_boolean(&evaluation.ok()?)
     }
 }
