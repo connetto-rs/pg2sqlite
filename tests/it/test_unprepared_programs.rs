@@ -227,6 +227,13 @@ CREATE TRIGGER w_inserted INSTEAD OF INSERT ON w BEGIN INSERT INTO t VALUES (NEW
 CREATE TEMP TRIGGER /* DELETE */ t_updated AFTER UPDATE OF x ON t BEGIN SELECT x FROM v10; END;
 CREATE VIEW deep AS SELECT x FROM v10;
 CREATE TRIGGER deep_updated INSTEAD OF UPDATE ON deep BEGIN SELECT 1; END;
+CREATE VIEW shut AS SELECT x FROM v10;
+CREATE TRIGGER shut_deleted INSTEAD OF DELETE ON shut BEGIN SELECT RAISE(ABORT, 'cannot delete'); END;
+CREATE TRIGGER shut_updated INSTEAD OF UPDATE ON shut FOR EACH ROW
+ BEGIN SELECT raise ( FAIL , 'it''s; END' ) ; SELECT RAISE(IGNORE); END;
+CREATE VIEW guarded AS SELECT x FROM v10;
+CREATE TRIGGER guarded_deleted INSTEAD OF DELETE ON guarded WHEN OLD.x > 0
+ BEGIN SELECT RAISE(ABORT, 'cannot delete'); END;
 ",
             doubling_views(10)
         ))
@@ -242,7 +249,7 @@ CREATE TRIGGER deep_updated INSTEAD OF UPDATE ON deep BEGIN SELECT 1; END;
         })
         .collect();
     listed.sort_unstable();
-    let view_reads: Vec<(String, String)> = ["v8", "v9", "v10", "deep"]
+    let view_reads: Vec<(String, String)> = ["v8", "v9", "v10", "deep", "shut", "guarded"]
         .into_iter()
         .map(|view| (format!("SELECT * FROM \"main\".\"{view}\""), view.to_owned()))
         .collect();
@@ -256,6 +263,7 @@ CREATE TRIGGER deep_updated INSTEAD OF UPDATE ON deep BEGIN SELECT 1; END;
         ("UPDATE \"main\".\"b\" SET \"x\" = \"x\", \"y\" = \"y\"", vec!["b_updated"]),
         ("UPDATE \"main\".\"t\" SET \"x\" = \"x\"", vec!["t_updated"]),
         ("UPDATE \"main\".\"deep\"", vec!["deep_updated"]),
+        ("DELETE FROM \"main\".\"guarded\"", vec!["guarded_deleted"]),
     ];
     expected.extend(view_reads.iter().map(|(read, view)| (read.as_str(), vec![view.as_str()])));
     expected.sort_unstable();
