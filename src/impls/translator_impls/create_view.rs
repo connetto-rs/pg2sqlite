@@ -203,10 +203,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
         schema: &DB,
         options: &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<RoleSet>, Error> {
-        match self.stored {
-            Some(view) if !self.temporary => view_table::translated_for(view, schema, options),
-            _ => Ok(None),
-        }
+        let Some(view) = self.stored else { return Ok(None) };
+        view_table::translated_for(view, schema, options)
     }
 
     /// The owner of a view no acting role may read or write, the role

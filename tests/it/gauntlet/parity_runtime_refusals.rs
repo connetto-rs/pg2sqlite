@@ -155,6 +155,17 @@ macro_rules! answered {
     }};
 }
 
+/// Writes a small and a large entry as `alice` on both engines.
+fn write_entries(postgres: &mut ServerDatabase, sqlite: &mut SqliteConnection) {
+    for id in [1, 9] {
+        let entry = diesel::insert_into(entries::table).values(entries::id.eq(id));
+        let written = answered!(postgres, *sqlite, "alice", |connection| {
+            entry.execute(connection).map(drop)
+        });
+        assert_eq!(written, Ok(()));
+    }
+}
+
 #[test]
 fn a_policy_calling_what_the_role_may_not_is_refused_with_the_error_postgresql_reports() {
     for (schema, message) in [
@@ -396,13 +407,7 @@ fn a_function_reading_a_view_as_its_owner_spares_a_role_never_calling_it() {
              SELECT id, CASE WHEN public.has_large(id) THEN 'large' END AS value FROM entries;
          GRANT SELECT ON computed TO alice;"
     ));
-    for id in [1, 9] {
-        let entry = diesel::insert_into(entries::table).values(entries::id.eq(id));
-        let written = answered!(postgres, sqlite, "alice", |connection| {
-            entry.execute(connection).map(drop)
-        });
-        assert_eq!(written, Ok(()));
-    }
+    write_entries(&mut postgres, &mut sqlite);
     let tag = (tags::id.eq(9), tags::label.eq("x"), tags::scalar.eq("y"));
     let tag = diesel::insert_into(tags::table).values(tag);
     let written =
@@ -452,13 +457,7 @@ fn an_owners_view_calling_a_function_spares_a_role_that_cannot_read_it() {
          ALTER VIEW biggest OWNER TO keeper;
          GRANT SELECT ON biggest TO alice;"
     ));
-    for id in [1, 9] {
-        let entry = diesel::insert_into(entries::table).values(entries::id.eq(id));
-        let written = answered!(postgres, sqlite, "alice", |connection| {
-            entry.execute(connection).map(drop)
-        });
-        assert_eq!(written, Ok(()));
-    }
+    write_entries(&mut postgres, &mut sqlite);
     let ids = biggest::table.select(biggest::id);
     let read = answered!(postgres, sqlite, "alice", |connection| ids.load::<i32>(connection));
     assert_eq!(read, Ok(vec![9]));
