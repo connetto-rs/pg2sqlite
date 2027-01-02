@@ -39,7 +39,7 @@ use sqlparser::ast::{
     ArrayElemTypeDef, BinaryOperator, CaseWhen, CastKind, Cte, CteAsMaterialized, DataType,
     Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
     FunctionArguments, Ident, InTarget, Join, JoinConstraint, JoinOperator, ObjectName,
-    ObjectNamePart, Query, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias,
+    ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias,
     TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins, Value, ValueWithSpan,
     Visitor, VisitorMut, WildcardAdditionalOptions, With, helpers::attached_token::AttachedToken,
 };
@@ -918,7 +918,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             Some(selection) => {
                 let mut kept = Vec::new();
                 for arm in selection {
-                    kept.push(self.grant(arm, &[], &[])?);
+                    kept.push(SetExpr::Select(Box::new(self.grant(arm, &[], &[])?)));
                 }
                 // A selection none of whose arms keeps a row keeps no value.
                 let Some(kept) = union(kept, SetQuantifier::None) else {
@@ -1212,7 +1212,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
     /// previous_0, ... FROM <table> [JOIN <tree> AS added ON <key>] [WHERE
     /// <conditions>]`, each from the row the walk holds to the row it adds by
     /// every column of the key, kept to the rows the walk's term follows.
-    fn edge(&mut self, walk: &WalkArm<'db, DB>) -> Result<SetExpr, Error> {
+    fn edge(&mut self, walk: &WalkArm<'db, DB>) -> Result<Select, Error> {
         self.read.push(walk.table());
         let (next, previous) = match walk.direction() {
             WalkDirection::Down => (walk.child(), walk.parent()),
@@ -1246,11 +1246,11 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             conditions.extend(time_bounds(ADDED, added.time_bounds()));
             conditions.extend(self.set_conditions(ADDED, added.exclusions(), added.caps())?);
         }
-        Ok(SetExpr::Select(Box::new(make_simple_select(
+        Ok(make_simple_select(
             numbered_columns(next, NEXT).chain(numbered_columns(previous, PREVIOUS)).collect(),
             vec![TableWithJoins { relation: aliased_table(walk.table(), ARM), joins }],
             conjunction(conditions),
-        ))))
+        ))
     }
 
     /// What `exclusions` and then `caps` set on the row `relation` names.
@@ -1272,7 +1272,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
 
     /// `SELECT <key> FROM <table> WHERE <column> IN (<parents>) [AND
     /// <conditions>]`.
-    fn parent(&mut self, parent: &ParentArm<'db, DB>, names: &[Ident]) -> Result<SetExpr, Error> {
+    fn parent(&mut self, parent: &ParentArm<'db, DB>, names: &[Ident]) -> Result<Select, Error> {
         self.read.push(parent.table());
         let parents = self.source_set(parent.source(), parent.set())?;
         let mut conditions =
@@ -1284,11 +1284,11 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             conditions.push(self.table_test(test));
         }
         conditions.extend(self.set_conditions(ARM, parent.exclusions(), parent.caps())?);
-        Ok(SetExpr::Select(Box::new(make_simple_select(
+        Ok(make_simple_select(
             projection([qualified(ARM, declared_column_ident(parent.key()))], names),
             from_relation(aliased_table(parent.table(), ARM)),
             conjunction(conditions),
-        ))))
+        ))
     }
 
     /// The arms reading `membership`'s set through each of `columns` as one.
@@ -1306,7 +1306,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         membership: &Membership<'_, 'db, DB>,
         columns: &[&'db <DB as DatabaseLike>::Column],
         names: &[Ident],
-    ) -> Result<SetExpr, Error> {
+    ) -> Result<Select, Error> {
         self.read.push(membership.table);
         let relation =
             self.source_relation(membership.source, membership.set, &[called_column(0)])?;
@@ -1333,7 +1333,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             }),
         );
         select.distinct = Some(Distinct::Distinct);
-        Ok(SetExpr::Select(Box::new(select)))
+        Ok(select)
     }
 
     /// `SELECT <returned> FROM f(...) AS called (<columns>) [CROSS JOIN
@@ -1345,7 +1345,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         called: &CalledArm<'db, DB>,
         declared: &[&DB::DataType],
         names: &[Ident],
-    ) -> Result<SetExpr, Error> {
+    ) -> Result<Select, Error> {
         let arity = match called.source() {
             // A helper returning `SETOF` a scalar type declares no column.
             SetSource::Helper(call) => call.function().returned_columns(self.schema).count().max(1),
@@ -1377,11 +1377,11 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
             returned_values(called.returned(), declared, self.schema, |position| {
                 set_column(SetColumn::Set(*position))
             });
-        Ok(SetExpr::Select(Box::new(make_simple_select(
+        Ok(make_simple_select(
             projection(returned, names),
             vec![TableWithJoins { relation, joins: labels }],
             conjunction(conditions),
-        ))))
+        ))
     }
 
     /// `SELECT <returned> FROM <table> [JOIN <joined table> ON <key>]...
@@ -1392,7 +1392,7 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
         grant: &GrantArm<'db, DB>,
         declared: &[&DB::DataType],
         names: &[Ident],
-    ) -> Result<SetExpr, Error> {
+    ) -> Result<Select, Error> {
         self.read.push(grant.table());
         let mut conditions = Vec::new();
         let mut joins = Vec::new();
@@ -1451,11 +1451,11 @@ impl<'db, DB: sql_traits::traits::DatabaseLike> Lowering<'_, 'db, DB> {
                 qualified(ARM, declared_column_ident(column))
             });
         joins.extend(labels);
-        Ok(SetExpr::Select(Box::new(make_simple_select(
+        Ok(make_simple_select(
             projection(returned, names),
             vec![TableWithJoins { relation: aliased_table(grant.table(), ARM), joins }],
             conjunction(conditions),
-        ))))
+        ))
     }
 
     /// `<setting> IS NOT NULL` and `<setting> <> <value>` for each excluded
@@ -1629,19 +1629,17 @@ fn same_table<T>(left: Option<&T>, right: Option<&T>) -> bool {
 /// `select` also returning, under `names`, the number each of `keyed` has
 /// among `tables`, or as it is where the walk numbers no table.
 fn numbering<T, const N: usize>(
-    mut select: SetExpr,
+    mut select: Select,
     tables: &[Option<&T>],
     keyed: [Option<&T>; N],
     names: &[Ident],
 ) -> SetExpr {
-    if let SetExpr::Select(select) = &mut select {
-        let numbers = keyed.into_iter().filter_map(|table| {
-            let number = tables.iter().position(|held| same_table(*held, table))?;
-            Some(number_literal(&number.to_string()))
-        });
-        select.projection.extend(projection(numbers, names));
-    }
-    select
+    let numbers = keyed.into_iter().filter_map(|table| {
+        let number = tables.iter().position(|held| same_table(*held, table))?;
+        Some(number_literal(&number.to_string()))
+    });
+    select.projection.extend(projection(numbers, names));
+    SetExpr::Select(Box::new(select))
 }
 
 /// An operand of a cap on a row of a called arm's set, a column or a label
@@ -2076,7 +2074,7 @@ fn request<DB: sql_traits::traits::DatabaseLike>(
 /// `SELECT <returned> FROM <unpacked> AS request_rows (...)`, every element
 /// or every row of the set the request carries, read as the body reads it,
 /// projected under `names`.
-fn setting_rows(arm: &SettingArm<'_>, names: &[Ident]) -> SetExpr {
+fn setting_rows(arm: &SettingArm<'_>, names: &[Ident]) -> Select {
     let read =
         |empty_is_null| setting_read(arm.setting().name(), arm.raises_when_unset(), empty_is_null);
     let elements = || {
@@ -2117,11 +2115,7 @@ fn setting_rows(arm: &SettingArm<'_>, names: &[Ident]) -> SetExpr {
             (rows, returned.collect())
         }
     };
-    SetExpr::Select(Box::new(make_simple_select(
-        projection(returned, names),
-        from_relation(rows),
-        None,
-    )))
+    make_simple_select(projection(returned, names), from_relation(rows), None)
 }
 
 /// `jsonb_to_recordset(<read>::jsonb) AS request_rows ("<field>" <type>,
