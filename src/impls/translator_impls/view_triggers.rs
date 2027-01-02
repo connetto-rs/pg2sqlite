@@ -1571,6 +1571,9 @@ impl<DB: sql_traits::traits::DatabaseLike> Written<'_, DB> {
                 )
             })
         };
+        let roles = super::view_table::translated_for(self.view, schema, options)?;
+        let computing = roles.as_ref().map(|roles| options.firing_for(roles, false));
+        let options = computing.as_ref().unwrap_or(options);
         definer::run_through_view(owner, translated, &refusal, schema, options)
     }
 

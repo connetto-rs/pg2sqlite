@@ -39,6 +39,7 @@ use crate::{
             make_query, make_simple_select, plain_table_factor, plain_table_with_joins,
         },
         relation_scope::RelationScopes,
+        role_set::RoleSet,
         scoped_relations::relation_occurrences,
         session_variable::served_roles,
     },
@@ -94,6 +95,9 @@ impl TranslatorWithContext for CreateView {
 
         let source = Source::declared(self, options.written_schema().unwrap_or(schema), schema)?;
         let temporary = source.temporary;
+        let roles = source.translated_for(schema, options)?;
+        let computing = roles.as_ref().map(|roles| options.firing_for(roles, false));
+        let options = computing.as_ref().unwrap_or(options);
         let owner = source.unread_owner(schema, options)?;
         let running_as = owner.map(|owner| options.with_running_as(owner));
         let query =
@@ -188,6 +192,23 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> Source<'a, DB> {
         })
     }
 
+    /// The roles the view is translated for, as [`view_table::translated_for`]
+    /// answers them.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`view_table::translated_for`] does.
+    fn translated_for(
+        &self,
+        schema: &DB,
+        options: &crate::options::TranslationContext<'_, DB>,
+    ) -> Result<Option<RoleSet>, Error> {
+        match self.stored {
+            Some(view) if !self.temporary => view_table::translated_for(view, schema, options),
+            _ => Ok(None),
+        }
+    }
+
     /// The owner of a view no acting role may read or write, the role
     /// PostgreSQL then evaluates it as whenever a body reads it. `None` for a
     /// view an acting role reaches itself, and for one reading as its caller.
@@ -273,7 +294,9 @@ pub(super) fn checked_body<DB: sql_traits::traits::DatabaseLike>(
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<Query>, Error> {
     let source = Source::declared(view, options.written_schema().unwrap_or(schema), schema)?;
-    let body = body(&source, schema, options, true, &mut |_| {})?;
+    let roles = source.translated_for(schema, options)?;
+    let computing = roles.as_ref().map(|roles| options.firing_for(roles, false));
+    let body = body(&source, schema, computing.as_ref().unwrap_or(options), true, &mut |_| {})?;
     Ok(body.unfiltered.then_some(body.query))
 }
 
@@ -289,7 +312,9 @@ pub(super) fn stored_checked_body<DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Option<Query>, Error> {
     let name = view.view_name();
     let source = Source::stored(view, &name, view.is_temporary(), schema)?;
-    let body = body(&source, schema, options, true, &mut |_| {})?;
+    let roles = source.translated_for(schema, options)?;
+    let computing = roles.as_ref().map(|roles| options.firing_for(roles, false));
+    let body = body(&source, schema, computing.as_ref().unwrap_or(options), true, &mut |_| {})?;
     Ok(body.unfiltered.then_some(body.query))
 }
 
@@ -326,7 +351,7 @@ fn checked_rows<DB: sql_traits::traits::DatabaseLike>(
 /// # Errors
 ///
 /// Fails as translating the view does, and refuses a view held as a table
-/// alone for the acting roles a runtime role function answers.
+/// alone which a role running the body may not `SELECT` in full.
 fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,
     temporary: bool,
@@ -339,9 +364,12 @@ fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
     let declaring = options.declaring_for_body();
     let running_as = options.running_as().map(|owner| declaring.with_running_as(owner));
     let reading = running_as.as_ref().unwrap_or(&declaring);
-    for role in served_roles(schema, options)? {
+    for (position, role) in served_roles(schema, options)?.into_iter().enumerate() {
         if !unreadable_columns(view, role, schema)?.is_empty() {
             if let ViewShape::Table(_) = ViewShape::of(view, schema, &declaring)? {
+                if !runs_body(position, options) {
+                    continue;
+                }
                 return Err(Error::forward_refusal(format!(
                     "a body running with its owner's rights reads view {name}, which the replica \
                      holds as a table of the rows the server delivers, and the acting role '{}' \
@@ -362,6 +390,18 @@ fn refused_view_rows<DB: sql_traits::traits::DatabaseLike>(
     let rows = view_rows(view, temporary, schema, reading, false)?;
     let shown = view_rows(view, temporary, schema, &declaring, false)?;
     Ok(if rows == shown { None } else { rows.map(Box::new) })
+}
+
+/// Whether the role at `position` among the ones served runs the body being
+/// translated.
+fn runs_body<DB: sql_traits::traits::DatabaseLike>(
+    position: usize,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> bool {
+    if options.is_settled() {
+        return options.position_in_force() == Some(position);
+    }
+    options.firing_roles().is_none_or(|roles| roles.holds(position))
 }
 
 /// Points each read `statement`, translated to run with its owner's rights,

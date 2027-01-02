@@ -210,6 +210,37 @@ impl ViewShape {
     }
 }
 
+/// The roles the SQLite view standing for `view` is translated for, `None`
+/// where it is for every role served. One getting nothing of the view, which
+/// reads a table it does not receive, is left out. One the server delivers the
+/// rows counts, since it reads the same SQLite view as the roles computing
+/// them, and so does one receiving every table, whose writes in a body running
+/// as another role reach the rows the view shows. A temporary view is read by
+/// its name in such a body, so every role counts.
+///
+/// # Errors
+///
+/// Fails as [`ViewShape::of`] does.
+pub(crate) fn translated_for<DB: sql_traits::traits::DatabaseLike>(
+    view: &DB::View,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<RoleSet>, Error> {
+    if view.is_temporary() {
+        return Ok(None);
+    }
+    let roles = session_variable::served_roles(schema, options)?;
+    let mut shown = RoleSet::empty(roles.len());
+    for (position, role) in roles.into_iter().enumerate() {
+        if ViewForm::of(view, role, schema, options)? != ViewForm::Off
+            || !reads_past(view, role, schema, options, false)?
+        {
+            shown.insert(position);
+        }
+    }
+    Ok(Some(shown).filter(|roles| !roles.is_none() && !roles.is_every()))
+}
+
 /// Whether the policies of a table `view` reads bind `owner`.
 fn policies_bind<DB: sql_traits::traits::DatabaseLike>(
     view: &DB::View,

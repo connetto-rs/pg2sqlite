@@ -10,7 +10,9 @@ use sqlstate::pg;
 
 use crate::{
     helpers::postgres::{ServerDatabase, apply, fresh_database},
-    test_runtime_role::{act_as, batch, deliver, options, refusal, replica, replica_with},
+    test_runtime_role::{
+        act_as, authorize, batch, count, deliver, options, refusal, replica, replica_with,
+    },
 };
 
 /// `alice` may lock no row of either table and `bob` those of both.
@@ -430,4 +432,162 @@ fn a_function_reading_a_view_as_its_owner_spares_a_role_never_calling_it() {
         });
         assert_eq!(called, expected, "{role}");
     }
+}
+
+diesel::table! {
+    biggest (id) {
+        id -> Integer,
+    }
+}
+
+/// `biggest` and the view `sized` it reads both run as `keeper`, no acting
+/// role may read `sized`, and `bob` may read neither.
+#[test]
+fn an_owners_view_calling_a_function_spares_a_role_that_cannot_read_it() {
+    let (mut postgres, mut sqlite) = both(&format!(
+        "{SHOWN}
+         CREATE VIEW sized AS SELECT id, public.is_large(id) AS large FROM public.entries;
+         ALTER VIEW sized OWNER TO keeper;
+         CREATE VIEW biggest AS SELECT id FROM public.sized WHERE large;
+         ALTER VIEW biggest OWNER TO keeper;
+         GRANT SELECT ON biggest TO alice;"
+    ));
+    for id in [1, 9] {
+        let entry = diesel::insert_into(entries::table).values(entries::id.eq(id));
+        let written = answered!(postgres, sqlite, "alice", |connection| {
+            entry.execute(connection).map(drop)
+        });
+        assert_eq!(written, Ok(()));
+    }
+    let ids = biggest::table.select(biggest::id);
+    let read = answered!(postgres, sqlite, "alice", |connection| ids.load::<i32>(connection));
+    assert_eq!(read, Ok(vec![9]));
+
+    let authorizer = authorize(&mut sqlite, "bob");
+    let error = ids.load::<i32>(&mut sqlite).expect_err("bob may not read the view");
+    assert_eq!(
+        authorizer.refusal(&error).as_deref(),
+        Some("42501: permission denied for view biggest"),
+        "{error}"
+    );
+}
+
+/// `totals` reads a table no acting role receives, so the replica holds the
+/// view as a table, which `has_total` reads as `keeper`.
+const TOTALS: &str = "
+    CREATE ROLE keeper BYPASSRLS;
+    CREATE TABLE sealed (id INT PRIMARY KEY);
+    GRANT SELECT ON sealed TO keeper;
+    CREATE VIEW totals AS SELECT id FROM public.sealed;
+    ALTER VIEW totals OWNER TO keeper;
+    GRANT SELECT ON totals TO alice, keeper;
+    CREATE FUNCTION has_total(total INTEGER) RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
+        SET search_path = pg_catalog, pg_temp
+        AS $$ SELECT EXISTS (SELECT 1 FROM public.totals WHERE id = total) $$;
+    ALTER FUNCTION has_total(INTEGER) OWNER TO keeper;
+    REVOKE ALL ON FUNCTION has_total(INTEGER) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION has_total(INTEGER) TO alice;";
+
+/// What `has_total` answers a client.
+#[derive(diesel::QueryableByName, Debug, PartialEq)]
+struct Totalled {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    has_total: bool,
+}
+
+#[test]
+fn a_function_reading_a_delivered_view_as_its_owner_spares_a_role_never_calling_it() {
+    let (mut postgres, mut sqlite) = both(TOTALS);
+    apply(postgres.connection(), "INSERT INTO sealed VALUES (1)").expect("seed PostgreSQL");
+    act_as(Some("alice"));
+    deliver(&mut sqlite, "INSERT INTO totals (id) VALUES (1)");
+    let refused = "permission denied for function has_total".to_owned();
+    for (role, total, expected) in [
+        ("alice", 1, Ok(Totalled { has_total: true })),
+        ("alice", 2, Ok(Totalled { has_total: false })),
+        ("bob", 1, Err((pg::INSUFFICIENT_PRIVILEGE, refused))),
+    ] {
+        // The query DSL has no form for a function called in `FROM`.
+        let call = format!("SELECT has_total FROM has_total({total})");
+        let called = answered!(postgres, sqlite, role, |connection| {
+            diesel::sql_query(&call).get_result::<Totalled>(connection)
+        });
+        assert_eq!(called, expected, "{role} asks for {total}");
+    }
+}
+
+#[test]
+fn a_function_reading_a_delivered_view_as_its_owner_is_refused_for_a_role_calling_it() {
+    let refused = refusal(
+        &format!(
+            "{TOTALS}
+             GRANT EXECUTE ON FUNCTION has_total(INTEGER) TO bob;
+             CREATE TABLE tags (id INT PRIMARY KEY);
+             GRANT SELECT ON tags TO alice, bob;
+             ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY total ON tags USING (public.has_total(id));"
+        ),
+        &options(),
+    );
+    assert!(refused.contains("the acting role 'bob' may not SELECT every column"), "{refused}");
+}
+
+/// `bob` receives `tags` and not `entries`, so a body writing `large` as its
+/// owner would miss on the replica a row PostgreSQL writes when he runs it.
+#[test]
+fn an_unread_view_calling_a_function_is_refused_for_a_role_receiving_its_table_alone() {
+    let refused = refusal(
+        &format!(
+            "{SHOWN}
+             CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+             GRANT SELECT ON tags TO alice, bob;
+             GRANT SELECT, UPDATE ON tags TO keeper;
+             CREATE VIEW large AS SELECT id, label FROM public.tags WHERE public.is_large(id);
+             ALTER VIEW large OWNER TO keeper;"
+        ),
+        &options(),
+    );
+    assert!(refused.contains("on which bob holds no privilege"), "{refused}");
+}
+
+diesel::table! {
+    renames (id) {
+        id -> Integer,
+    }
+}
+
+/// The policies of `tags` bind `keeper`, so PostgreSQL refuses `bob` the view,
+/// which the trigger his insert fires still writes as `keeper`. His replica
+/// holds no row of `entries` to tell a large tag from.
+#[test]
+fn a_body_writing_an_owners_view_never_skips_a_row_the_replica_cannot_judge() {
+    let bound = SHOWN.replace("CREATE ROLE keeper BYPASSRLS", "CREATE ROLE keeper");
+    let mut sqlite = replica(&format!(
+        "{bound}
+         CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
+         GRANT SELECT ON tags TO alice, bob;
+         GRANT SELECT, UPDATE ON tags TO keeper;
+         ALTER TABLE tags ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY every ON tags USING (id > 0);
+         CREATE VIEW large AS SELECT id, label FROM public.tags WHERE public.is_large(id);
+         ALTER VIEW large OWNER TO keeper;
+         GRANT SELECT ON large TO alice;
+         CREATE TABLE renames (id INT PRIMARY KEY);
+         GRANT SELECT, INSERT ON renames TO bob;
+         CREATE FUNCTION rename_tag() RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER
+             SET search_path = pg_catalog, pg_temp
+             AS $$ BEGIN
+                 UPDATE public.large SET label = 'renamed' WHERE id = NEW.id;
+                 RETURN NEW;
+             END $$;
+         ALTER FUNCTION rename_tag() OWNER TO keeper;
+         CREATE TRIGGER renamed AFTER INSERT ON renames
+             FOR EACH ROW EXECUTE FUNCTION rename_tag();"
+    ));
+    deliver(&mut sqlite, "INSERT INTO tags (id, label) VALUES (9, 'named')");
+    act_as(Some("bob"));
+    let written =
+        diesel::insert_into(renames::table).values(renames::id.eq(9)).execute(&mut sqlite);
+    let renamed = count(&mut sqlite, "SELECT count(*) FROM tags WHERE label = 'renamed'");
+    assert!(written.is_err() || renamed == 1, "the insert left the tag as it was");
 }
