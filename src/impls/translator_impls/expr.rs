@@ -316,7 +316,7 @@ fn translate_fts_expression<DB: sql_traits::traits::DatabaseLike>(
     let mut table: Option<&<DB as DatabaseLike>::Table> = None;
     for reference in &references {
         let mut resolved = None;
-        for definition in options.column_definitions(reference, None) {
+        for (_, definition) in options.column_definitions(reference, None) {
             match definition.map_err(|_| unresolved_table())? {
                 Some(ColumnDefinition::Base { table, .. }) => {
                     resolved = Some(table);
@@ -1967,6 +1967,20 @@ fn require_replayable<DB: sql_traits::traits::DatabaseLike>(
 /// The pgvector type sqlite-vec cannot store that `expr` evaluates to, read
 /// through columns, scalar subqueries and nested expressions.
 fn unstored_vector_operand<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<Option<UnstoredVector>, crate::errors::Error> {
+    options.kept_answer(
+        expr,
+        schema,
+        |answers| &answers.unstored_vectors,
+        || unkept_unstored_vector_operand(expr, schema, options),
+    )
+}
+
+/// [`unstored_vector_operand`], read anew.
+fn unkept_unstored_vector_operand<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -5088,7 +5102,7 @@ fn reject_unstored_vector_reference<DB: sql_traits::traits::DatabaseLike>(
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => None,
         _ => return Ok(()),
     };
-    for definition in options.column_definitions(expr, pseudo_reference) {
+    for (_, definition) in options.column_definitions(expr, pseudo_reference) {
         let Some(definition) = definition? else { continue };
         if let ColumnDefinition::Base { column, .. } = definition
             && let Some(unstored) = UnstoredVector::declared(

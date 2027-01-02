@@ -269,7 +269,12 @@ pub(crate) fn owned_type_name<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
-    Ok(type_name(expr, schema, options)?.map(Cow::into_owned))
+    options.kept_answer(
+        expr,
+        schema,
+        |answers| &answers.type_names,
+        || Ok(type_name(expr, schema, options)?.map(Cow::into_owned)),
+    )
 }
 
 /// The type PostgreSQL's `select_common_type` settles on for `values`, as

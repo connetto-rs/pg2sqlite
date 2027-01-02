@@ -198,7 +198,7 @@ pub(crate) fn reverse_written_value<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Expr, Error> {
-    let Some(Ok(Some(_))) = options.column_definitions(column, None).next() else {
+    let Some((_, Ok(Some(_)))) = options.column_definitions(column, None).next() else {
         return Ok(value);
     };
     let value = match scale_of(column, schema, options).filter(|scale| *scale > 0) {

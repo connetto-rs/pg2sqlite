@@ -381,9 +381,15 @@ pub(crate) enum DeclaredCollation<'d, DB: sql_traits::traits::DatabaseLike> {
     /// The collation a `COLLATE` clause names.
     Named(Cow<'d, ObjectName>),
     /// The collation PostgreSQL derives for a call from the arguments it
-    /// writes, read in `scope`, which the column of a function of one output
-    /// called in `FROM` takes.
-    Call { arguments: &'d [FunctionArg], scope: ColumnDefinitionScope<'d, 'd, 'd, DB> },
+    /// writes, which the column of a function of one output called in `FROM`
+    /// takes.
+    Call {
+        arguments: &'d [FunctionArg],
+        /// The scope the arguments are read in.
+        scope: ColumnDefinitionScope<'d, 'd, 'd, DB>,
+        /// The context whose own scope reaches the column.
+        home: &'d crate::options::TranslationContext<'d, DB>,
+    },
     /// A collation the declaration changes without naming it.
     Unnamed,
 }
@@ -476,10 +482,12 @@ enum FunctionResultDeclaration<'d, DB: sql_traits::traits::DatabaseLike> {
     Row(ColumnDefinition<'d, 'd, 'd, DB>),
 }
 
-/// The declaration or row column that determines a function result's type.
+/// The declaration or row column that determines the type of a function
+/// result the own scope of `home` reaches.
 fn function_result_declaration<'d, DB: sql_traits::traits::DatabaseLike>(
     data_type: &FunctionResultType<'d, 'd, 'd, DB>,
     schema: &'d DB,
+    home: &'d crate::options::TranslationContext<'d, DB>,
 ) -> Option<FunctionResultDeclaration<'d, DB>> {
     let declared = |name: &str| {
         crate::impls::expression_type::parse_type_name(name).map(|data_type| {
@@ -493,7 +501,7 @@ fn function_result_declaration<'d, DB: sql_traits::traits::DatabaseLike>(
         FunctionResultType::Scalar { name, arguments, scope } => {
             ColumnDeclaration::of(
                 declared(name)?,
-                DeclaredCollation::Call { arguments, scope: *scope },
+                DeclaredCollation::Call { arguments, scope: *scope, home },
                 schema,
             )
         }
@@ -637,7 +645,7 @@ fn read_scoped_declaration<T, DB: sql_traits::traits::DatabaseLike>(
     }
 
     let mut tried_any = false;
-    for definition in options.column_definitions(reference, pseudo_row_reference) {
+    for (home, definition) in options.column_definitions(reference, pseudo_row_reference) {
         tried_any = true;
         let Some(definition) = definition.map_err(|error| {
             unresolved_reference(
@@ -651,7 +659,7 @@ fn read_scoped_declaration<T, DB: sql_traits::traits::DatabaseLike>(
         return match evaluate_definition(
             &definition,
             schema,
-            options,
+            home,
             &read_column,
             &read_expression,
             combine,
@@ -682,11 +690,12 @@ enum DefinitionValue<T> {
     Opaque,
 }
 
+/// Reads `definition`, which the own scope of `home` reaches.
 #[cfg_attr(feature = "std", recursive::recursive)]
 fn evaluate_definition<T, DB: sql_traits::traits::DatabaseLike>(
     definition: &ColumnDefinition<'_, '_, '_, DB>,
     schema: &DB,
-    options: &crate::options::TranslationContext<'_, DB>,
+    home: &crate::options::TranslationContext<'_, DB>,
     read_column: &impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: &impl Fn(
         &Expr,
@@ -696,14 +705,14 @@ fn evaluate_definition<T, DB: sql_traits::traits::DatabaseLike>(
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<DefinitionValue<T>, crate::errors::Error> {
     let evaluate = |definition: &ColumnDefinition<'_, '_, '_, DB>| {
-        evaluate_definition(definition, schema, options, read_column, read_expression, combine)
+        evaluate_definition(definition, schema, home, read_column, read_expression, combine)
     };
     match definition {
         ColumnDefinition::Base { column, .. } => {
             Ok(DefinitionValue::Known(read_column(&ColumnDeclaration::stored(*column, schema)?)))
         }
         ColumnDefinition::Expression { expression, scope } => {
-            let scoped = options.with_definition_scope(*scope);
+            let scoped = home.defining(Some(expression), *scope);
             Ok(DefinitionValue::Known(read_expression(expression, schema, &scoped)?))
         }
         // PostgreSQL types a set operation on its two arms, a nested one
@@ -731,7 +740,7 @@ fn evaluate_definition<T, DB: sql_traits::traits::DatabaseLike>(
             })
         }
         ColumnDefinition::ArrayElement { array, scope } => {
-            Ok(match element_column(array, *scope, schema, options)? {
+            Ok(match element_column(array, *scope, schema, home)? {
                 Some(column) => DefinitionValue::Known(read_column(&column)),
                 None => DefinitionValue::Opaque,
             })
@@ -741,7 +750,7 @@ fn evaluate_definition<T, DB: sql_traits::traits::DatabaseLike>(
         }
         ColumnDefinition::RecursiveUnion { anchor, .. } => evaluate(&anchor.definition()),
         ColumnDefinition::FunctionResult { data_type, .. } => {
-            Ok(match function_result_declaration(data_type, schema) {
+            Ok(match function_result_declaration(data_type, schema, home) {
                 Some(FunctionResultDeclaration::Column(declaration)) => {
                     DefinitionValue::Known(read_column(&declaration))
                 }
@@ -798,13 +807,13 @@ pub(crate) fn equal_values<T: PartialEq>(
 /// for, typed as the array's element. `None` when the array's type is not
 /// known.
 fn element_column<'s, DB: sql_traits::traits::DatabaseLike>(
-    array: &Expr,
+    array: &'s Expr,
     scope: ColumnDefinitionScope<'s, 's, 's, DB>,
     schema: &DB,
-    options: &'s crate::options::TranslationContext<'_, DB>,
+    home: &'s crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<ColumnDeclaration<'static, DB>>, Error> {
-    let scoped = options.with_definition_scope(scope);
-    let Some(name) = crate::impls::expression_type::type_name(array, schema, &scoped)? else {
+    let scoped = home.defining(Some(array), scope);
+    let Some(name) = crate::impls::expression_type::owned_type_name(array, schema, &scoped)? else {
         return Ok(None);
     };
     Ok(match crate::impls::expression_type::parse_type_name(&name) {
@@ -830,18 +839,23 @@ fn ordinality_column<DB: sql_traits::traits::DatabaseLike>(
     )
 }
 
-/// Runs `inspect` over the output scope of `query`, recorded, built from the
-/// enclosing statement, or built from `query` and the `WITH` clauses around it
-/// when no enclosing statement holds `query` itself.
+/// Runs `inspect` over the output scope of `query` and the context that reads
+/// its definitions, the scope recorded, built from the enclosing statement, or
+/// built from `query` and the `WITH` clauses around it when no enclosing
+/// statement holds `query` itself.
 fn with_output_scope<R, DB: sql_traits::traits::DatabaseLike>(
     query: &Query,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
-    inspect: impl FnOnce(Option<ColumnQueryScope<'_, '_, '_, DB>>) -> Result<R, Error>,
+    inspect: impl FnOnce(
+        &crate::options::TranslationContext<'_, DB>,
+        Option<ColumnQueryScope<'_, '_, '_, DB>>,
+    ) -> Result<R, Error>,
 ) -> Result<R, Error> {
-    if let Some(scope) = options.query_scope(query) {
-        return inspect(Some(scope));
+    if let Some((home, scope)) = options.query_scope(query) {
+        return inspect(home, Some(scope));
     }
+    let home = options.over_another_scope();
     if let Some(original) = options.original_query() {
         let graph = ColumnScope::from_query(
             original,
@@ -849,11 +863,11 @@ fn with_output_scope<R, DB: sql_traits::traits::DatabaseLike>(
             sql_traits::structs::IdentifierCase::AsWritten,
         )?;
         if let Some(scope) = graph.scope_for_query(query) {
-            return inspect(Some(scope));
+            return inspect(&home, Some(scope));
         }
     }
     with_enclosed_scope(query, schema, options, |graph, query| {
-        inspect(graph.scope_for_query(query))
+        inspect(&home, graph.scope_for_query(query))
     })
 }
 
@@ -911,11 +925,11 @@ pub(crate) fn query_output_find<T, DB: sql_traits::traits::DatabaseLike>(
         &crate::options::TranslationContext<'_, DB>,
     ) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
-    with_output_scope(query, schema, options, |scope| {
+    with_output_scope(query, schema, options, |home, scope| {
         for output in scope.iter().flat_map(ColumnQueryScope::outputs) {
             if let QueryOutput::Column { definition, .. } = output
                 && let Some(found) =
-                    definition_find(&definition, schema, options, &read_column, &read_expression)?
+                    definition_find(&definition, schema, home, &read_column, &read_expression)?
             {
                 return Ok(Some(found));
             }
@@ -946,10 +960,11 @@ pub(crate) fn query_output_carries<T, DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<bool, Error> {
     let graph =
         ColumnScope::from_query(query, schema, sql_traits::structs::IdentifierCase::AsWritten)?;
+    let home = options.over_another_scope();
     let outputs = graph.scope_for_query(query).map(|scope| scope.outputs()).into_iter().flatten();
     for output in outputs {
         if let QueryOutput::Column { definition, .. } = output
-            && definition_find(&definition, schema, options, &read_column, &read_expression)?
+            && definition_find(&definition, schema, &home, &read_column, &read_expression)?
                 .is_some()
         {
             return Ok(true);
@@ -983,6 +998,7 @@ pub(crate) fn query_outputs<T, DB: sql_traits::traits::DatabaseLike>(
 ) -> Result<Option<QueryOutputs<T>>, Error> {
     let graph =
         ColumnScope::from_query(query, schema, sql_traits::structs::IdentifierCase::AsWritten)?;
+    let home = options.over_another_scope();
     let mut read = Vec::new();
     for output in graph.scope_for_query(query).map(|scope| scope.outputs()).into_iter().flatten() {
         let QueryOutput::Column { name, definition, .. } = output else {
@@ -991,7 +1007,7 @@ pub(crate) fn query_outputs<T, DB: sql_traits::traits::DatabaseLike>(
         let name = name
             .map(|(name, quoted)| if quoted { name.to_owned() } else { name.to_ascii_lowercase() });
         let read_value =
-            definition_find(&definition, schema, options, &read_column, &read_expression)?;
+            definition_find(&definition, schema, &home, &read_column, &read_expression)?;
         read.push((name, read_value));
     }
     Ok(Some(read))
@@ -1014,7 +1030,7 @@ pub(crate) fn query_output<T, DB: sql_traits::traits::DatabaseLike>(
     ) -> Result<Option<T>, Error>,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, Error> {
-    with_output_scope(query, schema, options, |scope| {
+    with_output_scope(query, schema, options, |home, scope| {
         let output = scope
             .iter()
             .flat_map(ColumnQueryScope::outputs)
@@ -1026,7 +1042,7 @@ pub(crate) fn query_output<T, DB: sql_traits::traits::DatabaseLike>(
         let value = evaluate_definition(
             &definition,
             schema,
-            options,
+            home,
             &read_column,
             &read_expression,
             combine,
@@ -1059,7 +1075,7 @@ pub(crate) fn scalar_query_declared<T, DB: sql_traits::traits::DatabaseLike>(
     ) -> Result<Option<T>, Error>,
     combine: &impl Fn(Combination, Vec<Option<T>>) -> Option<T>,
 ) -> Result<Option<T>, Error> {
-    let value = with_output_scope(query, schema, options, |scope| {
+    let value = with_output_scope(query, schema, options, |home, scope| {
         let mut outputs = scope.iter().flat_map(ColumnQueryScope::outputs);
         let (Some(QueryOutput::Column { definition, .. }), None) = (outputs.next(), outputs.next())
         else {
@@ -1068,7 +1084,7 @@ pub(crate) fn scalar_query_declared<T, DB: sql_traits::traits::DatabaseLike>(
                  requires of a scalar subquery with `subquery must return only one column`."
             )));
         };
-        evaluate_definition(&definition, schema, options, &read_column, &read_expression, combine)
+        evaluate_definition(&definition, schema, home, &read_column, &read_expression, combine)
     })?;
     match value {
         DefinitionValue::Known(value) => Ok(value),
@@ -1082,11 +1098,13 @@ pub(crate) fn scalar_query_declared<T, DB: sql_traits::traits::DatabaseLike>(
     }
 }
 
+/// The first answer the definitions `definition`, which the own scope of
+/// `home` reaches, combines give.
 #[cfg_attr(feature = "std", recursive::recursive)]
 fn definition_find<T, DB: sql_traits::traits::DatabaseLike>(
     definition: &ColumnDefinition<'_, '_, '_, DB>,
     schema: &DB,
-    options: &crate::options::TranslationContext<'_, DB>,
+    home: &crate::options::TranslationContext<'_, DB>,
     read_column: &impl Fn(&ColumnDeclaration<'_, DB>) -> Option<T>,
     read_expression: &impl Fn(
         &Expr,
@@ -1099,56 +1117,39 @@ fn definition_find<T, DB: sql_traits::traits::DatabaseLike>(
             Ok(read_column(&ColumnDeclaration::stored(*column, schema)?))
         }
         ColumnDefinition::Expression { expression, scope } => {
-            read_expression(expression, schema, &options.with_definition_scope(*scope))
+            read_expression(expression, schema, &home.defining(Some(expression), *scope))
         }
         ColumnDefinition::SetOperation { left, right, .. }
         | ColumnDefinition::Merged { left, right, .. } => {
-            match definition_find(
-                &left.definition(),
-                schema,
-                options,
-                read_column,
-                read_expression,
-            )? {
+            match definition_find(&left.definition(), schema, home, read_column, read_expression)? {
                 Some(found) => Ok(Some(found)),
                 None => {
-                    definition_find(
-                        &right.definition(),
-                        schema,
-                        options,
-                        read_column,
-                        read_expression,
-                    )
+                    definition_find(&right.definition(), schema, home, read_column, read_expression)
                 }
             }
         }
         ColumnDefinition::RecursiveUnion { anchor, .. } => {
-            definition_find(&anchor.definition(), schema, options, read_column, read_expression)
+            definition_find(&anchor.definition(), schema, home, read_column, read_expression)
         }
         ColumnDefinition::Values { rows } => {
             for row in rows.iter() {
-                if let Some(found) = definition_find(
-                    &row.definition(),
-                    schema,
-                    options,
-                    read_column,
-                    read_expression,
-                )? {
+                if let Some(found) =
+                    definition_find(&row.definition(), schema, home, read_column, read_expression)?
+                {
                     return Ok(Some(found));
                 }
             }
             Ok(None)
         }
         ColumnDefinition::ArrayElement { array, scope } => {
-            Ok(element_column(array, *scope, schema, options)?
-                .and_then(|column| read_column(&column)))
+            Ok(element_column(array, *scope, schema, home)?.and_then(|column| read_column(&column)))
         }
         ColumnDefinition::Ordinality => Ok(read_column(&ordinality_column(schema))),
         ColumnDefinition::FunctionResult { data_type, .. } => {
-            match function_result_declaration(data_type, schema) {
+            match function_result_declaration(data_type, schema, home) {
                 Some(FunctionResultDeclaration::Column(column)) => Ok(read_column(&column)),
                 Some(FunctionResultDeclaration::Row(definition)) => {
-                    definition_find(&definition, schema, options, read_column, read_expression)
+                    definition_find(&definition, schema, home, read_column, read_expression)
                 }
                 None => Ok(None),
             }
@@ -1493,8 +1494,25 @@ pub(crate) fn numeric_scale<DB: sql_traits::traits::DatabaseLike>(
 }
 
 /// The minor-unit storage scale, leaving plain decimal expressions unscaled.
-#[cfg_attr(feature = "std", recursive::recursive)]
 pub(crate) fn scale_of<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Option<u32> {
+    options
+        .kept_answer(
+            expr,
+            schema,
+            |answers| &answers.scales,
+            || Ok(unkept_scale_of(expr, schema, options)),
+        )
+        .ok()
+        .flatten()
+}
+
+/// [`scale_of`], read anew.
+#[cfg_attr(feature = "std", recursive::recursive)]
+fn unkept_scale_of<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
@@ -6694,8 +6712,11 @@ pub(crate) fn renamed_derived_factor<
 ) -> Result<TableFactor, Error> {
     refuse_typed_alias_columns("(...)", alias)?;
 
-    let outputs =
-        with_output_scope(subquery, schema, required_forward_context::<D, DB>(options), |scope| {
+    let outputs = with_output_scope(
+        subquery,
+        schema,
+        required_forward_context::<D, DB>(options),
+        |_, scope| {
             Ok(scope.and_then(|scope| {
                 scope
                     .outputs()
@@ -6711,7 +6732,8 @@ pub(crate) fn renamed_derived_factor<
                     })
                     .collect::<Option<Vec<_>>>()
             }))
-        })?;
+        },
+    )?;
     let Some(outputs) = outputs else {
         return Err(Error::forward_refusal(format!(
             "FROM (...) AS {} (...) renames the outputs of a subquery whose columns the \

@@ -508,7 +508,7 @@ fn scope_names_two_relations<DB: sql_traits::traits::DatabaseLike>(
     item: &Expr,
     options: &TranslationContext<'_, DB>,
 ) -> bool {
-    for definition in options.column_definitions(item, None) {
+    for (_, definition) in options.column_definitions(item, None) {
         match definition {
             Err(error) => return matches!(error, LookupError::AmbiguousTableLookup { .. }),
             Ok(Some(_)) => return false,

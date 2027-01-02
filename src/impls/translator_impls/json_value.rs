@@ -220,7 +220,7 @@ pub(crate) fn json_key<DB: sql_traits::traits::DatabaseLike>(
 
 /// How an argument becomes PostgreSQL's JSON value.
 #[derive(Clone, PartialEq, Eq)]
-enum Conversion {
+pub(crate) enum Conversion {
     /// An untyped `NULL`, which takes the type of the values beside it.
     Null,
     /// 1 or 0, which PostgreSQL writes as `true` or `false`.
@@ -235,7 +235,7 @@ enum Conversion {
 
 /// The stored form of a value the conversion reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stored {
+pub(crate) enum Stored {
     /// A value SQLite encodes as PostgreSQL does.
     Native,
     /// `json`, `jsonb`, or an array under the JSON representation.
@@ -259,6 +259,20 @@ enum Stored {
 /// answers more than one type for.
 #[cfg_attr(feature = "std", recursive::recursive)]
 fn conversion_of<DB: sql_traits::traits::DatabaseLike>(
+    expr: &Expr,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<Option<Conversion>, Error> {
+    options.kept_answer(
+        expr,
+        schema,
+        |answers| &answers.conversions,
+        || unkept_conversion_of(expr, schema, options),
+    )
+}
+
+/// [`conversion_of`], read anew.
+fn unkept_conversion_of<DB: sql_traits::traits::DatabaseLike>(
     expr: &Expr,
     schema: &DB,
     options: &TranslationContext<'_, DB>,

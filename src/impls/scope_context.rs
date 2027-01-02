@@ -6,7 +6,7 @@
 //! rules. [`DecidingContext`] extends it for a condition the acting role
 //! decides.
 
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, rc::Rc};
 use core::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
@@ -39,6 +39,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{
+        definition_answers::DefinitionAnswers,
         expr_helpers::{is_comparison, map_expr_children},
         expression_type::{
             UNKNOWN, argument_type_names, arms_common_type, call_type_name, common_type,
@@ -74,8 +75,9 @@ struct ScopeContext<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
     schema: &'s DB,
     options: &'o TranslationContext<'c, DB>,
     /// The `SELECT`s of the expression [`Context::enter_select`] entered,
-    /// outermost first, each the body of a query of its own.
-    entered: Vec<Query>,
+    /// outermost first, each the body of a query of its own, with what the
+    /// definitions its scope reaches answer.
+    entered: Vec<(Query, Rc<DefinitionAnswers>)>,
     /// The `WITH` clauses [`Context::enter_ctes`] declared, outermost first,
     /// each with whether it is recursive.
     declared: Vec<(Vec<sqlparser::ast::Cte>, bool)>,
@@ -181,19 +183,20 @@ impl<DB: sql_traits::traits::DatabaseLike> ScopeContext<'_, '_, '_, DB> {
 ///
 /// Returns the error building a scope or `read` raises.
 fn within<DB: sql_traits::traits::DatabaseLike, R>(
-    entered: &[Query],
+    entered: &[(Query, Rc<DefinitionAnswers>)],
     schema: &DB,
     options: &TranslationContext<'_, DB>,
     read: impl FnOnce(&TranslationContext<'_, DB>) -> Result<R, Error>,
 ) -> Result<R, Error> {
-    let Some((query, inner)) = entered.split_first() else { return read(options) };
+    let Some(((query, answers), inner)) = entered.split_first() else { return read(options) };
     let scope = ColumnScope::from_query(query, schema, IdentifierCase::AsWritten)?;
     let whole_rows = query
         .body
         .as_select()
         .map(|select| WholeRow::of_relations(&select.from))
         .unwrap_or_default();
-    within(inner, schema, &options.with_select_scope(&scope, &whole_rows), read)
+    let scoped = options.with_select_scope(&scope, &whole_rows).with_answers(answers);
+    within(inner, schema, &scoped, read)
 }
 
 /// The conversion PostgreSQL applies to an argument through the nonempty
@@ -328,11 +331,18 @@ pub(crate) fn expression_evaluation<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<Evaluation<CatalogType>, Error> {
-    evaluate(
+    options.kept_answer(
         expr,
-        &PostgreSqlDialect {},
-        &mut ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
-        &Guarantees::new(),
+        schema,
+        |answers| &answers.evaluations,
+        || {
+            evaluate(
+                expr,
+                &PostgreSqlDialect {},
+                &mut ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
+                &Guarantees::new(),
+            )
+        },
     )
 }
 
@@ -1531,7 +1541,7 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'s, '_, 
         let query = make_query(self.visible_ctes(), SetExpr::Select(Box::new(select.clone())));
         let scoped =
             ColumnScope::from_query(&query, self.schema, IdentifierCase::AsWritten).is_ok();
-        self.entered.extend(scoped.then_some(query));
+        self.entered.extend(scoped.then(|| (query, Rc::default())));
         Ok(scoped)
     }
 

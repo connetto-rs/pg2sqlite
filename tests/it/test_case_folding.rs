@@ -170,3 +170,38 @@ fn a_plain_like_is_case_sensitive_on_both_engines() {
         vec![Some("0".to_string())]
     );
 }
+
+/// PostgreSQL collates the one column of a function called in `FROM` by the
+/// arguments of the call, so two calls of one function fold apart.
+#[test]
+fn a_fold_follows_the_arguments_of_each_call_in_from() {
+    let report = BothCatalogs::default()
+        .sql(
+            "CREATE TABLE docs (id INT PRIMARY KEY, code TEXT COLLATE \"C\", kind TEXT);
+             CREATE FUNCTION spelled(IN given TEXT, OUT said TEXT)
+             LANGUAGE sql IMMUTABLE AS $$ SELECT given $$;
+             CREATE VIEW folded AS
+             SELECT lower(c.said) AS code, upper(c.said) AS code_up, lower(k.said) AS kind
+             FROM docs d, spelled(d.code) AS c, spelled(d.kind) AS k;",
+        )
+        .expect("parse")
+        .translate_with_report(
+            &Pg2SqliteOptions::default().with_user_defined_functions(["spelled"]),
+        )
+        .expect("translate");
+    let folds: Vec<&str> = report
+        .warnings
+        .iter()
+        .filter_map(|warning| {
+            match warning {
+                TranslationWarning::LossyDowngrade { construct, from, .. }
+                    if construct == "case folding" =>
+                {
+                    Some(from.as_str())
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(folds, ["lower(k.said)"]);
+}
