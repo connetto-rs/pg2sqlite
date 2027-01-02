@@ -1,7 +1,7 @@
 //! Parity for a `CHECK` the acting roles evaluate differently, and the rows
 //! the server delivers to a role that may not evaluate it.
 
-use diesel::{ExpressionMethods, QueryResult, RunQueryDsl, SqliteConnection};
+use diesel::{ExpressionMethods, QueryDsl, QueryResult, RunQueryDsl, SqliteConnection};
 use pg2sqlite::prelude::{Pg2SqliteOptions, SqlState, postgres_error};
 use sqlstate::pg;
 
@@ -31,11 +31,15 @@ const FITS: &str = "
     REVOKE ALL ON FUNCTION fits(INT) FROM PUBLIC;
     GRANT EXECUTE ON FUNCTION fits(INT) TO alice, keeper;";
 
-/// `boxes` held to `check`, declared with the table and with an added column.
-fn declared(check: &str, grants: &str) -> [String; 2] {
+/// `boxes` held to `check`, declared on the column, on the table and with an
+/// added column.
+fn declared(check: &str, grants: &str) -> [String; 3] {
     [
         format!(
             "{FITS} CREATE TABLE boxes (id INT PRIMARY KEY, size INT CHECK ({check})); {grants}"
+        ),
+        format!(
+            "{FITS} CREATE TABLE boxes (id INT PRIMARY KEY, size INT, CHECK ({check})); {grants}"
         ),
         format!(
             "{FITS} CREATE TABLE boxes (id INT PRIMARY KEY); {grants}
@@ -221,4 +225,64 @@ fn a_check_reading_the_role_is_added_to_a_table_a_key_only_deletes_from() {
     assert_eq!(written!(postgres, sqlite, "alice", insert), Ok(()));
     assert_eq!(written!(postgres, sqlite, "alice", diesel::delete(shelves::table)), Ok(()));
     assert_eq!(count(&mut sqlite, "SELECT count(*) FROM boxes"), 0);
+}
+
+diesel::table! {
+    /// `boxes`, each on a shelf.
+    #[sql_name = "boxes"]
+    shelved (id) {
+        id -> Integer,
+        shelf -> Nullable<Integer>,
+        size -> Nullable<Integer>,
+    }
+}
+
+/// Deleting a shelf writes its boxes as `keeper`, who may call `fits`.
+#[test]
+fn a_key_action_writes_a_table_no_role_writes_for_every_role() {
+    for role in ["alice", "bob"] {
+        let (mut postgres, mut sqlite) = both(
+            &format!(
+                "{FITS}
+                 CREATE TABLE shelves (id INT PRIMARY KEY);
+                 CREATE TABLE boxes (
+                     id INT PRIMARY KEY,
+                     shelf INT REFERENCES shelves ON DELETE SET NULL,
+                     size INT CHECK (public.fits(size))
+                 );
+                 ALTER TABLE shelves OWNER TO keeper;
+                 ALTER TABLE boxes OWNER TO keeper;
+                 GRANT SELECT, DELETE ON shelves TO alice, bob;
+                 GRANT SELECT ON boxes TO alice, bob;"
+            ),
+            &options(),
+        );
+        let rows = "INSERT INTO shelves (id) VALUES (1);
+                    INSERT INTO boxes (id, shelf, size) VALUES (1, 1, 9);";
+        apply(postgres.connection(), rows).expect("store the shelf");
+        act_as(Some(role));
+        for row in rows.split_inclusive(';') {
+            deliver(&mut sqlite, row);
+        }
+        assert_eq!(written!(postgres, sqlite, role, diesel::delete(shelves::table)), Ok(()));
+        let boxes = shelved::table.select((shelved::id, shelved::shelf, shelved::size));
+        let expected = boxes.load::<(i32, Option<i32>, Option<i32>)>(postgres.connection());
+        let held = boxes.load::<(i32, Option<i32>, Option<i32>)>(&mut sqlite);
+        assert_eq!(held, expected, "{role}");
+        assert_eq!(held, Ok(vec![(1, None, Some(9))]), "{role}");
+    }
+}
+
+#[test]
+fn a_check_no_role_may_evaluate_holds_no_row_missing_the_column_it_reads() {
+    let grants = "GRANT SELECT ON boxes TO alice; GRANT SELECT (id) ON boxes TO bob;
+                  REVOKE EXECUTE ON FUNCTION fits(INT) FROM alice;";
+    for schema in declared("public.fits(size)", grants).into_iter().take(2) {
+        let (_postgres, mut sqlite) = both(&schema, &delivering());
+        for (role, row) in [("alice", "(1, 9)"), ("bob", "(2, NULL)")] {
+            act_as(Some(role));
+            deliver(&mut sqlite, &format!("INSERT INTO boxes_rls (id, size) VALUES {row}"));
+        }
+        assert_eq!(count(&mut sqlite, "SELECT count(*) FROM boxes_rls"), 2);
+    }
 }
