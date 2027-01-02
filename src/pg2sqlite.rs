@@ -1261,6 +1261,7 @@ fn translate_followed<DB: crate::catalog::Catalog>(
                 statement,
                 (before.binding, after.binding),
                 (&*captures(before)?, &checked),
+                after.context.live_table_triggers(),
                 &mut |source, sink| Trackers::translate(source, after, sink),
             )?;
             (reemissions, Some(checked))

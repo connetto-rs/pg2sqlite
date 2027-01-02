@@ -3,7 +3,10 @@
 //! or memberships of the owner a definer body runs as alters, since PostgreSQL
 //! resolves a trigger body where it runs.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use sqlparser::ast::{
     AlterFunction, AlterFunctionOperation, AlterFunctionSignature, AlterRoleOperation, AlterTable,
@@ -13,6 +16,7 @@ use sqlparser::ast::{
 
 use super::{
     definer::exempting_tables,
+    generated_update::widens_update_of,
     hidden_referenced_rows::body_statement_keys::Captures,
     plpgsql::{BodyReach, ReadBodies, body_reach},
     trigger_slots::{TableKey, folded, renamed_owner, table_key},
@@ -22,6 +26,7 @@ use crate::no_std::prelude::*;
 use crate::{
     errors::Error,
     impls::{batch_cache::address, trigger_function::trigger_function},
+    options::{TableTrigger, written_table_trigger},
     warnings::TranslationWarning,
 };
 
@@ -88,10 +93,13 @@ pub(crate) struct Reemission {
 struct Touched {
     /// The relations it creates or alters, folded.
     relations: BTreeSet<String>,
-    /// The tables it creates or drops a trigger on, folded, which only the
-    /// translation of a trigger whose body writes one, or of a trigger on one
-    /// with an `UPDATE OF` list, reads.
+    /// The tables it creates or drops a trigger on, folded, which the
+    /// translation of a trigger whose body writes one reads.
     trigger_tables: BTreeSet<String>,
+    /// The table, folded, it gives a first or takes a last row-level
+    /// `BEFORE UPDATE` trigger, which widens or narrows the `UPDATE OF` list of
+    /// every trigger on it.
+    widened: Option<String>,
     /// The functions it creates, replaces, or changes the attributes of,
     /// folded. A translation reads their owners from the batch's schema, which
     /// holds each function's last one.
@@ -220,7 +228,7 @@ impl Touched {
             .events
             .iter()
             .any(|fired| matches!(fired, TriggerEvent::Update(columns) if !columns.is_empty()));
-        if self.relations.contains(&table) || (gated && self.trigger_tables.contains(&table)) {
+        if self.relations.contains(&table) || (gated && self.widened.as_ref() == Some(&table)) {
             return Ok(true);
         }
         let Some(exec_body) = &trigger.exec_body else { return Ok(false) };
@@ -335,8 +343,36 @@ impl TriggerFollower {
             .map_or_else(Vec::new, |followed| created_triggers(&followed.rendered))
     }
 
+    /// The table, folded, whose row-level `BEFORE UPDATE` triggers `event`
+    /// takes from none to some or back, `triggers` holding every table's
+    /// triggers after it. A dropped or replaced trigger not followed counts
+    /// as a row-level `BEFORE UPDATE` trigger.
+    fn widened(&self, event: &Statement, triggers: &[Rc<TableTrigger>]) -> Option<String> {
+        let (name, table, replaces) = match event {
+            Statement::CreateTrigger(create) => {
+                (&create.name, &create.table_name, create.or_replace)
+            }
+            Statement::DropTrigger(drop) => (&drop.trigger_name, drop.table_name.as_ref()?, true),
+            _ => return None,
+        };
+        let (name, key) = (folded(name), table_key(table));
+        let widening =
+            |trigger: &&Rc<TableTrigger>| trigger.table == key && widens_update_of(trigger);
+        let others = triggers.iter().filter(widening).any(|trigger| trigger.folded_name != name);
+        let after = others || triggers.iter().any(|trigger| widening(&trigger));
+        let previous = self.live.iter().find(|followed| followed.is(&name, Some(&key)));
+        let before = match previous {
+            Some(followed) => {
+                Some(others || widens_update_of(&written_table_trigger(&followed.create)))
+            }
+            None => (!replaces).then_some(others),
+        };
+        (before != Some(after)).then_some(key.name)
+    }
+
     /// The live triggers whose translation changes across `event`, from
-    /// `before` to `after`.
+    /// `before` to `after`, `triggers` holding every table's triggers after
+    /// it.
     ///
     /// # Errors
     ///
@@ -346,10 +382,12 @@ impl TriggerFollower {
         event: &Statement,
         (before, after): (&DB, &DB),
         captures: (&Captures, &Captures),
+        triggers: &[Rc<TableTrigger>],
         translate_after: &mut Translate<'_>,
     ) -> Result<Vec<Reemission>, Error> {
         let Some(mut touched) = Touched::of(event) else { return Ok(Vec::new()) };
         touched.body_keys = self.checks_move(captures);
+        touched.widened = self.widened(event, triggers);
         let mut reemissions = Vec::new();
         self.reaches.keep_for([address(before), address(after)]);
         let mut owners = BTreeMap::new();
@@ -479,9 +517,92 @@ fn created_triggers(rendered: &[Statement]) -> Vec<ObjectName> {
 
 #[cfg(test)]
 mod tests {
-    use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+    use sql_traits::structs::ParserDB;
+    use sqlparser::{
+        ast::Statement,
+        dialect::PostgreSqlDialect,
+        parser::{Parser, ParserError},
+    };
 
-    use super::TriggerFollower;
+    use super::{Captures, TriggerFollower};
+    use crate::options::follow_table_triggers;
+
+    const TRIGGERS: &str = "
+        CREATE TABLE p (id INT PRIMARY KEY, status INT);
+        CREATE TABLE log (id INT);
+        CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO log VALUES (NEW.id); RETURN NEW; END $$;
+        CREATE TRIGGER gated AFTER UPDATE OF status ON p FOR EACH ROW EXECUTE FUNCTION f();
+        CREATE TRIGGER plain AFTER UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f();";
+
+    fn parsed(sql: &str) -> Result<Vec<Statement>, ParserError> {
+        Parser::parse_sql(&PostgreSqlDialect {}, sql)
+    }
+
+    /// How many live triggers `event` translates again after [`TRIGGERS`] and
+    /// `batch`, whose triggers named in `stored` the follower never saw.
+    fn retranslated(batch: &str, stored: &[&str], event: &str) -> usize {
+        let batch = format!("{TRIGGERS}{batch}");
+        let schema = ParserDB::parse(&PostgreSqlDialect {}, &batch).expect("the batch builds");
+        let mut follower = TriggerFollower::default();
+        let mut triggers = Vec::new();
+        for statement in parsed(&batch).expect("the batch parses") {
+            follow_table_triggers(&mut triggers, &statement);
+            if let Statement::CreateTrigger(create) = &statement
+                && !stored.contains(&create.name.to_string().as_str())
+            {
+                follower.follow(&statement, &[]);
+            }
+        }
+        let event = &parsed(event).expect("the event parses")[0];
+        follow_table_triggers(&mut triggers, event);
+        let mut count = 0;
+        follower
+            .reemissions(
+                event,
+                (&schema, &schema),
+                (&Captures::default(), &Captures::default()),
+                &triggers,
+                &mut |_, _| {
+                    count += 1;
+                    Ok(Vec::new())
+                },
+            )
+            .expect("the event translates");
+        count
+    }
+
+    /// An `UPDATE OF` trigger fires on every update once its table has a
+    /// row-level `BEFORE UPDATE` trigger.
+    #[test]
+    fn only_the_first_or_last_before_update_trigger_translates_update_of_again() {
+        let before = |name: &str| {
+            format!("CREATE TRIGGER {name} BEFORE UPDATE ON p FOR EACH ROW EXECUTE FUNCTION f();")
+        };
+        let (first, second) = (before("first"), before("second"));
+        let both = format!("{first}{second}");
+        for (batch, stored, event, expected) in [
+            (
+                "",
+                &[][..],
+                "CREATE TRIGGER seed AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()",
+                0,
+            ),
+            ("", &[], &*first, 1),
+            (&*first, &[], &*second, 0),
+            (&*both, &[], "DROP TRIGGER second ON p", 0),
+            (&*first, &[], "DROP TRIGGER first ON p", 1),
+            (&*first, &["first"], "DROP TRIGGER first ON p", 1),
+            (
+                &*first,
+                &[],
+                "CREATE OR REPLACE TRIGGER first AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION f()",
+                1,
+            ),
+        ] {
+            assert_eq!(retranslated(batch, stored, event), expected, "{batch} {event}");
+        }
+    }
 
     fn is_event(sql: &str) -> bool {
         let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("one statement");
