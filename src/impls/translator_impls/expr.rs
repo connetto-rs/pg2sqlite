@@ -5213,6 +5213,9 @@ impl TranslateUnfinished for Expr {
         if let Some(rewritten) = crate::impls::enum_type::rewrite(self, schema, options)? {
             return rewritten.translate_with_warnings(schema, options, emit);
         }
+        if let Some(qualified) = crate::impls::case_hidden::qualified(self, schema, options)? {
+            return Ok(qualified);
+        }
         Ok(match self {
             // PostgreSQL's other spellings of a string literal have no SQLite
             // form: `$$hello$$` reads there as a parameter named `$hello$`,

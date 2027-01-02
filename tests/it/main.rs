@@ -37,6 +37,7 @@ mod test_boolean_to_text;
 mod test_called_arm_conditions;
 mod test_cascade_trigger_size;
 mod test_case_folding;
+mod test_case_hidden_columns;
 mod test_cast_array_elements;
 mod test_char_length;
 mod test_character_types;

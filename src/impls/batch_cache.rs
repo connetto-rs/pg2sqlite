@@ -78,6 +78,9 @@ pub(crate) struct BatchCache {
     /// The triggers the acting role never fires, by the address of the
     /// schema.
     pub(crate) unfired_triggers: BTreeMap<usize, Rc<Unfired>>,
+    /// The column names of each schema's tables holding an ASCII capital, by
+    /// the address of the schema.
+    pub(crate) mixed_case_columns: BTreeMap<usize, Rc<BTreeSet<String>>>,
     /// The foreign keys each table declares.
     pub(crate) keys: KeptKeys,
     /// Where each schema's foreign keys sit among them.

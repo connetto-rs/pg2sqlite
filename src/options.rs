@@ -1590,6 +1590,24 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         None
     }
 
+    /// Whether a scope no further out than the one `level` scopes out of the
+    /// innermost exposes the column `reference` names, once or more.
+    pub(crate) fn exposes_within(&self, reference: &Expr, level: usize) -> bool {
+        self.levels().take(level + 1).any(|(_, scope)| {
+            let binding = match scope {
+                TranslationScope::Query { scope, .. } => scope.resolve_column_binding(reference),
+                TranslationScope::Definition { scope, .. } => {
+                    scope.resolve_column_binding(reference)
+                }
+            };
+            match binding {
+                Ok(Some((_, binding))) => binding.relation().is_some() || binding.merge().is_some(),
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        })
+    }
+
     /// The scopes of this context and the ones it was derived from, innermost
     /// first, each with the context holding it.
     fn levels(
