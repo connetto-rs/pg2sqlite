@@ -6,7 +6,7 @@
 //! rules. [`DecidingContext`] extends it for a condition the acting role
 //! decides.
 
-use alloc::{borrow::Cow, rc::Rc};
+use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 use core::{convert::Infallible, ops::ControlFlow};
 
 use sql_traits::{
@@ -42,8 +42,8 @@ use crate::{
         definition_answers::DefinitionAnswers,
         expr_helpers::{is_comparison, map_expr_children},
         expression_type::{
-            UNKNOWN, argument_type_names, arms_common_type, call_type_name, common_type,
-            owned_type_name, parse_type_name, type_name,
+            CallTypes, UNKNOWN, argument_type_names, arms_common_type, call_addresses,
+            call_type_name, common_type, owned_type_name, parse_type_name, type_name,
         },
         function_helpers::{
             number_literal, plain_catalog_function_args, query_projection, string_literal,
@@ -76,11 +76,52 @@ struct ScopeContext<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> {
     options: &'o TranslationContext<'c, DB>,
     /// The `SELECT`s of the expression [`Context::enter_select`] entered,
     /// outermost first, each the body of a query of its own, with what the
-    /// definitions its scope reaches answer.
-    entered: Vec<(Query, Rc<DefinitionAnswers>)>,
+    /// definitions its scope reaches answer and what the calls read in it
+    /// return.
+    entered: Vec<(Query, Rc<DefinitionAnswers>, CallTypes)>,
     /// The `WITH` clauses [`Context::enter_ctes`] declared, outermost first,
     /// each with whether it is recursive.
     declared: Vec<(Vec<sqlparser::ast::Cte>, bool)>,
+    /// The addresses of the calls of the expressions [`Self::reading`] reads.
+    kept_calls: Rc<BTreeSet<usize>>,
+    /// What those calls return outside every entered `SELECT`.
+    call_types: CallTypes,
+}
+
+impl<'s, 'o, 'c, DB: sql_traits::traits::DatabaseLike> ScopeContext<'s, 'o, 'c, DB> {
+    /// The scope of `options`, no `SELECT` entered.
+    fn new(schema: &'s DB, options: &'o TranslationContext<'c, DB>) -> Self {
+        let kept_calls = Rc::default();
+        let call_types = CallTypes::new(schema, Rc::clone(&kept_calls));
+        Self { schema, options, entered: Vec::new(), declared: Vec::new(), kept_calls, call_types }
+    }
+
+    /// What `read` answers in this scope, each call `roots` make typed once.
+    fn reading<R>(&mut self, roots: &[&Expr], read: impl FnOnce(&mut Self) -> R) -> R {
+        let outside = self.keep_calls_of(roots);
+        let answer = read(self);
+        self.restore_kept_calls(outside);
+        answer
+    }
+
+    /// Keeps the types of the calls `roots` make from now on, answering what
+    /// was kept before. The caller restores that with
+    /// [`Self::restore_kept_calls`] while `roots` are still borrowed, so no
+    /// other call takes the address of one of theirs while it is kept.
+    fn keep_calls_of(&mut self, roots: &[&Expr]) -> (Rc<BTreeSet<usize>>, CallTypes) {
+        let kept_calls = Rc::new(call_addresses(roots));
+        let call_types = CallTypes::new(self.schema, Rc::clone(&kept_calls));
+        (
+            core::mem::replace(&mut self.kept_calls, kept_calls),
+            core::mem::replace(&mut self.call_types, call_types),
+        )
+    }
+
+    /// Keeps again what [`Self::keep_calls_of`] answered.
+    fn restore_kept_calls(&mut self, (kept_calls, call_types): (Rc<BTreeSet<usize>>, CallTypes)) {
+        self.kept_calls = kept_calls;
+        self.call_types = call_types;
+    }
 }
 
 /// What a reference resolves to, equal for the spellings reading one column.
@@ -171,7 +212,15 @@ impl<DB: sql_traits::traits::DatabaseLike> ScopeContext<'_, '_, '_, DB> {
         unresolved: R,
         read: impl FnOnce(&TranslationContext<'_, DB>) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        let answer = within(&self.entered, self.schema, self.options, read);
+        let call_types =
+            self.entered.last().map_or(&self.call_types, |(_, _, call_types)| call_types);
+        let answer = within(&self.entered, self.schema, self.options, |options| {
+            if call_types.keeps_none() {
+                read(options)
+            } else {
+                read(&options.with_call_types(call_types))
+            }
+        });
         if self.entered.is_empty() { answer } else { Ok(answer.unwrap_or(unresolved)) }
     }
 }
@@ -183,12 +232,12 @@ impl<DB: sql_traits::traits::DatabaseLike> ScopeContext<'_, '_, '_, DB> {
 ///
 /// Returns the error building a scope or `read` raises.
 fn within<DB: sql_traits::traits::DatabaseLike, R>(
-    entered: &[(Query, Rc<DefinitionAnswers>)],
+    entered: &[(Query, Rc<DefinitionAnswers>, CallTypes)],
     schema: &DB,
     options: &TranslationContext<'_, DB>,
     read: impl FnOnce(&TranslationContext<'_, DB>) -> Result<R, Error>,
 ) -> Result<R, Error> {
-    let Some(((query, answers), inner)) = entered.split_first() else { return read(options) };
+    let Some(((query, answers, _), inner)) = entered.split_first() else { return read(options) };
     let scope = ColumnScope::from_query(query, schema, IdentifierCase::AsWritten)?;
     let whole_rows = query
         .body
@@ -336,12 +385,9 @@ pub(crate) fn expression_evaluation<DB: sql_traits::traits::DatabaseLike>(
         schema,
         |answers| &answers.evaluations,
         || {
-            evaluate(
-                expr,
-                &PostgreSqlDialect {},
-                &mut ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
-                &Guarantees::new(),
-            )
+            ScopeContext::new(schema, options).reading(&[expr], |context| {
+                evaluate(expr, &PostgreSqlDialect {}, context, &Guarantees::new())
+            })
         },
     )
 }
@@ -371,7 +417,7 @@ pub(crate) fn typed_literal_operands<DB: sql_traits::traits::DatabaseLike>(
         op: op.clone(),
         right: Box::new(right.clone()),
     };
-    let mut context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
+    let mut context = ScopeContext::new(schema, options);
     let Some(resolution) = context.operator_coercions(&expression)? else { return Ok(None) };
     let typed = |operand: &Expr, coercion: Option<&Coercion<CastHandle<'_, DB>, CatalogType>>| {
         match coercion.and_then(|coercion| coercion.steps.first())? {
@@ -863,7 +909,7 @@ pub(crate) fn base_builtin_type<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Option<BuiltinType> {
-    let context = ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() };
+    let context = ScopeContext::new(schema, options);
     let read = |operand: &Expr| {
         let ty = expression_type(operand, schema, options).ok().flatten()?;
         let builtin = ty.base(&context).builtin()?.pg_type();
@@ -1145,7 +1191,7 @@ pub(crate) fn bare_literals<DB: sql_traits::traits::DatabaseLike>(
     sqlparser_expr_eval::bare_literals(
         expression,
         destination,
-        &mut ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
+        &mut ScopeContext::new(schema, options),
     )
 }
 
@@ -1220,10 +1266,15 @@ impl<'d, 'c, DB: sql_traits::traits::DatabaseLike> DecidingContext<'d, 'c, DB> {
         options: &'d TranslationContext<'c, DB>,
         bound: &'d dyn Fn(&Expr) -> Option<&'d Expr>,
     ) -> Self {
-        Self {
-            scope: ScopeContext { schema, options, entered: Vec::new(), declared: Vec::new() },
-            bound,
-        }
+        Self { scope: ScopeContext::new(schema, options), bound }
+    }
+
+    /// What `read` answers in this scope, each call `roots` make typed once.
+    pub(crate) fn reading<R>(&mut self, roots: &[&Expr], read: impl FnOnce(&mut Self) -> R) -> R {
+        let outside = self.scope.keep_calls_of(roots);
+        let answer = read(self);
+        self.scope.restore_kept_calls(outside);
+        answer
     }
 
     /// What `node`, which stands for `read`, evaluates to, `read` cast to the
@@ -1541,7 +1592,9 @@ impl<'s, DB: sql_traits::traits::DatabaseLike> Context for ScopeContext<'s, '_, 
         let query = make_query(self.visible_ctes(), SetExpr::Select(Box::new(select.clone())));
         let scoped =
             ColumnScope::from_query(&query, self.schema, IdentifierCase::AsWritten).is_ok();
-        self.entered.extend(scoped.then(|| (query, Rc::default())));
+        self.entered.extend(scoped.then(|| {
+            (query, Rc::default(), CallTypes::new(self.schema, Rc::clone(&self.kept_calls)))
+        }));
         Ok(scoped)
     }
 
@@ -1721,14 +1774,18 @@ mod tests {
         structs::{ColumnScope, IdentifierCase, ParserDB, TargetName},
         traits::DatabaseLike,
     };
-    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::{ast::Expr, dialect::PostgreSqlDialect};
     use sqlparser_expr_eval::{
-        CoercionStep, Context, QuantifiedCoercions, Type, sql_values::postgres::BuiltinType,
+        CoercionStep, Context, Guarantees, QuantifiedCoercions, Type, evaluate,
+        sql_values::postgres::BuiltinType,
     };
 
     use super::ScopeContext;
     use crate::{
-        impls::test_fixtures::{parse_expr, parse_query},
+        impls::{
+            expression_type::CALL_TYPINGS,
+            test_fixtures::{parse_expr, parse_query},
+        },
         options::TranslationContext,
         prelude::Pg2SqliteOptions,
     };
@@ -1750,12 +1807,7 @@ mod tests {
         let options = Pg2SqliteOptions::default();
         let root = TranslationContext::new(&options);
         let scoped = root.with_select_scope(&scope, &[]);
-        read(&mut ScopeContext {
-            schema: &schema,
-            options: &scoped,
-            entered: Vec::new(),
-            declared: Vec::new(),
-        });
+        read(&mut ScopeContext::new(&schema, &scoped));
     }
 
     /// An operand of a domain type is read as the domain's base, the
@@ -1861,6 +1913,59 @@ mod tests {
             let stored = resolved("slug = (name || '!'::text)");
             let bare = resolved("slug = name || '!'");
             assert_eq!(stored, bare);
+        });
+    }
+
+    /// Evaluating calls nested `DEPTH` deep types each call once, where
+    /// typing every level's arguments again grows with the square of the
+    /// depth.
+    #[test]
+    fn a_nested_call_chain_is_typed_once_per_call() {
+        const DEPTH: usize = 30;
+        let mut chain = String::from("lower(name)");
+        for level in 0..DEPTH {
+            chain = format!("replace({chain}, '{}', '!')", level % 10);
+        }
+        let chain = parse_expr(&chain);
+        over_items(|context| {
+            let before = CALL_TYPINGS.get();
+            let evaluation = context
+                .reading(&[&chain], |context| {
+                    evaluate(&chain, &PostgreSqlDialect {}, context, &Guarantees::new())
+                })
+                .expect("the chain evaluates");
+            assert_eq!(CALL_TYPINGS.get() - before, DEPTH + 1);
+            assert_eq!(evaluation.ty(), Some(&Type::Builtin(BuiltinType::Text)));
+        });
+    }
+
+    /// One call read outside every `SELECT` and in two `SELECT`s entered one
+    /// after the other returns the type its argument has in each.
+    #[test]
+    fn a_call_is_typed_in_the_scope_of_each_select() {
+        let root = parse_expr("abs(amount)");
+        let Expr::Function(call) = &root else { unreachable!("abs(amount) is a call") };
+        let returned = |context: &mut ScopeContext<'_, '_, '_, ParserDB>| {
+            let callees = context.callees(call).expect("the callees are read");
+            callees.first().and_then(|callee| callee.returns.clone())
+        };
+        over_items(|context| {
+            context.reading(&[&root], |context| {
+                assert_eq!(returned(context), None, "items has no amount");
+                for (sql, returns) in [
+                    ("SELECT abs(amount) FROM (SELECT 1 AS amount) AS t", BuiltinType::Integer),
+                    (
+                        "SELECT abs(amount) FROM (SELECT 1.5 AS amount) AS t",
+                        BuiltinType::Numeric(None),
+                    ),
+                ] {
+                    let query = parse_query(sql);
+                    let select = query.body.as_select().expect("the query is a SELECT");
+                    assert!(context.enter_select(select).expect("the scope is read"));
+                    assert_eq!(returned(context), Some(Type::Builtin(returns)), "{sql}");
+                    context.leave_select();
+                }
+            });
         });
     }
 
