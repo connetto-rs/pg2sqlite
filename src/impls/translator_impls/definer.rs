@@ -927,7 +927,7 @@ pub(crate) fn run_through_view<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Vec<Statement>, Error> {
-    let (statements, guarded) = backed(owner, statements, refusal, schema, options)?;
+    let (statements, guarded) = through_backing(owner, statements, refusal, schema, options)?;
     let frame = string_literal(&view_frame(owner.name()));
     Ok(if guarded { framed(&frame, statements, None) } else { statements })
 }
@@ -957,6 +957,28 @@ fn writes_rows<DB: sql_traits::traits::DatabaseLike>(
     })
 }
 
+/// [`through_backing`] for the statements of a body, which evaluate a view
+/// they write through as `owner`.
+///
+/// # Errors
+///
+/// Fails as [`through_backing`] does, and refuses a write through a view the
+/// replica cannot read as `owner`.
+fn backed<DB: sql_traits::traits::DatabaseLike>(
+    owner: ActionOwner<'_, DB>,
+    statements: Vec<Statement>,
+    refusal: &dyn Fn(&DB::Table) -> Option<String>,
+    schema: &DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+) -> Result<(Vec<Statement>, bool), Error> {
+    let (mut statements, guarded) = through_backing(owner, statements, refusal, schema, options)?;
+    let running_as = options.with_running_as(owner);
+    for statement in &mut statements {
+        super::create_view::judge_written_view(statement, schema, &running_as)?;
+    }
+    Ok((statements, guarded))
+}
+
 /// `statements` reading and writing the backing tables `owner` reaches, and
 /// whether they run with `owner` on [`STACK`], which they do when some table
 /// exempts `owner` or they write.
@@ -964,7 +986,7 @@ fn writes_rows<DB: sql_traits::traits::DatabaseLike>(
 /// # Errors
 ///
 /// Refuses with `refusal` of a table whose policies bind `owner`.
-fn backed<DB: sql_traits::traits::DatabaseLike>(
+fn through_backing<DB: sql_traits::traits::DatabaseLike>(
     owner: ActionOwner<'_, DB>,
     mut statements: Vec<Statement>,
     refusal: &dyn Fn(&DB::Table) -> Option<String>,

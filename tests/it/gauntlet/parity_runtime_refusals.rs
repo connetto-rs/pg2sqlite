@@ -5,13 +5,16 @@ use diesel::{
     ExpressionMethods, QueryDsl, QueryResult, RunQueryDsl, SqliteConnection,
     result::Error as DieselError,
 };
-use pg2sqlite::prelude::{ArrayRepresentation, Pg2Sqlite, SqlState, postgres_error};
+use pg2sqlite::{
+    prelude::{ArrayRepresentation, Pg2Sqlite, SqlState, postgres_error},
+    warnings::TranslationWarning,
+};
 use sqlstate::pg;
 
 use crate::{
     helpers::postgres::{ServerDatabase, apply, fresh_database},
     test_runtime_role::{
-        act_as, authorize, batch, count, deliver, options, refusal, replica, replica_with,
+        act_as, authorize, batch, count, deliver, hosting, options, refusal, replica, replica_with,
     },
 };
 
@@ -557,11 +560,12 @@ diesel::table! {
 
 /// The policies of `tags` bind `keeper`, so PostgreSQL refuses `bob` the view,
 /// which the trigger his insert fires still writes as `keeper`. His replica
-/// holds no row of `entries` to tell a large tag from.
+/// holds no row of `entries` to tell a large tag from, so the server makes the
+/// write, which the translation reports.
 #[test]
-fn a_body_writing_an_owners_view_never_skips_a_row_the_replica_cannot_judge() {
+fn a_body_writing_an_owners_view_leaves_rows_the_replica_cannot_judge_to_the_server() {
     let bound = SHOWN.replace("CREATE ROLE keeper BYPASSRLS", "CREATE ROLE keeper");
-    let mut sqlite = replica(&format!(
+    let schema = format!(
         "{bound}
          CREATE TABLE tags (id INT PRIMARY KEY, label TEXT);
          GRANT SELECT ON tags TO alice, bob;
@@ -582,11 +586,128 @@ fn a_body_writing_an_owners_view_never_skips_a_row_the_replica_cannot_judge() {
          ALTER FUNCTION rename_tag() OWNER TO keeper;
          CREATE TRIGGER renamed AFTER INSERT ON renames
              FOR EACH ROW EXECUTE FUNCTION rename_tag();"
-    ));
+    );
+    let report = batch(&schema).translate_with_report(&options()).expect("translate");
+    let left = report.warnings.iter().any(|warning| {
+        matches!(warning, TranslationWarning::LeftToServer { name, .. } if name == "renamed")
+    });
+    assert!(left, "{:?}", report.warnings);
+    let mut sqlite = hosting(&report.script);
     deliver(&mut sqlite, "INSERT INTO tags (id, label) VALUES (9, 'named')");
     act_as(Some("bob"));
-    let written =
-        diesel::insert_into(renames::table).values(renames::id.eq(9)).execute(&mut sqlite);
-    let renamed = count(&mut sqlite, "SELECT count(*) FROM tags WHERE label = 'renamed'");
-    assert!(written.is_err() || renamed == 1, "the insert left the tag as it was");
+    let rename = diesel::insert_into(renames::table).values(renames::id.eq(9));
+    assert_eq!(on_replica(rename.execute(&mut sqlite).map(drop)), Ok(()));
+    assert_eq!(count(&mut sqlite, "SELECT count(*) FROM renames WHERE id = 9"), 1);
+    assert_eq!(count(&mut sqlite, "SELECT count(*) FROM tags WHERE label = 'named'"), 1);
+}
+
+diesel::table! {
+    items (id) {
+        id -> Integer,
+        size -> Integer,
+    }
+}
+
+diesel::table! {
+    kept (id) {
+        id -> Integer,
+        size -> Integer,
+    }
+}
+
+/// Filling an entry writes the items numbered as it is, and ten above it,
+/// through the view `kept`, as `keeper`. `bob` may not call `is_kept`, which
+/// runs `judgement`.
+fn kept(judgement: &str, view: &str) -> String {
+    format!(
+        "CREATE ROLE keeper BYPASSRLS;
+         CREATE TABLE items (id INT PRIMARY KEY, size INT NOT NULL);
+         CREATE TABLE chosen (id INT PRIMARY KEY);
+         CREATE TABLE entries (id INT PRIMARY KEY);
+         GRANT SELECT ON items TO alice, bob;
+         GRANT SELECT, UPDATE, DELETE ON items TO keeper;
+         GRANT SELECT ON chosen TO alice, keeper;
+         GRANT SELECT, INSERT ON entries TO alice, bob;
+         CREATE FUNCTION is_kept(item INT) RETURNS BOOLEAN LANGUAGE sql STABLE
+             SET search_path = pg_catalog, pg_temp AS $$ {judgement} $$;
+         REVOKE ALL ON FUNCTION is_kept(INT) FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION is_kept(INT) TO alice, keeper;
+         CREATE VIEW kept {view};
+         ALTER VIEW kept OWNER TO keeper;
+         GRANT SELECT ON kept TO alice, bob;
+         CREATE FUNCTION fill() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+             SET search_path = pg_catalog, pg_temp AS $$
+         BEGIN
+             UPDATE public.kept SET size = size + 1 WHERE id = NEW.id;
+             DELETE FROM public.kept WHERE id = NEW.id + 10;
+             RETURN NULL;
+         END $$;
+         ALTER FUNCTION fill() OWNER TO keeper;
+         CREATE TRIGGER fill AFTER INSERT ON entries FOR EACH ROW EXECUTE FUNCTION fill();"
+    )
+}
+
+/// Stores the items both engines start from, two that `kept` shows and two
+/// that it does not.
+fn store_items(postgres: &mut ServerDatabase, sqlite: &mut SqliteConnection) {
+    for (id, size) in [(1, 5), (2, 5), (3, 1), (11, 5), (12, 5), (13, 1)] {
+        let row = format!("INSERT INTO items (id, size) VALUES ({id}, {size})");
+        apply(postgres.connection(), &row).expect("store the item");
+        deliver(sqlite, &row);
+    }
+}
+
+#[test]
+fn a_body_writes_through_its_owners_view_as_its_owner() {
+    for view in [
+        "AS SELECT id, size FROM public.items WHERE public.is_kept(size)",
+        "AS SELECT id, size FROM public.items WHERE size > 3 AND current_user = 'keeper'",
+        "WITH (security_invoker = true) AS
+             SELECT id, size FROM public.items WHERE public.is_kept(size)",
+        "AS SELECT id, size FROM public.items WHERE public.is_kept(size) WITH CHECK OPTION",
+    ] {
+        let (mut postgres, mut sqlite) = both(&kept("SELECT item > 3", view));
+        store_items(&mut postgres, &mut sqlite);
+        for (role, id) in [("alice", 1), ("bob", 2), ("bob", 3)] {
+            let entry = diesel::insert_into(entries::table).values(entries::id.eq(id));
+            let written = answered!(postgres, sqlite, role, |connection| {
+                entry.execute(connection).map(drop)
+            });
+            assert_eq!(written, Ok(()), "{role} {id}: {view}");
+        }
+        let held = items::table.order(items::id).select((items::id, items::size));
+        let held = answered!(postgres, sqlite, "alice", |connection| {
+            held.load::<(i32, i32)>(connection)
+        });
+        assert_eq!(held, Ok(vec![(1, 6), (2, 6), (3, 1), (13, 1)]), "{view}");
+        for role in ["alice", "bob"] {
+            let shown = kept::table.order(kept::id).select(kept::id);
+            let _read: Answer<Vec<i32>> =
+                answered!(postgres, sqlite, role, |connection| shown.load(connection));
+        }
+    }
+}
+
+/// The replica of `bob` lacks the rows of `chosen`, so the server makes the
+/// write his entry leads to.
+#[test]
+fn a_body_writing_through_a_view_is_left_to_the_server_for_a_role_lacking_its_rows() {
+    let schema = kept(
+        "SELECT EXISTS (SELECT 1 FROM public.chosen WHERE id = item)",
+        "AS SELECT id, size FROM public.items WHERE public.is_kept(id)",
+    );
+    for (role, sizes) in [("alice", vec![6, 5]), ("bob", vec![5, 5])] {
+        let mut sqlite = replica(&schema);
+        act_as(Some("alice"));
+        deliver(&mut sqlite, "INSERT INTO chosen (id) VALUES (1)");
+        deliver(&mut sqlite, "INSERT INTO items (id, size) VALUES (1, 5), (2, 5)");
+        act_as(Some(role));
+        for id in [1, 2] {
+            let entry = diesel::insert_into(entries::table).values(entries::id.eq(id));
+            let written = on_replica(entry.execute(&mut sqlite).map(drop));
+            assert_eq!(written, Ok(()), "{role}");
+        }
+        let held = items::table.order(items::id).select(items::size).load::<i32>(&mut sqlite);
+        assert_eq!(held, Ok(sizes), "{role}");
+    }
 }
