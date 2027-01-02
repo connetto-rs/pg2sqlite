@@ -15,6 +15,7 @@ use crate::{
         object_name::{COLUMN_LOOKUP_CASE, last_ident, resolve_translation_table},
         shared_helpers::{ColumnReferences, extract_columns_from_expr},
     },
+    options::TableTrigger,
 };
 
 fn is_before_row_update(trigger: &CreateTrigger) -> bool {
@@ -29,15 +30,19 @@ fn is_before_row_update(trigger: &CreateTrigger) -> bool {
         && trigger.events.iter().any(|event| matches!(event, TriggerEvent::Update(_)))
 }
 
+/// Whether `trigger` runs before each row an update writes, which widens every
+/// `UPDATE OF` list on its table to every update.
+pub(crate) fn widens_update_of(trigger: &TableTrigger) -> bool {
+    trigger.row_level
+        && trigger.period == Some(TriggerPeriod::Before)
+        && trigger.events.iter().any(|event| matches!(event, TriggerEvent::Update(_)))
+}
+
 fn has_before_row_update<DB: sql_traits::traits::DatabaseLike>(
     table: &DB::Table,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> bool {
-    options.table_triggers(table).any(|trigger| {
-        trigger.row_level
-            && trigger.period == Some(TriggerPeriod::Before)
-            && trigger.events.iter().any(|event| matches!(event, TriggerEvent::Update(_)))
-    })
+    options.table_triggers(table).any(widens_update_of)
 }
 fn expanded_columns<DB: sql_traits::traits::DatabaseLike>(
     columns: &[Ident],
