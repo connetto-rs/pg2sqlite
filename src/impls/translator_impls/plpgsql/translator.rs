@@ -3539,9 +3539,24 @@ fn volatile_call<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &crate::options::TranslationContext<'_, DB>,
 ) -> Result<Option<String>, Error> {
+    unread_volatile_call(node, schema, options, &mut Vec::new())
+}
+
+/// [`volatile_call`], where `read` lists the functions returning a set whose
+/// body the search has entered. Such a body is searched once, since a
+/// function may return a set through itself.
+fn unread_volatile_call<'s, Node: Walk, DB: sql_traits::traits::DatabaseLike>(
+    node: &Node,
+    schema: &'s DB,
+    options: &crate::options::TranslationContext<'_, DB>,
+    read: &mut Vec<&'s DB::Function>,
+) -> Result<Option<String>, Error> {
+    use sqlparser::ast::FunctionSecurity;
+
+    use crate::impls::translator_impls::{definer::ActionOwner, sql_helper};
+
     crate::impls::call_scope::find_call_in_scope(node, schema, options, |function, options| {
-        let helper =
-            crate::impls::translator_impls::sql_helper::declared_helper(function, schema, options)?;
+        let helper = sql_helper::declared_helper(function, schema, options)?;
         let volatile = helper.map_or_else(
             || {
                 function_name(function)
@@ -3552,15 +3567,32 @@ fn volatile_call<Node: Walk, DB: sql_traits::traits::DatabaseLike>(
         if volatile {
             return Ok(Some(function.name.to_string()));
         }
-        if helper.is_some_and(|helper| helper.stored_language().as_deref() == Some("sql")) {
-            let expanded = crate::impls::translator_impls::sql_helper::inlined_calls(
-                &Expr::Function(function.clone()),
-                schema,
-                options,
-            )?;
-            return volatile_call(&expanded, schema, options);
+        let Some(helper) = helper.filter(|helper| sql_helper::written_in_sql(*helper)) else {
+            return Ok(None);
+        };
+        // The calls a `SECURITY DEFINER` body makes are its owner's.
+        let owned =
+            match helper.security_mode() {
+                FunctionSecurity::Definer => {
+                    let owner = helper.owner(schema)?.and_then(|name| schema.role(name));
+                    Some(options.with_running_as(
+                        owner.map_or(ActionOwner::Undeclared, ActionOwner::Declared),
+                    ))
+                }
+                FunctionSecurity::Invoker => None,
+            };
+        let within = owned.as_ref().unwrap_or(options);
+        if !helper.returns_set() {
+            let call = Expr::Function(function.clone());
+            let expanded = sql_helper::inlined_calls(&call, schema, options)?;
+            return unread_volatile_call(&expanded, schema, within, read);
         }
-        Ok(None)
+        if read.iter().any(|entered| core::ptr::eq(*entered, helper)) {
+            return Ok(None);
+        }
+        read.push(helper);
+        let rows = sql_helper::inlined_set(function, helper, schema, options)?;
+        unread_volatile_call(&rows, schema, within, read)
     })
 }
 

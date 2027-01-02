@@ -6,8 +6,9 @@ use pg2sqlite::{
     prelude::{Pg2Sqlite, Pg2SqliteOptions, UuidRepresentation},
     warnings::TranslationWarning,
 };
+use sql_traits::structs::Deployment;
 
-use crate::helpers::catalogs::BothCatalogs;
+use crate::helpers::{acting::ActingAs, catalogs::BothCatalogs};
 
 const TABLE: &str = "CREATE TABLE r (id UUID PRIMARY KEY, parent UUID);";
 
@@ -153,6 +154,69 @@ fn found_after_a_read_calling_a_volatile_function_is_refused() {
         .expect_err(read);
         assert!(error.to_string().contains(&format!("calls `{called}` a second time")), "{error}");
     }
+}
+
+/// The body of a `SECURITY DEFINER` function is searched for volatile calls as
+/// its owner, who alone may make the calls it makes.
+#[test]
+fn a_read_calling_a_definer_body_over_its_owners_functions_translates() {
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(Deployment::new("postgres", ["app"], []).expect("a valid deployment"))
+        .acting_as("app");
+    for (returned, body, read) in [
+        ("INTEGER", "SELECT max(public.hidden(id)) FROM public.n", "id = visible()"),
+        (
+            "SETOF INTEGER",
+            "SELECT id FROM public.n WHERE id IN (SELECT public.hidden_ids())",
+            "id IN (SELECT visible())",
+        ),
+    ] {
+        let schema = format!(
+            "CREATE ROLE app; CREATE ROLE keeper BYPASSRLS;
+             CREATE TABLE n (id INTEGER PRIMARY KEY);
+             GRANT SELECT, INSERT ON n TO app; GRANT SELECT ON n TO keeper;
+             CREATE FUNCTION hidden(value INTEGER) RETURNS INTEGER LANGUAGE sql STABLE
+               AS $$ SELECT value + 0 $$;
+             ALTER FUNCTION hidden(INTEGER) OWNER TO keeper;
+             REVOKE EXECUTE ON FUNCTION hidden(INTEGER) FROM PUBLIC;
+             CREATE FUNCTION hidden_ids() RETURNS SETOF INTEGER LANGUAGE sql STABLE
+               SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+               AS $$ SELECT id FROM public.n $$;
+             ALTER FUNCTION hidden_ids() OWNER TO keeper;
+             REVOKE EXECUTE ON FUNCTION hidden_ids() FROM PUBLIC;
+             CREATE FUNCTION visible() RETURNS {returned} LANGUAGE sql STABLE SECURITY DEFINER
+               SET search_path = pg_catalog, pg_temp
+               AS $$ {body} $$;
+             ALTER FUNCTION visible() OWNER TO keeper;
+             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE counted INTEGER;
+             BEGIN
+               SELECT count(*) INTO counted FROM n WHERE {read};
+               IF counted > 5 THEN RAISE EXCEPTION 'full'; END IF;
+               RETURN NULL;
+             END $$;
+             CREATE TRIGGER t AFTER INSERT ON n FOR EACH ROW EXECUTE FUNCTION f();"
+        );
+        crate::helpers::translate_pg(&schema, &options)
+            .unwrap_or_else(|error| panic!("{returned}: {error}"));
+    }
+}
+
+/// The search for a volatile call ends on a function returning a set through
+/// itself.
+#[test]
+fn a_read_testing_a_set_returned_through_itself_is_refused() {
+    let declared = format!(
+        "{TABLE} CREATE FUNCTION nested() RETURNS SETOF UUID LANGUAGE sql STABLE \
+         AS $$ SELECT id FROM r WHERE id IN (SELECT nested()) $$;"
+    );
+    let error = translate_body_over(
+        &declared,
+        "DECLARE n INTEGER;",
+        "SELECT count(*) INTO n FROM r WHERE id IN (SELECT nested());",
+    )
+    .expect_err("the body calls itself");
+    assert!(error.to_string().contains("nested"), "{error}");
 }
 
 /// A binding that reads one a write made unreadable fails only where it is

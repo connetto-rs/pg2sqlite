@@ -4,27 +4,34 @@
 //! Each fixture runs the same writes on both engines and compares what the
 //! trigger left in storage, which is where `FOUND` and the locked read show.
 
-use diesel::{prelude::*, sqlite::SqliteConnection};
+use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
 use helpers::establish_connection;
 use pg2sqlite::prelude::Pg2SqliteOptions;
 use postgres_harness::Outcome;
+use sql_traits::structs::Deployment;
 
-use super::harness::execute_ddl;
 use crate::{
     helpers,
-    helpers::{catalogs::BothCatalogs, postgres as postgres_harness},
+    helpers::{acting::ActingAs, catalogs::BothCatalogs, postgres as postgres_harness},
 };
 
 /// Translates `fixture` and applies it to a fresh SQLite connection.
 fn apply_to_sqlite(fixture: &str) -> SqliteConnection {
+    apply_to_sqlite_with(fixture, &Pg2SqliteOptions::default())
+}
+
+/// [`apply_to_sqlite`] under `options`.
+fn apply_to_sqlite_with(fixture: &str, options: &Pg2SqliteOptions) -> SqliteConnection {
     let translated = BothCatalogs::default()
         .sql(fixture)
         .expect("parse fixture")
-        .translate(&Pg2SqliteOptions::default())
-        .expect("translate fixture")
-        .into_vec();
+        .translate_to_sql(options)
+        .expect("translate fixture");
     let mut connection = establish_connection();
-    execute_ddl(&mut connection, &translated);
+    translated.register_functions(&mut connection).expect("register helper functions");
+    for statement in translated.into_vec() {
+        connection.batch_execute(&statement).unwrap_or_else(|error| panic!("{error}\n{statement}"));
+    }
     connection
 }
 
@@ -144,8 +151,13 @@ fn found_scenario() -> Vec<FoundStep> {
 
 fn run_found(triggers: &str) {
     let fixture = format!("{FOUND_TABLES}{triggers}");
-    let mut postgres = FoundPostgresRunner { connection: apply_to_postgres(&fixture) };
-    let mut sqlite = FoundSqliteRunner { connection: apply_to_sqlite(&fixture) };
+    compare_found(apply_to_postgres(&fixture), apply_to_sqlite(&fixture));
+}
+
+/// Runs the scenario on both connections, comparing each step.
+fn compare_found(postgres: postgres_harness::ServerDatabase, sqlite: SqliteConnection) {
+    let mut postgres = FoundPostgresRunner { connection: postgres };
+    let mut sqlite = FoundSqliteRunner { connection: sqlite };
     for step in found_scenario() {
         let expected = postgres.step(&step);
         let actual = sqlite.step(&step);
@@ -257,6 +269,38 @@ CREATE TRIGGER children_note_reads AFTER INSERT ON children
 #[test]
 fn found_after_reads_calling_functions_notes_the_same_rows() {
     run_found(FOUND_AFTER_CALLS);
+}
+
+const FOUND_AFTER_SET_CALLS: &str = "
+CREATE FUNCTION known_ids() RETURNS SETOF INTEGER LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp AS $$ SELECT id FROM public.parents $$;
+GRANT SELECT, INSERT ON parents, children, audit TO app;
+CREATE FUNCTION note_reads() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    counted INTEGER;
+BEGIN
+    SELECT count(*) INTO counted FROM children WHERE parent IN (SELECT known_ids());
+    PERFORM 1 FROM children WHERE id = NEW.id AND parent IN (SELECT known_ids());
+    INSERT INTO audit (child, outcome) VALUES (
+        NEW.id,
+        counted::TEXT || CASE WHEN FOUND THEN ' known' ELSE ' unknown' END
+    );
+    RETURN NULL;
+END $$;
+CREATE TRIGGER children_note_reads AFTER INSERT ON children
+    FOR EACH ROW EXECUTE FUNCTION note_reads();
+";
+
+/// Reads testing membership in the set a `STABLE` function returns bind the
+/// same value and the same `FOUND`.
+#[test]
+fn reads_testing_a_returned_set_note_the_same_rows() {
+    let fixture = format!("{FOUND_TABLES}{FOUND_AFTER_SET_CALLS}");
+    let options = Pg2SqliteOptions::default()
+        .with_deployment(Deployment::new("postgres", ["app"], []).expect("a valid deployment"))
+        .acting_as("app");
+    let sqlite = apply_to_sqlite_with(&format!("CREATE ROLE app; {fixture}"), &options);
+    compare_found(apply_to_postgres(&fixture), sqlite);
 }
 
 mod lock_schema {
