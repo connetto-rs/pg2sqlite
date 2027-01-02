@@ -262,6 +262,9 @@ mod parity_statement_audit_triggers;
 #[path = "gauntlet/parity_trigger_arguments.rs"]
 mod parity_trigger_arguments;
 
+#[path = "gauntlet/parity_check_roles.rs"]
+mod parity_check_roles;
+
 #[path = "gauntlet/parity_runtime_refusals.rs"]
 mod parity_runtime_refusals;
 

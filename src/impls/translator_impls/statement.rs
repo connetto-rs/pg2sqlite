@@ -1098,6 +1098,9 @@ fn translate_alter_table_operation<DB: sql_traits::traits::DatabaseLike>(
             let completed =
                 super::domain_column::with_domain_options(column_def, declared, schema)?;
             let withheld = super::withheld::Withheld::of_named(&alter_table.name, schema, options)?;
+            let check_roles = checked.roles()?;
+            let checking = check_roles.as_ref().map(|roles| options.with_check_roles(roles));
+            let options = checking.as_ref().unwrap_or(options);
             // No key columns, since SQLite cannot add a primary key with ALTER
             // TABLE.
             let mut added = translate_column_def(

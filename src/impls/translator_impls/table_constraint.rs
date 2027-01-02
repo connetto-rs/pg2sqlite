@@ -183,19 +183,25 @@ fn translate_check_constraint<DB: sql_traits::traits::DatabaseLike>(
     }
     let catalog_options = options.with_catalog_expression();
     let options = catalog_options.without_subqueries();
-    let translated =
-        sqlparser_expr_eval::minimal_parentheses(check_constraint.expr.as_ref().clone())
-            .translate_with_warnings(schema, &options, emit)
-            .and_then(|translated_expr| {
-                refuse_clock_check(&check_constraint.expr, &translated_expr)?;
-                Ok(super::withheld::binding_readers(
-                    &check_constraint.expr,
-                    translated_expr,
-                    &options,
-                ))
-            });
+    let condition =
+        sqlparser_expr_eval::minimal_parentheses(check_constraint.expr.as_ref().clone());
+    let translated = super::check_roles::in_table(
+        &|options, emit| condition.translate_with_warnings(schema, options, emit),
+        &options,
+        emit,
+    )
+    .and_then(|judged| {
+        let Some(translated_expr) = judged else { return Ok(None) };
+        refuse_clock_check(&check_constraint.expr, &translated_expr)?;
+        Ok(Some(super::withheld::binding_readers(
+            &check_constraint.expr,
+            translated_expr,
+            &options,
+        )))
+    });
     match translated {
-        Ok(translated_expr) => {
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some(translated_expr)) => {
             crate::impls::translator_impls::column_option::warn_no_inherit_dropped(
                 "CHECK ... NO INHERIT",
                 "CHECK",

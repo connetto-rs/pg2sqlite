@@ -20,6 +20,7 @@ use crate::{
         stored_triggers::StoredTriggers,
         translator_impls::{
             array::WholeRow,
+            check_roles::CheckRoles,
             definer_helper::SharedSets,
             helper_answers::HelperSets,
             text_search::Configuration,
@@ -479,6 +480,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The columns of the table being created that some acting role may not
     /// read, whose checks bind the others.
     withheld: Option<&'a Withheld>,
+    /// The roles that may write rows of the table being created, whom its
+    /// checks judge.
+    check_roles: Option<&'a CheckRoles>,
     /// The schema as the statement being translated was written, which names
     /// a wildcard's columns before a later column change.
     written_schema: Option<&'a DB>,
@@ -612,6 +616,9 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     /// The columns of the table being created that some acting role may not
     /// read, whose checks bind the others.
     withheld: Option<&'a Withheld>,
+    /// The roles that may write rows of the table being created, whom its
+    /// checks judge.
+    check_roles: Option<&'a CheckRoles>,
     written_schema: Option<&'a DB>,
     body_key_schema: Option<&'a DB>,
     running_as: Option<crate::impls::translator_impls::definer::ActionOwner<'a, DB>>,
@@ -643,6 +650,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             subqueries_allowed: context.subqueries_allowed,
             literal_casts_normalized: context.literal_casts_normalized,
             withheld: context.withheld,
+            check_roles: context.check_roles,
             written_schema: context.written_schema,
             body_key_schema: context.body_key_schema,
             running_as: context.running_as,
@@ -682,6 +690,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             subqueries_allowed: self.subqueries_allowed,
             literal_casts_normalized: self.literal_casts_normalized,
             withheld: self.withheld,
+            check_roles: self.check_roles,
             written_schema: self.written_schema,
             body_key_schema: self.body_key_schema,
             running_as: self.running_as,
@@ -720,6 +729,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             subqueries_allowed: true,
             literal_casts_normalized: None,
             withheld: None,
+            check_roles: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,
@@ -965,6 +975,22 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         fields.into_context(self.scope, self.outer)
     }
 
+    /// The same context translating a table, or a column added to one, whose
+    /// checks judge the writes of `roles`.
+    pub(crate) fn with_check_roles<'s>(
+        &'s self,
+        roles: &'s CheckRoles,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.check_roles = Some(roles);
+        fields.into_context(self.scope, self.outer)
+    }
+
+    /// The roles [`Self::with_check_roles`] set.
+    pub(crate) const fn check_roles(&self) -> Option<&CheckRoles> {
+        self.check_roles
+    }
+
     /// The columns [`Self::with_withheld`] set.
     pub(crate) const fn withheld(&self) -> Option<&Withheld> {
         self.withheld
@@ -1169,6 +1195,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             subqueries_allowed: self.subqueries_allowed,
             literal_casts_normalized: None,
             withheld: None,
+            check_roles: None,
             written_schema: None,
             body_key_schema: self.body_key_schema,
             running_as: self.running_as,
@@ -1298,6 +1325,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             locked: _,
             locks_whole_query: _,
             withheld: _,
+            // Read where a table's checks are translated alone.
+            check_roles: _,
             // Read by `is_stored_expression`.
             variables: _,
             trigger_rows: _,
@@ -2164,6 +2193,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             subqueries_allowed: true,
             literal_casts_normalized: None,
             withheld: None,
+            check_roles: None,
             written_schema: None,
             body_key_schema: None,
             running_as: None,

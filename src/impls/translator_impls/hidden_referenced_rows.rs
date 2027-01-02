@@ -415,19 +415,35 @@ fn fires_owned_triggers<DB: sql_traits::traits::DatabaseLike>(
 /// than the acting role, checks differently.
 fn updates_checked_rows<DB: sql_traits::traits::DatabaseLike>(
     child: &DB::Table,
-    [on_delete, on_update]: [ReferentialAction; 2],
+    actions: [ReferentialAction; 2],
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
-    let updates = writes_rows(on_update)
-        || (on_delete != ReferentialAction::Cascade && writes_rows(on_delete));
-    if !updates {
+    if !updates_rows(actions) {
         return Ok(false);
     }
     match definer::action_owner(child, schema, options)? {
         Some(owner) => owner_differs(child, owner, schema, options),
         None => Ok(false),
     }
+}
+
+/// Whether an action in `actions` updates referencing rows.
+fn updates_rows([on_delete, on_update]: [ReferentialAction; 2]) -> bool {
+    writes_rows(on_update) || (on_delete != ReferentialAction::Cascade && writes_rows(on_delete))
+}
+
+/// Whether a foreign key action updates rows of `table` past its guards.
+///
+/// # Errors
+///
+/// Fails as [`hidden_rows`] does.
+pub(crate) fn receives_key_updates<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
+    receives_actions(table, updates_rows, schema, options)
 }
 
 /// Whether a foreign key action writes `table` past its guards.
@@ -440,15 +456,29 @@ pub(crate) fn receives_key_actions<DB: sql_traits::traits::DatabaseLike>(
     schema: &DB,
     options: &TranslationContext<'_, DB>,
 ) -> Result<bool, Error> {
+    receives_actions(table, writes_referencing_rows, schema, options)
+}
+
+/// Whether the actions of a key of `table` that `counted` holds for write it
+/// past its guards.
+fn receives_actions<DB: sql_traits::traits::DatabaseLike>(
+    table: &DB::Table,
+    counted: fn([ReferentialAction; 2]) -> bool,
+    schema: &DB,
+    options: &TranslationContext<'_, DB>,
+) -> Result<bool, Error> {
     for key in Key::of(table, schema, options)? {
-        if acts_past_guards(
-            table,
-            &target_object_name(&key.constraint.referenced_table_name()),
-            [key.constraint.on_delete(schema), key.constraint.on_update(schema)],
-            key.constraint.host_columns(schema)?.map(declared_column_ident),
-            schema,
-            options,
-        )? {
+        let actions = [key.constraint.on_delete(schema), key.constraint.on_update(schema)];
+        if counted(actions)
+            && acts_past_guards(
+                table,
+                &target_object_name(&key.constraint.referenced_table_name()),
+                actions,
+                key.constraint.host_columns(schema)?.map(declared_column_ident),
+                schema,
+                options,
+            )?
+        {
             return Ok(true);
         }
     }

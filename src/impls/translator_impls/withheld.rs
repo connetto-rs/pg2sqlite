@@ -42,7 +42,10 @@ use crate::{
         role_set::{RoleSet, role_case},
         session_variable,
         translator_impls::{
-            clock_check::read_through_new, rls::delivery_condition_expr, statement::negate,
+            check_roles::{CheckRoles, Held},
+            clock_check::read_through_new,
+            rls::delivery_condition_expr,
+            statement::negate,
         },
     },
     options::TranslationContext,
@@ -395,6 +398,7 @@ impl Withheld {
         let scoped = scope.as_ref().map(|scope| options.with_scope(scope));
         let subquery_free = scoped.as_ref().unwrap_or(options).without_subqueries();
         let check_options = subquery_free.with_catalog_expression();
+        let roles = CheckRoles::of(table, schema, options)?;
         let mut checks = Vec::new();
         for check in table.check_constraints(schema)? {
             let expression = check.expression(schema);
@@ -402,8 +406,16 @@ impl Withheld {
                 continue;
             }
             let Some(refused) = self.refused_reading(expression) else { continue };
-            let condition = match expression.translate_with_warnings(schema, &check_options, emit) {
-                Ok(condition) => condition,
+            let translate = |options: &TranslationContext<'_, DB>, emit: WarningSink<'_>| {
+                expression.translate_with_warnings(schema, options, emit)
+            };
+            let judged = match &roles {
+                Some(roles) => roles.judged(&translate, Held::InTrigger, &check_options, emit),
+                None => translate(&check_options, emit).map(Some),
+            };
+            let condition = match judged {
+                Ok(Some(condition)) => condition,
+                Ok(None) => continue,
                 Err(_) if options.is_remove_unsupported_check_constraints_enabled() => continue,
                 Err(error) => return Err(error),
             };
