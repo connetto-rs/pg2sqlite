@@ -84,13 +84,19 @@ fn resolved_reference<DB: sql_traits::traits::DatabaseLike>(
         |column| {
             Some(Carried {
                 type_name: Some(declared_type_name(column, schema)),
-                collation: declared_collation(column, schema, options),
+                collation: declared_collation(column, schema),
             })
         },
         |expression, schema, options| {
             Ok(Some(Carried {
                 type_name: owned_type_name(expression, schema, options)?,
-                collation: comparison_collation(&[expression], schema, options)
+                collation: options
+                    .kept_answer(
+                        expression,
+                        schema,
+                        |answers| &answers.collations,
+                        || comparison_collation(&[expression], schema, options),
+                    )
                     .map(|derived| derived.collation),
             }))
         },
@@ -111,15 +117,17 @@ fn resolved_reference<DB: sql_traits::traits::DatabaseLike>(
 fn declared_collation<DB: sql_traits::traits::DatabaseLike>(
     column: &ColumnDeclaration<'_, DB>,
     schema: &DB,
-    options: &TranslationContext<'_, DB>,
 ) -> Result<ColumnCollation<'static>, Error> {
     Ok(match column.collation() {
         DeclaredCollation::TypeDefault => ColumnCollation::DatabaseDefault,
         DeclaredCollation::Named(name) => schema.collation_named(name).into_owned(),
-        DeclaredCollation::Call { arguments, scope } => {
-            let arguments: Vec<&Expr> = arguments.iter().filter_map(function_arg_expr).collect();
-            comparison_collation(&arguments, schema, &options.with_definition_scope(*scope))?
-                .collation
+        DeclaredCollation::Call { arguments, scope, home } => {
+            home.kept_call_collation(arguments, schema, || {
+                let arguments: Vec<&Expr> =
+                    arguments.iter().filter_map(function_arg_expr).collect();
+                comparison_collation(&arguments, schema, &home.defining(None, *scope))
+            })?
+            .collation
         }
         DeclaredCollation::Unnamed => ColumnCollation::Unknown,
     })

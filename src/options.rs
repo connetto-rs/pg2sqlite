@@ -5,16 +5,19 @@ use alloc::{borrow::Cow, collections::BTreeSet, rc::Rc};
 use sql_traits::{
     structs::{
         ColumnBinding, ColumnDefinition, ColumnDefinitionScope, ColumnQueryScope, ColumnScope,
-        Deployment, IdentifierCase,
+        Deployment, DerivedCollation, IdentifierCase,
     },
     traits::{DatabaseLike, TriggerLike},
 };
-use sqlparser::ast::{CreateTable, CreateTrigger, Expr, ObjectName};
+use sqlparser::ast::{CreateTable, CreateTrigger, Expr, FunctionArg, ObjectName};
 
 #[cfg(not(feature = "std"))]
 use crate::no_std::prelude::*;
 use crate::{
+    errors::Error,
     impls::{
+        batch_cache::address,
+        definition_answers::{Answers, DefinitionAnswers},
         request_zone::{RequestZone, ZoneUnavailable},
         role_set::RoleSet,
         stored_triggers::StoredTriggers,
@@ -395,7 +398,12 @@ enum TranslationScope<'a, DB: sql_traits::traits::DatabaseLike> {
         /// alias a bare name may read as a whole row.
         whole_rows: &'a [WholeRow<'a>],
     },
-    Definition(ColumnDefinitionScope<'a, 'a, 'a, DB>),
+    Definition {
+        scope: ColumnDefinitionScope<'a, 'a, 'a, DB>,
+        /// The expression defining the column being read, `None` for a scope
+        /// entered for another reason.
+        defining: Option<&'a Expr>,
+    },
 }
 
 #[expect(clippy::expl_impl_clone_on_copy, reason = "a derive would bound DB: Clone")]
@@ -526,6 +534,9 @@ pub struct TranslationContext<'a, DB: sql_traits::traits::DatabaseLike> {
     /// Whether the translation answers for the role in force alone, where a
     /// runtime role function serves several.
     settled: bool,
+    /// What the definitions of the columns `scope` reaches answer in this
+    /// context.
+    answers: Rc<DefinitionAnswers>,
 }
 
 /// The types placeholder positions fix, each by the placeholder's source
@@ -629,6 +640,9 @@ struct ContextFields<'a, DB: sql_traits::traits::DatabaseLike> {
     stored_triggers: Option<&'a StoredTriggers<'a, DB>>,
     parameter_sink: Option<&'a ParameterSink>,
     settled: bool,
+    /// New for each derived context, since what it changes may change what a
+    /// definition answers.
+    answers: Rc<DefinitionAnswers>,
 }
 
 impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
@@ -660,6 +674,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             stored_triggers: context.stored_triggers,
             parameter_sink: context.parameter_sink,
             settled: context.settled,
+            answers: Rc::default(),
         }
     }
 
@@ -699,6 +714,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> ContextFields<'a, DB> {
             stored_triggers: self.stored_triggers,
             parameter_sink: self.parameter_sink,
             settled: self.settled,
+            answers: self.answers,
         }
     }
 }
@@ -737,6 +753,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             stored_triggers: None,
             parameter_sink: None,
             settled: false,
+            answers: Rc::default(),
         }
     }
     pub(crate) fn with_complete_schema(options: &'a Pg2SqliteOptions) -> Self {
@@ -754,6 +771,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn with_catalog_expression(&self) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.literal_casts_normalized = Some(false);
+        fields.answers = Rc::clone(&self.answers);
         fields.into_context(self.scope, self.outer)
     }
 
@@ -764,6 +782,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     ) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.literal_casts_normalized = self.literal_casts_normalized.map(|_| normalized);
+        fields.answers = Rc::clone(&self.answers);
         fields.into_context(self.scope, self.outer)
     }
 
@@ -867,7 +886,82 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         scope: ColumnDefinitionScope<'s, 's, 's, DB>,
     ) -> TranslationContext<'s, DB> {
         ContextFields::borrowed(self)
-            .into_context(Some(TranslationScope::Definition(scope)), Some(self))
+            .into_context(Some(TranslationScope::Definition { scope, defining: None }), Some(self))
+    }
+
+    /// The context a definition of a column this context's own scope reaches
+    /// is read in, `scope` being the one it is declared in and `expression`
+    /// the expression defining the column, if one does.
+    ///
+    /// It is the same whichever definition reads the column, so what
+    /// [`Self::kept_answer`] keeps for `expression` holds for all of them.
+    pub(crate) fn defining<'s>(
+        &'s self,
+        expression: Option<&'s Expr>,
+        scope: ColumnDefinitionScope<'s, 's, 's, DB>,
+    ) -> TranslationContext<'s, DB> {
+        let mut fields = ContextFields::borrowed(self);
+        fields.answers = Rc::clone(&self.answers);
+        let outer = match self.scope {
+            Some(TranslationScope::Definition { .. }) => self.outer,
+            Some(TranslationScope::Query { .. }) | None => Some(self),
+        };
+        fields
+            .into_context(Some(TranslationScope::Definition { scope, defining: expression }), outer)
+    }
+
+    /// The same context reading the definitions of a scope built apart from
+    /// its own.
+    pub(crate) fn over_another_scope(&self) -> TranslationContext<'_, DB> {
+        ContextFields::borrowed(self).into_context(None, Some(self))
+    }
+
+    /// The same context keeping what definitions answer in `answers`, which
+    /// belongs to the query this context's scope is built from.
+    pub(crate) fn with_answers(mut self, answers: &Rc<DefinitionAnswers>) -> Self {
+        self.answers = Rc::clone(answers);
+        self
+    }
+
+    /// What `read` answers for `expression` against `schema`, kept among the
+    /// answers `kind` picks when this context was derived by
+    /// [`Self::defining`] to read `expression`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error `read` raises, which is not kept.
+    pub(crate) fn kept_answer<T: Clone>(
+        &self,
+        expression: &Expr,
+        schema: &DB,
+        kind: impl FnOnce(&DefinitionAnswers) -> &Answers<T>,
+        read: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        match self.scope {
+            Some(TranslationScope::Definition { defining: Some(defining), .. })
+                if core::ptr::eq(defining, expression) =>
+            {
+                kind(&self.answers).kept((address(schema), address(expression)), read)
+            }
+            _ => read(),
+        }
+    }
+
+    /// The collation `read` derives against `schema` from `arguments`, which
+    /// a call in the `FROM` clause of a scope this context's own one reaches
+    /// writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error `read` raises, which is not kept.
+    pub(crate) fn kept_call_collation(
+        &self,
+        arguments: &[FunctionArg],
+        schema: &DB,
+        read: impl FnOnce() -> Result<DerivedCollation, Error>,
+    ) -> Result<DerivedCollation, Error> {
+        let at = (address(schema), arguments.as_ptr().addr());
+        self.answers.call_collations.kept(at, read)
     }
 
     /// The same context for the body of a derived table that is not
@@ -1186,6 +1280,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             stored_triggers: self.stored_triggers,
             parameter_sink: None,
             settled: self.settled,
+            answers: Rc::default(),
         })
     }
 
@@ -1234,6 +1329,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.locked = locked;
         fields.locks_whole_query = false;
+        fields.answers = Rc::clone(&self.answers);
         fields.into_context(self.scope, self.outer)
     }
 
@@ -1322,6 +1418,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             stored_triggers: _,
             parameter_sink,
             settled,
+            answers: _,
         } = self;
         (parameter_types.is_empty() && parameter_sink.is_none()).then(|| {
             crate::impls::batch_cache::ExpansionContext {
@@ -1373,6 +1470,7 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn without_subqueries(&self) -> TranslationContext<'_, DB> {
         let mut fields = ContextFields::borrowed(self);
         fields.subqueries_allowed = false;
+        fields.answers = Rc::clone(&self.answers);
         fields.into_context(self.scope, self.outer)
     }
 
@@ -1417,7 +1515,8 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
             .filter_map(|context| context.with)
     }
 
-    /// The scopes a reference may resolve against, innermost first.
+    /// The definition of the column `reference` reads in each scope it may
+    /// resolve against, innermost first, with the context holding that scope.
     ///
     /// A bare name that reads the whole row of a one-column set-returning
     /// function resolves as that column, so a reader of its type sees the
@@ -1427,13 +1526,18 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
         reference: &'s Expr,
         pseudo_row_reference: Option<&'s Expr>,
     ) -> impl Iterator<
-        Item = Result<Option<ColumnDefinition<'s, 's, 's, DB>>, sql_traits::errors::LookupError>,
+        Item = (
+            &'s TranslationContext<'s, DB>,
+            Result<Option<ColumnDefinition<'s, 's, 's, DB>>, sql_traits::errors::LookupError>,
+        ),
     > + 's {
         let whole_row = self.whole_row(reference).and_then(WholeRow::column_reference);
         let mut levels = self.levels();
         core::iter::from_fn(move || {
             let reference = whole_row.as_ref().unwrap_or(reference);
-            levels.next().map(|scope| Self::resolve_at(scope, reference, pseudo_row_reference))
+            levels.next().map(|(context, scope)| {
+                (context, Self::resolve_at(scope, reference, pseudo_row_reference))
+            })
         })
     }
 
@@ -1443,10 +1547,12 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn column_binding(&self, reference: &Expr) -> Option<(usize, ColumnBinding<'_>)> {
         let whole_row = self.whole_row(reference).and_then(WholeRow::column_reference);
         let reference = whole_row.as_ref().unwrap_or(reference);
-        for (level, scope) in self.levels().enumerate() {
+        for (level, (_, scope)) in self.levels().enumerate() {
             let binding = match scope {
                 TranslationScope::Query { scope, .. } => scope.resolve_column_binding(reference),
-                TranslationScope::Definition(scope) => scope.resolve_column_binding(reference),
+                TranslationScope::Definition { scope, .. } => {
+                    scope.resolve_column_binding(reference)
+                }
             };
             if let Some((_, binding)) = binding.ok()? {
                 return Some((level, binding));
@@ -1456,10 +1562,12 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     }
 
     /// The scopes of this context and the ones it was derived from, innermost
-    /// first.
-    fn levels(&self) -> impl Iterator<Item = TranslationScope<'_, DB>> {
+    /// first, each with the context holding it.
+    fn levels(
+        &self,
+    ) -> impl Iterator<Item = (&TranslationContext<'_, DB>, TranslationScope<'_, DB>)> {
         core::iter::successors(Some(self), |context| context.outer)
-            .filter_map(|context| context.scope)
+            .filter_map(|context| Some((context, context.scope?)))
     }
 
     fn resolve_at<'s>(
@@ -1473,7 +1581,9 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
                     pseudo_row_reference.filter(|_| pseudo_row).unwrap_or(reference),
                 )
             }
-            TranslationScope::Definition(scope) => scope.resolve_column_definition(reference),
+            TranslationScope::Definition { scope, .. } => {
+                scope.resolve_column_definition(reference)
+            }
         }
     }
 
@@ -1488,37 +1598,38 @@ impl<'a, DB: sql_traits::traits::DatabaseLike> TranslationContext<'a, DB> {
     pub(crate) fn whole_row(&self, reference: &Expr) -> Option<&WholeRow<'_>> {
         let Expr::Identifier(name) = reference else { return None };
         let named = |rows: &[WholeRow<'_>]| rows.iter().any(|row| row.is_named(name));
-        let candidate = self.levels().any(|scope| {
+        let candidate = self.levels().any(|(_, scope)| {
             matches!(scope, TranslationScope::Query { whole_rows, .. } if named(whole_rows))
         });
         if !candidate || (name.quote_style.is_none() && self.is_variable(&name.value)) {
             return None;
         }
-        for scope in self.levels() {
+        for (_, scope) in self.levels() {
             match Self::resolve_at(scope, reference, None) {
                 Ok(None | Some(ColumnDefinition::Opaque)) => {}
                 Ok(Some(_)) | Err(_) => return None,
             }
         }
         let qualifier = ObjectName::from(vec![name.clone()]);
-        self.levels().find_map(|scope| {
+        self.levels().find_map(|(_, scope)| {
             let TranslationScope::Query { scope, whole_rows, .. } = scope else { return None };
             scope.resolve_relation_binding(&qualifier)?;
             Some(whole_rows.iter().find(|row| row.is_named(name)))
         })?
     }
 
-    /// Borrows the recorded output scope for an original query node.
+    /// Borrows the recorded output scope for an original query node, with the
+    /// context whose scope records it.
     pub(crate) fn query_scope<'s>(
         &'s self,
         query: &sqlparser::ast::Query,
-    ) -> Option<ColumnQueryScope<'s, 's, 's, DB>> {
+    ) -> Option<(&'s TranslationContext<'s, DB>, ColumnQueryScope<'s, 's, 's, DB>)> {
         let mut context = Some(self);
         while let Some(current) = context {
             if let Some(TranslationScope::Query { scope, .. }) = current.scope
                 && let Some(query_scope) = scope.scope_for_query(query)
             {
-                return Some(query_scope);
+                return Some((current, query_scope));
             }
             context = current.outer;
         }
@@ -2181,6 +2292,7 @@ impl TranslationContext<'static, sql_traits::structs::ParserDB> {
             stored_triggers: None,
             parameter_sink: None,
             settled: false,
+            answers: Rc::default(),
         }
     }
 }

@@ -7,6 +7,7 @@ pub(crate) mod call_scope;
 pub(crate) mod client_functions;
 pub(crate) mod column_access;
 pub(crate) mod datetime_helpers;
+pub(crate) mod definition_answers;
 pub(crate) mod derived_writes;
 pub(crate) mod direction_wrappers;
 pub(crate) mod emitted_namespace;
